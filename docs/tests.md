@@ -27,7 +27,7 @@ ok    user  200  1.9 ms
 1 passed, 0 failed
 ```
 
-`bloodrush test` sends each request that has an `expect` table and prints one line for it. Give names to run only some of them. A request that you name must have the table.
+`bloodrush test` sends each request that has an `expect` or [`capture`](captures) table, in the order of the file, and prints one line for it. Give names to run only some of them, in the order that you write.
 
 ```sh
 bloodrush test user create-user
@@ -41,6 +41,7 @@ bloodrush test user create-user
 | `time` | the whole response arrived within this time, such as `"500ms"` |
 | `headers.NAME` | the header contains this text |
 | `body."PATH"` | the value at this path is equal |
+| `within` | all of the above is true [within this time](tests#wait-for-a-server-that-starts). The request is repeated until then. |
 
 The path is the same as for [`--select`](output#print-one-value). Quote it if it has a dot or brackets. The value has the types of TOML, so `36` is not the same as `"36"`. With `[]` in the path, the values are compared as a list:
 
@@ -70,6 +71,33 @@ ok    create-user  201  0.2 ms
 The exit status is 1 if a test failed, and 0 if all passed.
 
 A server that never answers does not block the run: `bloodrush test` gives up after 30 seconds. For another limit, add [`--timeout`](proxies#timeouts) to the request in `send`.
+
+## Wait for a server that starts
+
+`within` repeats a request until its expectations hold:
+
+```toml
+[request.health]
+send = "{{host}}/health"
+
+[request.health.expect]
+status = 200
+within = "30s"
+```
+
+Bloodrush waits 250 ms after each attempt and tries again, also if the server refuses the connection. If the time is over, the test fails and shows the last reason:
+
+```text
+FAIL  health
+      cannot connect to 127.0.0.1:8080: Connection refused; check the port and that the server is running
+      tried for 29.78 s
+
+0 passed, 1 failed
+```
+
+Put this request first in the file, so that the others run when the server is ready. `within` alone in the table waits for any response, whatever its status. It is for requests only, not for load tests.
+
+> `within` sends the same request again and again, also a `POST`, and also while a value of its [`capture`](captures) table is missing. Use it for requests that may arrive several times.
 
 ## Limits for a load test
 

@@ -2,7 +2,8 @@ title: Headers, parameters and data
 lead: Write headers, URL parameters and body fields after the URL. The character between a name and its value decides which one it becomes.
 
 ```sh
-bloodrush PUT :8080/users/7 X-Team:core notify==true name=Ada age:=36
+bloodrush PUT :8080/users/7 X-Team:core notify==true \
+  name=Ada age:=36
 ```
 
 Bloodrush sends this request:

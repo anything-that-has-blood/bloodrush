@@ -24,16 +24,16 @@ The report begins with a summary and the latency, and ends with the status codes
 ```text
 Summary:
   Success rate:  100.00%
-  Total:         9.5606 ms
-  Slowest:       4.8392 ms
-  Fastest:       1.2356 ms
-  Average:       2.2683 ms
-  Requests/sec:  20919.1345
+  Total:         9.7063 ms
+  Slowest:       4.1978 ms
+  Fastest:       1.4618 ms
+  Average:       2.2132 ms
+  Requests/sec:  20605.1931
 
 Response time distribution:
-  50.00% in 1.7490 ms
-  90.00% in 4.3418 ms
-  99.00% in 4.7677 ms
+  50.00% in 1.7326 ms
+  90.00% in 3.9240 ms
+  99.00% in 4.1861 ms
 
 Status code distribution:
   [201] 200 responses

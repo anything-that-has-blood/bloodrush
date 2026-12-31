@@ -78,7 +78,7 @@ bloodrush --ignore-stdin :8080/jobs/cleanup
 
 ```sh
 while read -r id; do
-  bloodrush run user "id==$id"
+  bloodrush run user --var id="$id"
 done < ids.txt
 ```
 

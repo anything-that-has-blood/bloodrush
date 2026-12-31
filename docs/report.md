@@ -4,51 +4,50 @@ lead: The text report has a summary, a histogram and percentiles of the latency,
 ```text
 Summary:
   Success rate:  100.00%
-  Total:         4.9997 s
-  Slowest:       10.5626 ms
-  Fastest:       0.0755 ms
-  Average:       0.7240 ms
-  Requests/sec:  1000.0637
+  Total:         4.9991 s
+  Slowest:       19.5782 ms
+  Fastest:       0.0465 ms
+  Average:       0.4169 ms
+  Requests/sec:  1000.1744
 
-  Total data:    415.04 KiB
-  Size/request:  85 B
-  Size/sec:      83.01 KiB
+  Total data:    146.48 KiB
+  Size/request:  30 B
+  Size/sec:      29.30 KiB
 
 Response time histogram:
-   0.0755 ms [1]    |
-   1.1242 ms [4883] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
-   2.1729 ms [57]   |
-   3.2216 ms [17]   |
-   4.2703 ms [12]   |
-   5.3191 ms [13]   |
-   6.3678 ms [7]    |
-   7.4165 ms [5]    |
-   8.4652 ms [4]    |
-   9.5139 ms [0]    |
-  10.5626 ms [1]    |
+   0.0465 ms [1]    |
+   1.9996 ms [4726] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+   3.9528 ms [90]   |
+   5.9060 ms [97]   |
+   7.8591 ms [42]   |
+   9.8123 ms [21]   |
+  11.7655 ms [8]    |
+  13.7187 ms [5]    |
+  15.6718 ms [4]    |
+  17.6250 ms [3]    |
+  19.5782 ms [3]    |
 
 Response time distribution:
-  10.00% in 0.6492 ms
-  25.00% in 0.6656 ms
-  50.00% in 0.6738 ms
-  75.00% in 0.6779 ms
-  90.00% in 0.6984 ms
-  95.00% in 0.7598 ms
-  99.00% in 2.8590 ms
-  99.90% in 7.3892 ms
-  99.99% in 10.5626 ms
+  10.00% in 0.0593 ms
+  25.00% in 0.0745 ms
+  50.00% in 0.0909 ms
+  75.00% in 0.1006 ms
+  90.00% in 0.2063 ms
+  95.00% in 2.5477 ms
+  99.00% in 7.3564 ms
+  99.90% in 16.0236 ms
+  99.99% in 19.5782 ms
 
 Details (average, fastest, slowest):
-  Connect:       0.1434 ms, 0.0669 ms, 0.3714 ms
-  First byte:    0.7240 ms, 0.0755 ms, 10.5626 ms
-  DNS lookup:    1.3000 ms
+  Connect:       0.1941 ms, 0.0938 ms, 0.8890 ms
+  First byte:    0.4169 ms, 0.0465 ms, 19.5782 ms
+  DNS lookup:    1.5542 ms
 
 Status code distribution:
-  [200] 5000 responses
-
+  [201] 5000 responses
 ```
 
-This report is from `bloodrush load -n 5000 -q 1000 --latency-correction :8080/users` against a server on the same machine.
+This report is from `bloodrush load -n 5000 -q 1000 --latency-correction POST :8080/users name=Ada age:=36` against a server on the same machine.
 
 ## While the test runs
 
@@ -63,7 +62,7 @@ Press Ctrl-C to stop early. The report then covers the requests that were comple
 | Success rate | Share of finished requests that got a complete response, whatever its status code |
 | Total | Duration of the test |
 | Slowest, Fastest, Average | Latency of single requests, from sending to the last byte |
-| Requests/sec | Completed requests divided by the duration |
+| Requests/sec | Responses divided by the duration. Requests without a complete response do not count. |
 | Total data | Bytes of all response bodies |
 | Size/request | Average body size |
 | Size/sec | Body bytes per second |
@@ -74,7 +73,7 @@ Each row has an upper bound, the number of requests between it and the row befor
 
 ## Response time distribution
 
-A percentile is the latency that this share of the requests did not exceed: with `99.00% in 40.0000 ms`, one request in a hundred took longer than 40 ms. Prefer percentiles to the average, which hides slow requests. Percentiles are accurate to 0.4%, while the fastest, slowest and average latencies are exact. A high percentile needs enough requests: `99.90%` of 200 requests is the slowest one.
+A percentile is the latency that this share of the requests did not exceed: with `99.00% in 40.0000 ms`, one request in a hundred took longer than 40 ms. Prefer percentiles to the average, which hides slow requests. Percentiles are accurate to 0.4%, while the fastest, slowest and average latencies are exact. A high percentile needs enough requests: `99.90%` of 200 requests is the slowest one, and shows the value of `Slowest`.
 
 ## Details
 

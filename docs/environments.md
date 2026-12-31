@@ -51,11 +51,39 @@ bloodrush run user
 
 `--env` has precedence. An environment that the file does not have is an error, so a typing mistake never sends a request to the wrong server.
 
+## Set a variable for one command
+
+`--var` gives a variable a value for one `bloodrush run` or `bloodrush test`:
+
+```sh
+bloodrush run user --var host=http://localhost:9090
+```
+
+Repeat it for more than one variable. If a name comes twice, the last value is used. The value has precedence over `[env.NAME]`, `[vars]` and [captured values](captures), and is plain text. The variable does not have to be in the file:
+
+```toml
+[request.user]
+send = "{{host}}/users/{{id}}"
+```
+
+```sh
+bloodrush run user --var id=7
+```
+
+A name that the request does not use is an error, so a typing mistake does not go unnoticed:
+
+```text
+$ bloodrush run user --var idd=7
+bloodrush: error: --var: no request here uses {{idd}}; did you mean "id"?
+```
+
+Without `--var`, `bloodrush run user id=7` adds the field `id` to the body instead. A secret cannot be set with `--var`; use [`BLOODRUSH_SECRET_NAME`](secrets#secrets-in-ci).
+
 ## What you can insert
 
 | In the file | Replaced by |
 |---|---|
-| `{{host}}` | The variable `host` from the environment, or else from `[vars]` |
+| `{{host}}` | The variable `host` from the environment, or else from `[vars]`. [`--var`](environments#set-a-variable-for-one-command) and [captured values](captures) have precedence. |
 | `{{secret.password}}` | A value from the [vault](secrets) |
 | `{{$USER}}` | The environment variable `USER` of your shell |
 | `{{dir}}` | The folder of `bloodrush.toml`, for [files](saved-requests#files) |

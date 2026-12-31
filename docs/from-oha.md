@@ -44,6 +44,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 ## Different
 
 - `-n` and `-z` cannot be combined. In oha, `-z` overrides `-n`.
+- `Requests/sec` counts only requests with a response. oha counts failed requests too, so its value is higher when connections fail.
 - `load` must be the first argument.
 - By default, Bloodrush uses at most 3 threads, or 6 for `https://`. oha uses one for each physical core.
 
