@@ -1,0 +1,68 @@
+namespace rush.render
+
+priv const BODY: str = r#"{"user": {"name": "Ada \"A\"", "a.b": 1.50, "é": "ü"},
+  "items": [{"id": 1, "tags": []}, {"id": 12345678901234567890123, "tags": ["x", null]}], "none": null, "": "empty", "3": true}"#
+
+/// The values with a bar between them, or the message.
+priv fn picked(body: str, path: str, raw: bool) -> str {
+    match try select(body, path, raw) { .Ok(values) => std.text.join(values, "|"), .Err(e) => select_message(e) }
+}
+
+test "names, indexes and each element" {
+    assert picked(BODY, "user.name", true) == "Ada \"A\""
+    assert picked(BODY, "user.name", false) == r#""Ada \"A\"""#
+    assert picked(BODY, ".user.é", true) == "ü"
+    assert picked(BODY, "items[0].id", true) == "1"
+    assert picked(BODY, ".items[-1].tags[0]", true) == "x"
+    assert picked(BODY, "items[].id", true) == "1|12345678901234567890123"
+    assert picked(BODY, "items[-1].tags[]", true) == "x|null"
+    assert picked(BODY, "3", true) == "true"
+    assert picked("[[1, 2], [3]]", "[][]", true) == "1|2|3"
+    assert picked("[[1, 2], [3]]", ".[0][-2]", true) == "1"
+    assert select("[]", "[]", true)?.is_empty()
+}
+
+test "names in quotes" {
+    assert picked(BODY, r#"user."a.b""#, true) == "1.50"
+    assert picked(BODY, r#"user["a.b"]"#, true) == "1.50"
+    assert picked(BODY, r#""user".name"#, true) == "Ada \"A\""
+    assert picked(BODY, r#"["user"]["\u00e9"]"#, true) == "ü"
+    assert picked(BODY, r#""""#, true) == "empty"
+    assert picked(r#"{"a\"b]": 1}"#, r#"["a\"b]"]"#, true) == "1"
+}
+
+test "values are compact and numbers stay as written" {
+    assert picked(r#" { "a" : [ 1.0 , -0, 1E+2, 0.10000000000000000001 ], "b" : { } } "#, ".", true) == r#"{"a":[1.0,-0,1E+2,0.10000000000000000001],"b":{}}"#
+    assert picked(r#"["\u00e9\/ \n\u0041"]"#, ".", true) == r#"["é/ \nA"]"#
+    assert picked(r#""\u00e9""#, ".", false) == r#""é""#
+    assert picked("7", ".", true) == "7"
+    // The last of two equal names counts, as in JavaScript.
+    assert picked(r#"{"a": 1, "a": 2}"#, "a", true) == "2"
+}
+
+test "what leads nowhere is named" {
+    assert picked(BODY, "user.nme", true) == "the response has no 'user.nme'"
+    assert picked(BODY, "usr.name.first", true) == "the response has no 'usr', so 'usr.name.first' leads nowhere"
+    assert picked(BODY, "items[2].id", true) == "the response has no 'items[2]', so 'items[2].id' leads nowhere"
+    assert picked(BODY, "items[].tags[0]", true) == "the response has no 'items[].tags[0]'"
+    for path in ["items[-3]", "items[-0]", "items[99999999999999999999999]", "items.id", "items.0", "user[0]", "user[]", "none.x", "user.name[0]", "none[-1]"] {
+        assert picked(BODY, path, true) == "the response has no '$path'"
+    }
+}
+
+test "wrong paths and bodies" {
+    assert picked(BODY, "", true) == "invalid path '': it is empty; use . for the whole body"
+    assert picked(BODY, "user.", true) == "invalid path 'user.': a name is needed after 'user.'"
+    assert picked(BODY, "a..b", true) == "invalid path 'a..b': a name is needed after 'a.'"
+    assert picked(BODY, "..", true) == "invalid path '..': a name is needed after '.'"
+    assert picked(BODY, "a[0]b", true) == "invalid path 'a[0]b': '.' or '[' is needed after 'a[0]'"
+    assert picked(BODY, "a.[0]", true).ends_with("without a dot before it")
+    for path in ["a[", "a[x]", "a[-]", "a[1", "a[1.5]", "a[ 1]", "a[\"x\""] { assert picked(BODY, path, true).contains("brackets are [0]") }
+    assert picked(BODY, "\"a", true).contains("no end")
+    for body in ["", "<html>", "{", "{\"a\": 01}", "1 2"] { assert picked(body, ".", true) == "the body of the response is not JSON" }
+    // The path is checked first, also without a body.
+    assert picked("", "a[", true).starts_with("invalid path")
+    let deep = "${std.text.repeat("[", 900)}${std.text.repeat("]", 900)}"
+    assert picked(deep, std.text.repeat("[0]", 899), true) == "[]"
+    assert picked(std.text.repeat("[", 100000), ".", true).contains("not JSON")
+}

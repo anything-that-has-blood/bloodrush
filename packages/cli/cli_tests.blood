@@ -68,7 +68,32 @@ test "the method is optional and follows from the data" {
         assert refused(["POST"]).starts_with("a URL is needed")
         assert refused(["load"]).contains("bloodrush load [OPTIONS]")
         assert refused(["-v", "load", "example.org"]).starts_with("`load` must be the first word")
+        assert refused(["-v", "run", "login"]) == "`run` must be the first word: bloodrush run NAME [OPTION|ITEM...]"
         assert refused(["GET", "http://a", "http://b"]).contains("there is a URL already")
+    }
+}
+
+test "a method may have a hyphen, digits or an underscore" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for method in ["M-SEARCH", "VERSION-CONTROL", "BASELINE-CONTROL", "X_Y", "V2"] {
+            for address in ["example.org", "example.org:8080", "example.org:80/a:b=c", "localhost:3000?q=1", ":3000/x", ":/x", ":", "http://example.org/?a=b", "://example.org", "[::1]:3000", "10.0.0.1/a=b"] {
+                assert send([method.clone(), address.clone()])?.request.method == method
+            }
+            // An item follows, so the first word is the host.
+            for item in ["name=Ada", "age:=36", "X-Token:abc", "Accept:", "X-Path:/a", "X-Empty;", "q==a/b"] {
+                assert send([method.clone(), item.clone()])?.request.url.host == std.text.ascii_lower_str(method)
+            }
+        }
+        assert send(["my-host", "name=Ada"])?.request.url.host == "my-host"
+        assert send(["my-host", "name=Ada"])?.request.method == "POST"
+        assert send(["localhost", "X-A:1"])?.request.url.host == "localhost"
+        assert send(["M-SEARCH"])?.request.url.host == "m-search"
+        assert refused(["m-search", "example.org"]).contains("invalid item 'example.org'")
+        assert load(["load", "M-SEARCH", ":3000"])?.request.method == "M-SEARCH"
+        assert head(send(["M-SEARCH", ":3000"])?.request, "Content-Length") == "0"
+        for method in ["HEAD", "OPTIONS", "TRACE"] { assert head(send([method.clone(), ":3000"])?.request, "Content-Length") == "(none)" }
+        for args in [["CONNECT", "example.org:443"], ["connect", ":3000"]] { assert refused(args.to_vec()).contains("use --proxy") }
+        assert refused(["load", "CONNECT", ":3000"]).contains("use --proxy")
     }
 }
 
@@ -314,6 +339,33 @@ test "what is printed" {
     }
 }
 
+test "--select prints values and nothing else" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["example.org", "--select", "items[0].id", "-o", "f"])?
+        assert s.output.select == .Some("items[0].id")
+        assert s.output.parts == rush.core.Parts { body: true }
+        assert s.output.pretty == .None && s.output.file == .Some("f")
+        assert head(s.request, "Accept") == "application/json, */*;q=0.5"
+        assert head(send(["-f", "example.org", "a=b", "--select=."])?.request, "Content-Type").contains("urlencoded")
+        assert head(send(["example.org", "--select=.", "Accept:text/x"])?.request, "Accept") == "text/x"
+        assert send(["example.org", "--select=a", "--select=b"])?.output.select == .Some("b")
+        assert send(["-v", "example.org", "--select=a", "--no-select"])?.output.parts.request_head
+        for option in ["--print=b", "-h", "-b", "-m", "-v", "--all", "-S", "-d", "--offline"] {
+            assert refused([option.clone(), "--select=a", "example.org"]).starts_with("--select cannot be combined with --")
+        }
+        assert refused(["--offline", "--select=a", "example.org"]) == "--select cannot be combined with --offline: without a response there is nothing to select from; --no-select undoes it"
+        assert refused(["example.org", "--select"]) == "--select needs a value"
+        assert refused(["example.org", "--select="]).contains("such as user.name")
+        assert refused(["load", "example.org", "--select=a"]).contains("only for a single request")
+        // The configuration file may ask for more output, but not for a request that is not sent.
+        if parse(Input { args: ["example.org", "--select=a"], defaults: ["-v", "--print=h", "--all", "-S", "--pretty=all"] })? is .Send(own) {
+            assert own.output.parts == rush.core.Parts { body: true }
+            assert own.output.pretty == .None && !own.output.stream && !own.show_all
+        } else { assert false }
+        assert (try parse(Input { args: ["example.org", "--select=a"], defaults: ["--offline"] })).is_err()
+    }
+}
+
 test "connection options" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let s = send(["--timeout=2.5", "--verify=no", "--unix-socket", "/s", "--max-redirects=3", "-F", "--all", "--check-status", "example.org"])?
@@ -448,7 +500,7 @@ test "defaults come first and can be undone" {
 }
 
 test "nothing a person types can trap" (seed: u64, mut t: std.Tape) {
-    let pieces = ["-", "--", "=", ":", "@", ";", "[", "]", "\\", "é", "\0", "a", "1", "load", "--raw", "-p", "http://", "/", "?", "#", "%", "%4", "..", " ", ":=", "==", "99999999999999999999", "-n", "-z", "k", "s", "{", "\"", "n:=[1,{}]", "\n", "日本", "."]
+    let pieces = ["-", "--", "=", ":", "@", ";", "[", "]", "\\", "é", "\0", "a", "1", "load", "run", "test", "vault", "set", "--env", "--select", "M-X", "--raw", "-p", "http://", "/", "?", "#", "%", "%4", "..", " ", ":=", "==", "99999999999999999999", "-n", "-z", "k", "s", "{", "\"", "n:=[1,{}]", "\n", "日本", "."]
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         for _ in 0..300 {
             let args: Vec<str> = []
@@ -458,6 +510,7 @@ test "nothing a person types can trap" (seed: u64, mut t: std.Tape) {
                 args.push(word)
             }
             let _ = wants_stdin(args, [])
+            let _ = try project_command(args)
             assert refused(args).len() > 0
         }
     }

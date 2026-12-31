@@ -9,8 +9,151 @@ pub enum SelectError {
     Missing { path: str, at: str },
 }
 
-/// The values that `path` leads to in a JSON text: `user.name`, `items[0].id`, `items[-1]`, `items[].id` for each one, and `.` for everything.
-/// `raw` gives strings without quotes; everything else is compact JSON.
-pub fn select(body: [u8], path: str, raw: bool) -> Vec<str> fails { SelectError } { fail .NotJson }
+/// `end` is the column behind the step, so that a message can name the path up to it.
+priv struct Step { to: Target, end: u64 }
 
-pub fn select_message(e: SelectError) -> str { "$e" }
+@derive(Eq, Show)
+priv enum Target { Key(str), Index(u64), FromEnd(u64), Each }
+
+/// The standard limit of 128 levels would call a valid body no JSON.
+priv const MAX_DEPTH: u64 = 1000
+
+/// The values that `path` leads to in a JSON text: `user.name`, `items[0].id`, `items[-1]`, `items[].id` for each one,
+/// `headers."content-type"` or `["a.b"]` for other names, and `.` for everything. One missing value fails the whole path.
+/// `raw` gives strings without quotes; everything else is compact JSON. Numbers stay as they are written, strings
+/// are escaped only where they must be. A wrong path fails before the body is read.
+pub fn select(body: [u8], path: str, raw: bool) -> Vec<str> fails { SelectError } {
+    let steps = parse_steps(path)?
+    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: MAX_DEPTH }) catch { _ => fail .NotJson }
+    let out: Vec<str> = []
+    walk(doc.root(), path, steps, raw, mut out)?
+    out
+}
+
+pub fn select_message(e: SelectError) -> str {
+    match e {
+        .Path { path, reason } => "invalid path '$path': $reason",
+        .NotJson => "the body of the response is not JSON",
+        .Missing { path, at } => if path == at { "the response has no '$path'" } else { "the response has no '$at', so '$path' leads nowhere" },
+    }
+}
+
+priv fn walk(node: std.json.DocNode, path: str, steps: [Step], raw: bool, mut out: Vec<str>) fails { SelectError } {
+    if steps.len == 0 {
+        out.push(value_text(node, raw))
+        return
+    }
+    let rest = steps[1..]
+    let next: Option<std.json.DocNode> = match steps[0].to {
+        .Key(name) => node.get(name),
+        .Index(n) => node.at(n),
+        .FromEnd(n) => if n > 0 && n <= node.len() { node.at(node.len() - n) } else { .None },
+        .Each => {
+            if !node.is_array() { fail missing(path, steps[0]) }
+            let items = node.elems()
+            while items.next(node) is .Some(item) { walk(item, path, rest, raw, mut out)? }
+            return
+        }
+    }
+    let .Some(found) = next else { fail missing(path, steps[0]) }
+    walk(found, path, rest, raw, mut out)?
+}
+
+priv fn missing(path: str, step: Step) -> SelectError { .Missing { path: path.clone(), at: path[0..step.end].clone() } }
+
+priv fn value_text(node: std.json.DocNode, raw: bool) -> str {
+    if raw && node.is_str() { return node.as_str() ?? "" }
+    let out = std.bytes.Bytes.new()
+    push_value(node, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Compact JSON. The parser has limited the depth.
+priv fn push_value(node: std.json.DocNode, mut out: std.bytes.Bytes) {
+    let first = true
+    match node.kind() {
+        .Object => {
+            out.push_byte('{')
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, field.key_str())
+                out.push_byte(':')
+                push_value(field.value, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Array => {
+            out.push_byte('[')
+            let items = node.elems()
+            while items.next(node) is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_value(item, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Str => std.json.push_str(mut out, node.as_str() ?? ""),
+        .Null | .Bool | .Number => out.push_bytes(node.raw_bytes()),
+    }
+}
+
+/// The first step may have a dot in front; `.` alone is no step at all.
+priv fn parse_steps(path: str) -> Vec<Step> fails { SelectError } {
+    let steps: Vec<Step> = []
+    if path == "." { return steps }
+    let b: [u8] = path
+    let at = if path.starts_with(".") { 1u64 } else { 0u64 }
+    while steps.is_empty() || at < b.len() {
+        if !steps.is_empty() {
+            if b[at] == '.' {
+                at += 1
+                if at < b.len() && b[at] == '[' { fail wrong(path, "write '[' without a dot before it") }
+            } else if b[at] != '[' { fail wrong(path, "'.' or '[' is needed after '${path[0..at]}'") }
+        }
+        let to = if at < b.len() && b[at] == '[' {
+            at += 1
+            bracket(path, mut at)?
+        } else if at < b.len() && b[at] == '"' {
+            Target.Key(quoted(path, mut at)?)
+        } else {
+            let from = at
+            at = std.text.skip_bytes(path, from) { c => c != '.' && c != '[' }
+            if at == from { fail wrong(path, if from == 0 { "it is empty; use . for the whole body" } else { "a name is needed after '${path[0..from]}'" }) }
+            Target.Key(path[from..at].clone())
+        }
+        steps.push(Step { to, end: at })
+    }
+    steps
+}
+
+/// Reads what follows `[`, with the closing bracket.
+priv fn bracket(path: str, mut at: u64) -> Target fails { SelectError } {
+    let b: [u8] = path
+    let to = if at < b.len() && b[at] == '"' {
+        Target.Key(quoted(path, mut at)?)
+    } else if at < b.len() && b[at] == ']' {
+        Target.Each
+    } else {
+        let back = at < b.len() && b[at] == '-'
+        if back { at += 1 }
+        let from = at
+        at = std.text.skip_bytes(path, from) { c => std.text.is_ascii_digit(c) }
+        // An index that does not fit in 64 bits is behind the end of every array.
+        let n = if at > from { std.num.parse_u64(path[from..at].clone()) ?? std.u64.MAX } else { fail wrong(path, BRACKETS) }
+        if back { Target.FromEnd(n) } else { Target.Index(n) }
+    }
+    if at >= b.len() || b[at] != ']' { fail wrong(path, BRACKETS) }
+    at += 1
+    to
+}
+
+priv const BRACKETS: str = "brackets are [0], [-1] from the end, [] for each element or [\"name\"]"
+
+/// A name in quotes, with the escapes of JSON.
+priv fn quoted(path: str, mut at: u64) -> str fails { SelectError } {
+    std.json.get_str(path, mut at) catch { _ => fail wrong(path, "a name in quotes has no end or a wrong escape") }
+}
+
+priv fn wrong(path: str, reason: str) -> SelectError { .Path { path: path.clone(), reason: reason.clone() } }

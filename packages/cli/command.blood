@@ -15,4 +15,139 @@ pub enum ProjectCommand {
 }
 
 /// `.None` if the first word is not `run`, `test` or `vault`.
-pub fn project_command(args: [str]) -> Option<ProjectCommand> fails { Usage } { .None }
+pub fn project_command(args: [str]) -> Option<ProjectCommand> fails { Usage } {
+    if args.len == 0 { return .None }
+    match args[0] {
+        "run" => .Some(read_run(args[1..])?),
+        "test" => .Some(read_test(args[1..])?),
+        "vault" => .Some(read_vault(args[1..])?),
+        _ => .None,
+    }
+}
+
+priv struct Flags { env: Option<str> = .None, refresh: bool = false, load: bool = false, help: bool = false }
+
+/// Reads the option at `i` if it is `--help` or one of `known`.
+priv fn take_flag(args: [str], mut i: u64, known: [str], mut f: Flags) -> bool fails { Usage } {
+    let eq = args[i].find("=") ?? args[i].len()
+    let name = args[i][0..eq].clone()
+    if name != "--help" && !is_one_of(known, name) { return false }
+    let given: Option<str> = if eq < args[i].len() { .Some(args[i][eq + 1..].clone()) } else { .None }
+    i += 1
+    if name == "--env" {
+        let value = given ?? {
+            if i >= args.len || args[i].starts_with("-") { fail .MissingValue { option: name } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if value.is_empty() { fail invalid(name, value, "the name of an environment") }
+        f.env = .Some(value)
+        return true
+    }
+    if given.is_some() { fail .UnexpectedValue { option: name } }
+    match name {
+        "--refresh" => f.refresh = true,
+        "--load" => f.load = true,
+        _ => f.help = true,
+    }
+    true
+}
+
+/// What stands behind the name belongs to the request, except the options of `run` itself. The value of an option
+/// is not known here, so `-o --env` is read as `--env`.
+priv fn read_run(args: [str]) -> ProjectCommand fails { Usage } {
+    let f = Flags {}
+    let name: Option<str> = .None
+    let rest: Vec<str> = []
+    let i = 0u64
+    while i < args.len {
+        if args[i] == "--" && name.is_some() {
+            while i < args.len { rest.push(args[i].clone()); i += 1 }
+            break
+        }
+        if name.is_none() && args[i] == "-h" { return .Help(help_run()) }
+        if take_flag(args, mut i, ["--env", "--refresh"], mut f)? { continue }
+        if name.is_some() {
+            rest.push(args[i].clone())
+        } else if args[i].starts_with("-") {
+            fail .Conflict { message: "${option_name(args[i])} must follow the name of the request: bloodrush run NAME [OPTION|ITEM...]" }
+        } else {
+            name = .Some(args[i].clone())
+        }
+        i += 1
+    }
+    if f.help { return .Help(help_run()) }
+    .Run { name, env: f.env, refresh: f.refresh, rest }
+}
+
+priv fn read_test(args: [str]) -> ProjectCommand fails { Usage } {
+    let f = Flags {}
+    let names: Vec<str> = []
+    let i = 0u64
+    let options = true
+    while i < args.len {
+        if options && args[i] == "--" { options = false; i += 1; continue }
+        if options && args[i] == "-h" { return .Help(help_test()) }
+        if options && args[i].starts_with("-") {
+            if !take_flag(args, mut i, ["--env", "--load", "--refresh"], mut f)? { fail unknown_flag(args[i], ["--env", "--load", "--refresh", "--help"]) }
+            continue
+        }
+        names.push(args[i].clone())
+        i += 1
+    }
+    if f.help { return .Help(help_test()) }
+    .Test { names, env: f.env, load: f.load, refresh: f.refresh }
+}
+
+/// No message repeats a word behind the name of `vault set`: it may be the secret.
+priv fn read_vault(args: [str]) -> ProjectCommand fails { Usage } {
+    if args.len == 0 || args[0] == "-h" || args[0] == "--help" { return .Help(help_vault()) }
+    let action = args[0].clone()
+    if !is_one_of(["set", "get", "remove", "list"], action) {
+        fail .Conflict { message: "`vault` has no command '$action'; use set, get, remove or list" }
+    }
+    let f = Flags {}
+    let words: Vec<str> = []
+    let i = 1u64
+    let options = true
+    while i < args.len {
+        if options && args[i] == "--" { options = false; i += 1; continue }
+        if options && args[i] == "-h" { return .Help(help_vault()) }
+        // One dash can begin a secret.
+        if options && args[i].starts_with("--") {
+            if !take_flag(args, mut i, ["--env"], mut f)? { fail unknown_flag(args[i], ["--env", "--help"]) }
+            continue
+        }
+        words.push(args[i].clone())
+        i += 1
+    }
+    if f.help { return .Help(help_vault()) }
+    if action == "list" {
+        if words.len() > 0 { fail .Conflict { message: "`vault list` takes no name" } }
+        if f.env.is_some() { fail .Conflict { message: "`vault list` shows the secrets of all environments and takes no --env" } }
+        return .VaultList
+    }
+    if words.is_empty() { fail .Conflict { message: "a name is needed: bloodrush vault $action NAME" } }
+    if action == "set" && (words.len() > 1 || words[0].contains("=")) {
+        let name = option_name(words[0])
+        fail .Conflict { message: "a secret is not given as an argument, because the shell history and other users could see it; run `bloodrush vault set $name` and type it, or pipe it in" }
+    }
+    if words.len() > 1 { fail .Conflict { message: "`vault $action` takes one name" } }
+    let name = words[0].clone()
+    match action {
+        "set" => .VaultSet { name, env: f.env },
+        "get" => .VaultGet { name, env: f.env },
+        _ => .VaultRemove { name, env: f.env },
+    }
+}
+
+/// What stands before `=`.
+priv fn option_name(arg: str) -> str { arg[0..arg.find("=") ?? arg.len()].clone() }
+
+priv fn unknown_flag(arg: str, known: [str]) -> Usage {
+    let option = option_name(arg)
+    for k in known {
+        if std.text.damerau_levenshtein(option, k, 2) is .Some(_) { return .UnknownOption { option, suggestion: .Some(k.clone()) } }
+    }
+    .UnknownOption { option, suggestion: .None }
+}

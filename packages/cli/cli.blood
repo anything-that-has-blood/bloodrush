@@ -40,6 +40,7 @@ pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random 
     if s.help { return .Help(if command == .Load { help_load() } else { help() }) }
     if s.version { return .Version }
     check_options(s)?
+    if s.select.is_some() { check_select(s, input.args, command)? }
 
     let line = read_words(words, command)?
     let kind = s.kind
@@ -107,7 +108,7 @@ pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random 
         // A download follows redirects and fails on an error status, as in HTTPie.
         follow: s.follow || (s.download && !s.offline),
         max_redirects: s.max_redirects,
-        show_all: s.show_all || s.verbose > 0,
+        show_all: (s.show_all || s.verbose > 0) && s.select.is_none(),
         check_status: s.check_status || (s.download && !s.offline),
         offline: s.offline,
     })
@@ -131,18 +132,44 @@ priv fn check_options(s: Settings) fails { Usage } {
     }
 }
 
+/// `--select` prints values and nothing else. What the configuration file says about printing gives way to it, so that
+/// scripts work with every configuration; what is typed beside it is an error.
+priv fn check_select(s: Settings, args: [str], command: Command) fails { Usage } {
+    let typed = Settings {}
+    let words: Vec<str> = []
+    read_options(args[skipped(command)..], command, false, mut typed, mut words)?
+    let other = if typed.print.is_some() { "--print, --headers, --body or --meta" }
+        else if typed.verbose > 0 { "--verbose" }
+        else if typed.show_all { "--all" }
+        else if typed.stream { "--stream" }
+        else if s.download { "--download" }
+        else if s.offline { "--offline" }
+        else { return }
+    let reason = if other == "--offline" { "without a response there is nothing to select from" } else { "it prints the selected values and nothing else" }
+    fail .Conflict { message: "--select cannot be combined with $other: $reason; --no-select undoes it" }
+}
+
 priv struct Line { method: Option<str>, url: str, items: Vec<Item> }
 
 priv const METHODS: [str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
 
-/// `[METHOD] URL [ITEM...]`. The first word is the method if it has only letters and something follows.
+/// `[METHOD] URL [ITEM...]`.
 priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
     if words.len() == 0 || (words.len() == 1 && is_one_of(METHODS, words[0])) { fail .MissingUrl { load: command == .Load } }
-    if command == .Send && words.len() > 1 && words[0] == "load" {
-        fail .Conflict { message: "`load` must be the first word: bloodrush load [OPTIONS] [METHOD] URL [ITEM...]" }
+    if command == .Send && words.len() > 1 && is_one_of(["load", "run", "test", "vault"], words[0]) {
+        let usage = match words[0] {
+            "load" => "bloodrush load [OPTIONS] [METHOD] URL [ITEM...]",
+            "run" => "bloodrush run NAME [OPTION|ITEM...]",
+            "test" => "bloodrush test [NAME...]",
+            _ => "bloodrush vault set|get|remove|list",
+        }
+        fail .Conflict { message: "`${words[0]}` must be the first word: $usage" }
     }
-    let letters = std.text.skip_bytes(words[0], 0) { b => std.text.is_ascii_alpha(b) }
-    let has_method = words.len() > 1 && letters == words[0].len() && letters > 0 && !words[0].eq_ignore_ascii_case("localhost")
+    let has_method = words.len() > 1 && is_method(words[0], words[1])
+    // The server of a CONNECT is a proxy and its target a host, so this would send `CONNECT /` and wait for a tunnel to end.
+    if has_method && words[0].eq_ignore_ascii_case("CONNECT") {
+        fail .Conflict { message: "CONNECT cannot be sent as a request: it opens a tunnel through a proxy; to send a request through a proxy use --proxy" }
+    }
     let at = if has_method { 1u64 } else { 0u64 }
     let items: Vec<Item> = []
     for i in at + 1..words.len() {
@@ -153,6 +180,28 @@ priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
         items.push(parse_item(words[i])?)
     }
     Line { method: if has_method { .Some(std.text.ascii_upper_str(words[0])) } else { .None }, url: words[at].clone(), items }
+}
+
+/// Whether the first word is a method and not the host. Letters alone are one in any case, except `localhost`. With `-`,
+/// `_` or digits it could be a host too (`my-host name=Ada`), so then it must be in upper case, as `M-SEARCH`, and the
+/// next word must be an address and not an item.
+priv fn is_method(word: str, next: str) -> bool {
+    let letters = std.text.skip_bytes(word, 0) { b => std.text.is_ascii_alpha(b) }
+    if letters == 0 { return false }
+    if letters == word.len() { return !word.eq_ignore_ascii_case("localhost") }
+    let token = std.text.skip_bytes(word, 0) { b => (b >= 'A' && b <= 'Z') || std.text.is_ascii_digit(b) || b == '-' || b == '_' }
+    token == word.len() && is_address(next)
+}
+
+/// An item has its separator before any slash. A colon belongs to an address in `:/x`, `://`, `[::1]` and before a port.
+priv fn is_address(word: str) -> bool {
+    let b: [u8] = word
+    let at = std.text.skip_bytes(word, 0) { c => !is_special(c) && c != '/' && c != '?' }
+    if at == b.len || b[at] == '/' || b[at] == '?' { return b.len > 0 }
+    if b[at] != ':' { return false }
+    if b[0] == '[' || word[at..].starts_with("://") { return true }
+    let end = digits_from(word, at + 1)
+    (at == 0 || end > at + 1) && (end == b.len || b[end] == '/' || b[end] == '?')
 }
 
 priv fn is_one_of(set: [str], word: str) -> bool {
@@ -241,6 +290,9 @@ priv fn check_proxy(given: str, address: str) fails { Usage } {
 
 /// What to print. A file or a pipe gets the plain body, a terminal the formatted head and body.
 priv fn read_output(s: Settings, stdout_tty: bool) -> rush.core.Output {
+    if s.select.is_some() {
+        return rush.core.Output { parts: rush.core.Parts { body: true }, pretty: .None, file: s.output.clone(), quiet: s.quiet, select: s.select.clone() }
+    }
     let download = s.download && !s.offline
     let tty = stdout_tty && (download || s.output.is_none())
     let parts = s.print ?? (if s.verbose > 0 {
