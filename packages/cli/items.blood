@@ -1,9 +1,10 @@
 namespace rush.cli
 
-/// The separator of a request item, named after what it makes.
+/// The separator between a name and its value, named after what it makes.
 @derive(Copy, Eq, Show)
 priv enum Kind { Header, EmptyHeader, HeaderFile, Query, QueryFile, Data, DataFile, Json, JsonFile, File }
 
+/// One argument after the URL: a header, URL parameter, field or file. `orig` is how it was typed.
 @derive(Eq, Show)
 priv struct Item { kind: Kind, key: str, value: str, orig: str }
 
@@ -15,6 +16,11 @@ priv const SEPARATORS: [(str, Kind); 10] = [
 
 priv fn is_data(kind: Kind) -> bool {
     kind is .Data | .DataFile | .Json | .JsonFile | .File
+}
+
+/// `@-`: the body comes from stdin.
+priv fn is_stdin(item: Item) -> bool {
+    item.kind == .File && item.key.is_empty() && (item.value == "-" || item.value.starts_with("-;type="))
 }
 
 priv fn is_special(b: u8) -> bool { b == ':' || b == ';' || b == '=' || b == '@' }
@@ -40,7 +46,7 @@ priv fn parse_item(text: str) -> Item fails { Usage } {
         }
         at += 1
     }
-    fail .InvalidItem { item: rush.core.plain(text), reason: "expected Name:value, name==value, name=value, name:=json or name@file" }
+    fail .InvalidItem { item: rush.core.plain(text), reason: "expected Name:value for a header, name==value for a URL parameter, name=value or name:=json for a field, or name@file" }
 }
 
 /// Drops the backslash before a character of a separator. Others stay, for the paths of nested JSON.
@@ -79,7 +85,7 @@ priv struct Items {
     body: Option<Field> = .None,
 }
 
-priv fn read_items(items: [Item], kind: BodyKind, home: Option<str>) -> Items needs { std.sys.Fs } fails { Usage } {
+priv fn read_items(items: [Item], kind: BodyKind, home: Option<str>, stdin: Option<Vec<u8>>) -> Items needs { std.sys.Fs } fails { Usage } {
     let out = Items { json: new_tree() }
     let form = kind is .Form | .Multipart
     for item in items {
@@ -132,9 +138,10 @@ priv fn read_items(items: [Item], kind: BodyKind, home: Option<str>) -> Items ne
                 if !form && out.body.is_some() {
                     fail .InvalidItem { item: item.orig.clone(), reason: "the body can come from one file only" }
                 }
+                let bytes = if is_stdin(item) { stdin.clone() ?? { fail .InvalidItem { item: item.orig.clone(), reason: "nothing can be read from standard input here" } } } else { read_bytes(item, path, home)? }
                 let field = Field {
                     name: item.key.clone(),
-                    value: read_bytes(item, path, home)?,
+                    value: bytes,
                     file: .Some(Upload { name: std.path.file_name(path) ?? path.clone(), mime }),
                 }
                 if form { out.fields.push(move field) } else { out.body = .Some(move field) }

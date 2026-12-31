@@ -11,7 +11,7 @@ pub enum Usage {
     MissingValue { option: str },
     UnexpectedValue { option: str },
     InvalidValue { option: str, value: str, expected: str },
-    /// Options, or options and items, that exclude each other. The text is the whole message.
+    /// Arguments that exclude each other. The text is the whole message.
     Conflict { message: str },
     MissingUrl { load: bool },
     InvalidUrl { url: str, reason: str },
@@ -19,7 +19,7 @@ pub enum Usage {
     File { item: str, path: str, reason: str },
     /// `start` and `end` are columns of `key`, counted in characters from 0.
     Nested { kind: NestedError, message: str, key: str, start: u64, end: u64 },
-    /// The body comes from stdin, `--raw` or `@file`, and also from items.
+    /// Two of `--raw`, `@file` and fields such as `name=value`.
     TwoBodies,
     /// The system gave no random bytes for the multipart boundary.
     NoRandom,
@@ -46,13 +46,13 @@ pub fn describe(u: Usage) -> str {
         .Conflict { message } => message.clone(),
         .MissingUrl { load } => {
             if load {
-                "a URL is needed\nusage: bloodrush load [OPTIONS] [METHOD] URL [ITEM...]"
+                "a URL is needed\nusage: bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]"
             } else {
-                "a URL is needed\nusage: bloodrush [OPTIONS] [METHOD] URL [ITEM...]"
+                "a URL is needed\nusage: bloodrush [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]"
             }
         }
-        .InvalidUrl { url, reason } => "invalid URL '$url': $reason",
-        .InvalidItem { item, reason } => "invalid item '$item': $reason",
+        .InvalidUrl { url, reason } => "invalid URL '${hide_password(url)}': $reason",
+        .InvalidItem { item, reason } => "invalid argument '$item': $reason",
         .File { item, path, reason } => "'$item': cannot read '$path': $reason",
         .Nested { kind, message, key, start, end } => {
             let title = match kind { .Syntax => "Syntax", .Type => "Type", .Value => "Value" }
@@ -61,7 +61,15 @@ pub fn describe(u: Usage) -> str {
             for _ in start..std.num.max(end, start.saturating_add(1)) { out.push("^") }
             out
         }
-        .TwoBodies => "the request body (from stdin, --raw or a file) and request data (key=value) cannot be mixed; use --ignore-stdin to send only the items",
+        .TwoBodies => "--raw, @file and fields such as name=value cannot be combined: each of them is the whole body",
         .NoRandom => "the system gave no random bytes for the multipart boundary; set one with --boundary",
     }
+}
+
+/// `url` for a message, with `***` for the password in `user:password@`.
+priv fn hide_password(url: str) -> str {
+    let at = url.rfind("@") ?? { return url.clone() }
+    let from = (url.find("://") ?? 0) + (if url.contains("://") { 3u64 } else { 0u64 })
+    let colon = url.find_from(":", from) ?? { return url.clone() }
+    if colon < at { "${url[0..colon + 1]}***${url[at..]}" } else { url.clone() }
 }

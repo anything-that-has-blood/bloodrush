@@ -6,26 +6,30 @@ pub const VERSION: str = "0.2.0"
 pub struct Input {
     /// Without the name of the program.
     pub args: Vec<str>,
-    /// What was piped in; `.None` on a terminal. Empty input counts as none.
+    /// What was read because of `wants_stdin`. Empty input counts as none, except for `@-`.
     pub stdin: Option<Vec<u8>> = .None,
     pub stdout_tty: bool = true,
     /// Options from the configuration file, read before `args`.
     pub defaults: Vec<str> = [],
-    /// For `~/` in the paths of `@file` items.
+    /// For `~/` in the paths of files.
     pub home: Option<str> = .None,
 }
 
-/// Whether to read stdin before calling `parse`: not for `--ignore-stdin`, help, or options that are wrong anyway.
-/// Reading blocks until the other side closes, so check that stdin is not a terminal as well.
-pub fn wants_stdin(args: [str], defaults: [str]) -> bool {
+/// Whether to read stdin before calling `parse`. `@-` always asks for it. Otherwise it is the body only if `piped` says
+/// that it may be, no field, file or `--raw` gives a body, and there is no `--ignore-stdin`: reading waits until the
+/// other side closes, which may be never.
+pub fn wants_stdin(args: [str], defaults: [str], piped: bool) -> bool {
     let command = command_of(args)
     let s = Settings {}
     let words: Vec<str> = []
-    let read = try {
+    try {
         read_options(defaults, command, true, mut s, mut words)?
         read_options(args[skipped(command)..], command, false, mut s, mut words)?
-    }
-    read.is_ok() && !s.ignore_stdin && !s.help && !s.version && words.len() > 0
+        if s.help || s.version { return false }
+        let line = read_words(words, command)?
+        if line.items.any({ i => is_stdin(i) }) { return true }
+        piped && !s.ignore_stdin && s.raw.is_none() && !line.items.any({ i => is_data(i.kind) })
+    } catch { _ => false }
 }
 
 /// Everything that goes on the wire is decided here, except the answer to a Digest challenge and what a session adds.
@@ -45,13 +49,12 @@ pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random 
     let line = read_words(words, command)?
     let kind = s.kind
     let address = parse_address(line.url, s.default_scheme, s.path_as_is)?
-    let items = read_items(line.items, kind, input.home)?
+    let items = read_items(line.items, kind, input.home, input.stdin)?
     let auth = read_auth(s, address.user)?
 
-    let piped = !s.ignore_stdin && input.stdin is .Some(bytes) && bytes.len() > 0
-    let has_items = false
-    for i in line.items { if is_data(i.kind) { has_items = true } }
-    if (piped && s.raw.is_some()) || ((piped || s.raw.is_some()) && has_items) { fail .TwoBodies }
+    let has_items = line.items.any({ i => is_data(i.kind) })
+    if s.raw.is_some() && has_items { fail .TwoBodies }
+    let piped = !s.ignore_stdin && !has_items && s.raw.is_none() && input.stdin is .Some(bytes) && bytes.len() > 0
 
     let url = move address.url
     if !items.query.is_empty() {
@@ -153,16 +156,16 @@ priv struct Line { method: Option<str>, url: str, items: Vec<Item> }
 
 priv const METHODS: [str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
 
-/// `[METHOD] URL [ITEM...]`.
+/// `[METHOD] URL`, and what comes after it.
 priv fn read_words(given: [str], command: Command) -> Line fails { Usage } {
     let words = given.to_vec()
-    // Only items have separators that `rush.core.literal` protects.
+    // Only what comes after the URL has separators that `rush.core.literal` protects.
     if words.len() > 0 { words[0] = rush.core.plain(words[0]) }
     if words.len() == 0 || (words.len() == 1 && is_one_of(METHODS, words[0])) { fail .MissingUrl { load: command == .Load } }
     if command == .Send && words.len() > 1 && is_one_of(["load", "run", "test", "vault"], words[0]) {
         let usage = match words[0] {
-            "load" => "bloodrush load [OPTIONS] [METHOD] URL [ITEM...]",
-            "run" => "bloodrush run NAME [OPTION|ITEM...]",
+            "load" => "bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]",
+            "run" => "bloodrush run NAME [OPTIONS] [HEADER|PARAMETER|FIELD|FILE...]",
             "test" => "bloodrush test [NAME...]",
             _ => "bloodrush vault set|get|remove|list",
         }
@@ -176,10 +179,10 @@ priv fn read_words(given: [str], command: Command) -> Line fails { Usage } {
     let at = if has_method { 1u64 } else { 0u64 }
     let items: Vec<Item> = []
     for i in at + 1..words.len() {
-        // As an item this would be a header called `http`; nobody means that.
+        // This would be a header called `http`; nobody means that.
         let plain = rush.core.plain(words[i])
         if plain.starts_with("http://") || plain.starts_with("https://") {
-            fail .InvalidItem { item: plain, reason: "there is a URL already, '${rush.core.plain(words[at])}'" }
+            fail .InvalidItem { item: hide_password(plain), reason: "there is a URL already, '${hide_password(rush.core.plain(words[at]))}'" }
         }
         items.push(parse_item(words[i])?)
     }
@@ -188,7 +191,7 @@ priv fn read_words(given: [str], command: Command) -> Line fails { Usage } {
 
 /// Whether the first word is a method and not the host. Letters alone are one in any case, except `localhost`. With `-`,
 /// `_` or digits it could be a host too (`my-host name=Ada`), so then it must be in upper case, as `M-SEARCH`, and the
-/// next word must be an address and not an item.
+/// next word must be an address and not a field.
 priv fn is_method(word: str, next: str) -> bool {
     let letters = std.text.skip_bytes(word, 0) { b => std.text.is_ascii_alpha(b) }
     if letters == 0 { return false }
@@ -197,7 +200,7 @@ priv fn is_method(word: str, next: str) -> bool {
     token == word.len() && is_address(next)
 }
 
-/// An item has its separator before any slash. A colon belongs to an address in `:/x`, `://`, `[::1]` and before a port.
+/// A header or field has its separator before any slash. A colon belongs to an address in `:/x`, `://`, `[::1]` and before a port.
 priv fn is_address(word: str) -> bool {
     let b: [u8] = word
     let at = std.text.skip_bytes(word, 0) { c => !is_special(c) && c != '/' && c != '?' }
@@ -218,7 +221,7 @@ priv fn read_auth(s: Settings, in_url: Option<(str, str)>) -> rush.core.Auth fai
     let auth_type = s.auth_type ?? AuthType.Basic
     if s.auth is .Some(text) {
         if auth_type == .Bearer {
-            if text.is_empty() || !is_header_value(text) { fail invalid("--auth", text, "a token") }
+            if text.is_empty() || !is_header_value(text) { fail .Conflict { message: "the token of --auth is empty or has a line break or control character" } }
             return .Bearer { token: text.clone() }
         }
         let b: [u8] = text
@@ -226,7 +229,7 @@ priv fn read_auth(s: Settings, in_url: Option<(str, str)>) -> rush.core.Auth fai
         // `\:` is a colon in the user name.
         while colon < b.len() && b[colon] != ':' { colon += if b[colon] == '\\' && colon + 1 < b.len() && b[colon + 1] == ':' { 2u64 } else { 1u64 } }
         if colon >= b.len() {
-            fail .Conflict { message: "--auth has no password; write --auth '$text:PASSWORD', or '$text:' for an empty one" }
+            fail .Conflict { message: "--auth has no password; write --auth USER:PASSWORD, or USER: for an empty one. For a token add --auth-type bearer" }
         }
         let user = std.text.replace(text[0..colon].clone(), "\\:", ":")
         return credentials(auth_type, user, text[colon + 1..].clone())
@@ -260,18 +263,18 @@ priv fn pick_proxy(proxies: [str], scheme: rush.core.Scheme) -> Option<str> fail
         let address = p.clone()
         if colon < p.len() && !p[colon..].starts_with("://") && digits_from(p, colon + 1) < p.len() {
             address = p[colon + 1..].clone()
-            if name != "http" && name != "https" && name != "all" { fail invalid("--proxy", p, "http:URL, https:URL, all:URL or a URL") }
+            if name != "http" && name != "https" && name != "all" { fail invalid("--proxy", hide_password(p), "http:URL, https:URL, all:URL or a URL") }
         } else {
             name = "all"
         }
         if !address.contains("://") { address = "http://$address" }
-        check_proxy(p, address)?
+        check_proxy(hide_password(p), address)?
         if name == wanted { exact = .Some(address) } else if name == "all" { general = .Some(address) }
     }
     if exact.is_some() { exact } else { general }
 }
 
-/// Refuses now what the client could not use later. `given` is the value as typed.
+/// Refuses now what the client could not use later. `given` is the value for messages.
 priv fn check_proxy(given: str, address: str) fails { Usage } {
     let end = address.find("://") ?? 0
     let socks = match std.text.ascii_lower_str(address[0..end].clone()) {

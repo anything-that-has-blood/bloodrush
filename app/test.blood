@@ -21,7 +21,7 @@ fn test_saved(names: [str], env: Option<str>, with_load: bool, refresh: bool) ->
         let outcome = try_test(mut work, name, mut known) catch { f => Outcome { wrong: [failure_text(f)] } }
         if outcome.interrupted { return 130 }
         if !outcome.wrong.is_empty() { failed += 1 }
-        outcome.wrong = [redact(reason, known) for reason in outcome.wrong]
+        outcome.wrong = [rush.project.redact(reason, known) for reason in outcome.wrong]
         print(report_line(name, width, outcome, color))?
     }
     print("\n${chosen.len() - failed} passed, $failed failed\n")?
@@ -53,11 +53,14 @@ fn report_line(name: str, width: u64, o: Outcome, color: bool) -> str {
     out
 }
 
+/// A server that never answers must not stop a job for ever. `--timeout` in the request wins.
+priv const TIME_LIMIT: u64 = 30_000_000_000
+
 /// Nothing is printed, and stdin is never read.
 priv fn try_test(mut work: Work, name: str, mut known: Vec<str>) -> Outcome needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let ready = work.ready(name)?
     known = ready.known.clone()
-    let plan = parse(ready.words, false)?
+    let plan = parse(ready.words, .Never)?
     let busy = Busy.start("Running $name", std.sys.Stdio.is_tty(2))
     defer Busy.end(move busy)
     match move plan {
@@ -66,27 +69,46 @@ priv fn try_test(mut work: Work, name: str, mut known: Vec<str>) -> Outcome need
             if own.offline { fail refuse("the request has --offline, so there is no response") }
             own.output = rush.core.Output { parts: rush.core.Parts {}, pretty: .None, quiet: 2 }
             own.show_all = false
+            if own.transport.timeout == 0 { own.transport.timeout = TIME_LIMIT }
             let got = fetch(mut own, mut ready.token, busy)?
             // It may be another one now, and the next tests use it as well.
             if ready.token is .Some(t) {
                 known.push(t.value.clone())
                 for old in mut work.tokens { if old.source.name == t.source.name { old = t.clone() } }
             }
-            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong: rush.project.check(ready.expect, got.head, got.body, got.timing.total) }
+            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong: rush.project.check(ready.expect, got.head, got.body, got.timing.total, known) }
         }
         .Load(l) => {
             busy.on(.Request)
-            let stats = rush.load.run(rush.core.Load { live: false, report: .Quiet, file: .None, ..l }) catch { e => fail .Net(e) }
+            let own = move l
+            if own.transport.timeout == 0 { own.transport.timeout = TIME_LIMIT }
+            let stats = rush.load.run(rush.core.Load { live: false, report: .Quiet, file: .None, ..own }) catch { e => fail .Net(e) }
             let all = stats.completed + stats.failed()
             let success = if all == 0 { 0.0 } else { stats.good().to_f64() * 100.0 / all.to_f64() }
+            let wrong = rush.project.check_load(ready.expect, success, stats.rate(), [stats.latency.percentile(p.0) for p in ready.expect.latency])
+            if !wrong.is_empty() { wrong.append_move(unsuccessful(stats, ready.token is .Some(t) && t.renewable)) }
             Outcome {
                 line: "${std.text.fmt_f64_fixed(stats.rate(), 0)} requests/s  ${time_text(stats.elapsed)}",
-                wrong: rush.project.check_load(ready.expect, success, stats.rate(), [stats.latency.percentile(p.0) for p in ready.expect.latency]),
+                wrong,
                 interrupted: stats.interrupted,
             }
         }
         .Help(_) | .Version => fail refuse("the request has --help or --version, so there is no response"),
     }
+}
+
+/// What came instead of a success. `kept` says that the token is one out of the vault.
+fn unsuccessful(stats: rush.load.Stats, kept: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let refused = false
+    for c in stats.statuses {
+        if c.status >= 200 && c.status < 400 { continue }
+        out.push("${c.status}: ${c.count} responses")
+        if c.status == 401 { refused = true }
+    }
+    for kind in rush.load.ERROR_KINDS { if stats.errors[kind.index()] > 0 { out.push("${kind.text()}: ${stats.errors[kind.index()]} requests") } }
+    if refused && kept { out.push("the token was made earlier and may have expired; use --refresh for a new one") }
+    out
 }
 
 fn time_text(ns: u64) -> str {

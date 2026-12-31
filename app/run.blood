@@ -17,10 +17,7 @@ struct Ready { words: Vec<str>, expect: rush.project.Expect, token: Option<Token
 fn open_work(env: Option<str>, refresh: bool) -> Work needs { std.sys.Fs, std.sys.Env } fails { Failure } {
     let project = rush.project.open(".") catch { e => fail .Project(e) }
     let chosen = if env.is_some() { env.clone() } else { std.sys.Env.var_non_empty("BLOODRUSH_ENV") }
-    // An environment that does not exist is an error for the vault as well.
-    for l in project.list() {
-        if (try project.secrets(l.name, chosen)) is .Err(e) && e is .Unknown { .. } { fail .Project(e.clone()) }
-    }
+    project.check_env(chosen) catch { e => fail .Project(e) }
     Work { project, env: chosen, refresh }
 }
 
@@ -54,9 +51,9 @@ fn Work.ready(mut w: Work, name: str) -> Ready needs { std.sys.Host, std.sys.Thr
 priv fn Work.token(mut w: Work, source: rush.project.TokenCommand) -> Token needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     for t in w.tokens { if t.source.name == source.name { return t.clone() } }
     let kept: Option<str> = .None
-    if !w.refresh { kept = rush.vault.token(w.scope(), source.name) catch { e => fail .Vault(e) } }
+    if !w.refresh { kept = rush.vault.token(w.scope(), source.name, source.command) catch { e => fail .Vault(e) } }
     let token = Token { scope: w.scope(), source: source.clone(), value: "", renewable: true }
-    if kept is .Some(value) { token.value = value.clone() } else { token.renew()? }
+    if kept is .Some(value) { token.value = value.clone() } else { token.renew(w.refresh)? }
     w.tokens.push(token.clone())
     token
 }
@@ -69,8 +66,9 @@ fn run_saved(name: Option<str>, env: Option<str>, refresh: bool, rest: [str]) ->
     }
     let ready = work.ready(wanted)?
     for word in rest { ready.words.push(word.clone()) }
-    let plan = parse(ready.words, true) catch {
-        Failure.Usage(u) => { fail refuse(redact(rush.cli.describe(u), ready.known)) }
+    // In a loop such as `while read`, stdin belongs to the loop, and in a job it may never end.
+    let plan = parse(ready.words, .Named) catch {
+        Failure.Usage(u) => { fail refuse(rush.project.redact(rush.cli.describe(u), ready.known)) }
         _ => ?
     }
     act(move plan, ready.token)?
@@ -89,14 +87,5 @@ fn table(rows: [(str, str)]) -> str {
         }
         out.push("\n")
     }
-    out
-}
-
-/// `text` with every known value replaced, the longest first, since one can be a part of another.
-fn redact(text: str, known: [str]) -> str {
-    let values = known.to_vec()
-    values.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
-    let out = text.clone()
-    for v in values { if !v.is_empty() { out = out.replace(v, "***") } }
     out
 }

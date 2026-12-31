@@ -36,7 +36,7 @@ test "secrets belong to a project and an environment" {
                 assert !remove(in_project(other, .None), "password")?
             }
 
-            keep_token(plain, "api", "t", .None)?
+            keep_token(plain, "api", "make", "t", .None)?
             assert list("/a")? == [Stored { name: "password", env: .Some("staging") }, Stored { name: "password", env: .None }]
             assert !remove(plain, "api")?
             assert remove(staging, "password")?
@@ -54,7 +54,7 @@ test "reading creates nothing" {
         provide { std.sys.Env.Fixed(vars(t.join("config")?)?) } {
             let s = in_project("/a", .None)
             assert get(s, "password")? is .None
-            assert token(s, "api")? is .None
+            assert token(s, "api", "make")? is .None
             assert list("/a")?.is_empty()
             assert !remove(s, "password")?
             assert !std.sys.Fs.exists(t.join("config")?)?
@@ -125,7 +125,7 @@ test "a damaged file or a wrong key is an error and stays as it is" {
 
 test "every flipped byte is detected" {
     let key = [1u8; 32]
-    let entries: Vec<Entry> = [Entry { project: "/a", env: .None, token: false, name: "n", value: "v", expires: .None }]
+    let entries: Vec<Entry> = [Entry { project: "/a", env: .None, token: false, name: "n", value: "v", expires: .None, command: .None }]
     let text = seal(entries, key, [2u8; 12])?
     assert unseal("p", std.bytes.of_str(text), key)?[0].value == "v"
     let file = std.json.decode<Sealed>(text)?
@@ -150,19 +150,19 @@ test "tokens end" {
         provide { std.sys.Env.Fixed(vars(t.path())?), std.sys.Clock.Test } {
             let s = in_project("/a", .None)
             let staging = in_project("/a", .Some("staging"))
-            keep_token(s, "short", "one", .Some(60_000_000_000))?
-            keep_token(s, "long", "two", .Some(std.u64.MAX))?
-            keep_token(s, "open", "three", .None)?
+            keep_token(s, "short", "make", "one", .Some(60_000_000_000))?
+            keep_token(s, "long", "make", "two", .Some(std.u64.MAX))?
+            keep_token(s, "open", "make", "three", .None)?
             set(s, "short", "a secret with the same name")?
-            assert token(s, "short")? == Option.Some("one")
-            assert token(staging, "short")? is .None
-            assert token(in_project("/b", .None), "short")? is .None
+            assert token(s, "short", "make")? == Option.Some("one")
+            assert token(staging, "short", "make")? is .None
+            assert token(in_project("/b", .None), "short", "make")? is .None
             std.sys.Clock.Test.advance(std.time.seconds(61))
-            assert token(s, "short")? is .None
-            assert token(s, "long")? == Option.Some("two")
-            assert token(s, "open")? == Option.Some("three")
-            keep_token(s, "open", "four", .None)?
-            assert token(s, "open")? == Option.Some("four")
+            assert token(s, "short", "make")? is .None
+            assert token(s, "long", "make")? == Option.Some("two")
+            assert token(s, "open", "make")? == Option.Some("three")
+            keep_token(s, "open", "make", "four", .None)?
+            assert token(s, "open", "make")? == Option.Some("four")
             assert get(s, "short")? == Option.Some("a secret with the same name")
             // The write above dropped the ended token.
             assert read_vault(t.path())?.len() == 3
@@ -293,4 +293,39 @@ test "a relative directory is refused" {
             assert !std.sys.Fs.exists("some")?
         }
     }
+}
+
+test "a token is only for the command that made it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.join("config")?)?) } {
+            let s = in_project("/a", .None)
+            keep_token(s, "api", "login as ada", "one", .None)?
+            assert token(s, "api", "login as ada")? == Option.Some("one")
+            assert token(s, "api", "login as bob")? is .None
+            keep_token(s, "api", "login as bob", "two", .None)?
+            assert read_vault(config_dir()?)?.len() == 1
+        }
+    }
+}
+
+test "one process at a time makes a token, for each project, environment and name" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.join("config")?)?) } {
+            let held = lock_token(in_project("/a", .None), "api")?
+            defer std.sys.Fs.Lock.release(move held)
+            // Each of these would wait for ever if the lock were the same.
+            for other in [(in_project("/b", .None), "api"), (in_project("/a", .Some("x")), "api"), (in_project("/a", .None), "web")] {
+                std.sys.Fs.Lock.release(move lock_token(other.0, other.1)?)
+            }
+        }
+    }
+}
+
+test "a vault of version 0.2 can be read" {
+    let old = "[{\"project\":\"/a\",\"env\":null,\"token\":true,\"name\":\"api\",\"value\":\"v\",\"expires\":null}]"
+    assert std.json.decode<Vec<Entry>>(old)?[0].command is .None
 }

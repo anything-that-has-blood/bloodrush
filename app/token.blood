@@ -4,42 +4,64 @@ namespace bloodrush
 /// The token of a request. One out of the vault is `renewable`: the server may refuse it before its time is over.
 struct Token { scope: rush.vault.Scope, source: rush.project.TokenCommand, value: str, renewable: bool }
 
-/// Runs the command, and keeps what it prints. That happens once in a run.
-fn Token.renew(mut t: Token) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+/// Far more than any token.
+priv const MAX_TOKEN: u64 = 1 << 16
+
+/// Runs the command, and keeps what it prints. That happens once in a run. If another process made a new token in the
+/// meantime, that one is used, unless `always`.
+fn Token.renew(mut t: Token, always: bool) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     let source = t.source.clone()
     let scope = t.scope.clone()
+    // Another project or environment can have a token of the same name.
+    let own = "${source.name} ${scope.env ?? ""} ${scope.project}"
     let running = std.sys.Env.var_non_empty("BLOODRUSH_REFRESHING") ?? ""
-    if running.split(",").contains(source.name) { fail refuse("the command of [auth.${source.name}] needs its own token; it must work without `auth = \"${source.name}\"`") }
-    let command = std.sys.command("env")
-    if scope.env is .Some(env) { std.sys.arg(mut command, "BLOODRUSH_ENV=$env") }
-    std.sys.arg(mut command, "BLOODRUSH_REFRESHING=${if running.is_empty() { "" } else { "$running," }}${source.name}")
-    for word in ["sh", "-c", source.command.clone()] { std.sys.arg(mut command, word) }
-    std.sys.in_dir(mut command, scope.project)
-    let (exit, printed) = run_command(command, "Getting a token for ${source.name}") catch { e => fail refuse("cannot run the command of [auth.${source.name}]: ${std.sys.IoKind.message(e.kind)}") }
-    if !(exit is .Code { code: 0 }) { fail refuse("the command of [auth.${source.name}] ${exit_text(exit)}") }
-    let .Some(value) = token_in(printed) else { fail refuse("the command of [auth.${source.name}] must print the token and nothing else") }
-    rush.vault.keep_token(scope, source.name, value, source.lifetime) catch { e => fail .Vault(e) }
-    t.value = value
-    t.renewable = false
-}
-
-/// Its standard output. What it says on stderr goes to ours as it comes.
-priv fn run_command(command: std.sys.Command, task: str) -> (std.sys.Exit, Vec<u8>) needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
-    let busy = Busy.start(task, std.sys.Stdio.is_tty(2))
+    if running.split("\n").contains(own) { fail refuse("the command of [auth.${source.name}] needs its own token; it must work without `auth = \"${source.name}\"`") }
+    let busy = Busy.start("Getting a token for ${source.name}", std.sys.Stdio.is_tty(2))
     defer Busy.end(move busy)
     busy.on(.Request)
+    let lock = rush.vault.lock_token(scope, source.name) catch { e => fail .Vault(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    t.renewable = false
+    if !always {
+        let other = rush.vault.token(scope, source.name, source.command) catch { e => fail .Vault(e) }
+        if other is .Some(value) && value != t.value { t.value = value.clone(); return }
+    }
+    let command = std.sys.command("env")
+    if scope.env is .Some(env) { std.sys.arg(mut command, "BLOODRUSH_ENV=$env") }
+    std.sys.arg(mut command, "BLOODRUSH_REFRESHING=${if running.is_empty() { "" } else { "$running\n" }}$own")
+    for word in ["sh", "-c", source.command.clone()] { std.sys.arg(mut command, word) }
+    std.sys.in_dir(mut command, scope.project)
+    let (exit, printed) = run_command(command, busy) catch { e => fail refuse("cannot run the command of [auth.${source.name}]: ${std.sys.IoKind.message(e.kind)}") }
+    let .Some(x) = exit else { fail refuse("the command of [auth.${source.name}] printed far more than a token") }
+    if !(x is .Code { code: 0 }) { fail refuse("the command of [auth.${source.name}] ${exit_text(x)}") }
+    let .Some(value) = token_in(printed) else { fail refuse("the command of [auth.${source.name}] must print the token and nothing else") }
+    rush.vault.keep_token(scope, source.name, source.command, value, source.lifetime) catch { e => fail .Vault(e) }
+    t.value = value
+}
+
+/// Its exit and its standard output. What it says on stderr goes to ours as it comes. A program that it left running in
+/// the background does not hold it up. One that prints more than any token is ended, and has no exit.
+priv fn run_command(command: std.sys.Command, busy: Busy) -> (Option<std.sys.Exit>, Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
     let said = std.bytes.Bytes.new()
     let printed = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
     try {
-        while child.read_stderr_some(mut said)? > 0 {
-            busy.quiet()
-            let _ = try std.sys.Stdio.write_err_bytes(said)
-            said.clear()
+        while exit is .None && printed.len() <= MAX_TOKEN {
+            exit = child.wait_within(50_000_000)?
+            // Takes what is there, also from a program that has ended.
+            while (try child.read_stderr_within(mut said, 0)) is .Ok(n) && n > 0 { }
+            while printed.len() <= MAX_TOKEN && (try child.read_stdout_within(mut printed, 0)) is .Ok(n) && n > 0 { }
+            if said.len() > 0 {
+                busy.quiet()
+                let _ = try std.sys.Stdio.write_err_bytes(said)
+                said.clear()
+                busy.on(.Request)
+            }
         }
-        while child.read_stdout_some(mut printed)? > 0 { }
     } catch { e => { std.sys.IoChild.abort(move child); fail e } }
-    (std.sys.IoChild.wait(move child)?, std.bytes.Bytes.into_vec(move printed))
+    if exit is .None { std.sys.IoChild.abort(move child) } else { let _ = std.sys.IoChild.wait(move child)? }
+    (exit, std.bytes.Bytes.into_vec(move printed))
 }
 
 fn exit_text(exit: std.sys.Exit) -> str {

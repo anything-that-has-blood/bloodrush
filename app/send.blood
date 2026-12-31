@@ -181,7 +181,7 @@ priv fn renewed(request: rush.core.Request, head: rush.core.Head, mut plan: rush
     let .Some(t) = token else { return .None }
     if !t.renewable || head.status != 401 || rush.core.header(request.headers, "authorization") != .Some("Bearer ${t.value}") { return .None }
     let fresh = t.clone()
-    fresh.renew()?
+    fresh.renew(false)?
     let again = request.clone()
     for h in mut again.headers { if h.name.eq_ignore_ascii_case("authorization") { h.value = "Bearer ${fresh.value}" } }
     plan.auth = .Bearer { token: fresh.value.clone() }

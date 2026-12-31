@@ -6,6 +6,8 @@ priv const MAX_SECRET: u64 = 1 << 20
 
 fn vault_set(name: str, env: Option<str>) -> u8 needs { std.sys.Host } fails { Failure } {
     let scope = open_work(env, false)?.scope()
+    // Before anybody types a value for nothing.
+    rush.vault.check_name(name) catch { e => fail .Vault(e) }
     let typed = std.sys.Stdio.is_tty(0)
     let bytes = if typed {
         std.sys.Tty.prompt_no_echo("Value of ${printable(place_of(name, scope.env))}: ", MAX_SECRET) catch {

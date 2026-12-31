@@ -14,13 +14,27 @@ pub enum ProjectCommand {
     Help(str),
 }
 
-/// `.None` if the first word is not `run`, `test` or `vault`.
+/// `.None` if the first word is not `run`, `test`, `vault` or `help`.
 pub fn project_command(args: [str]) -> Option<ProjectCommand> fails { Usage } {
     if args.len == 0 { return .None }
     match args[0] {
         "run" => .Some(read_run(args[1..])?),
         "test" => .Some(read_test(args[1..])?),
         "vault" => .Some(read_vault(args[1..])?),
+        "help" => help_for(args[1..]),
+        _ => .None,
+    }
+}
+
+/// `help`, and `help` with the name of a command. `help name=value` is a request to a host of that name.
+priv fn help_for(words: [str]) -> Option<ProjectCommand> {
+    if words.len > 1 { return .None }
+    match if words.len == 0 { "" } else { words[0].clone() } {
+        "" => .Some(.Help(help())),
+        "load" => .Some(.Help(help_load())),
+        "run" => .Some(.Help(help_run())),
+        "test" => .Some(.Help(help_test())),
+        "vault" => .Some(.Help(help_vault())),
         _ => .None,
     }
 }
@@ -70,7 +84,7 @@ priv fn read_run(args: [str]) -> ProjectCommand fails { Usage } {
         if name.is_some() {
             rest.push(args[i].clone())
         } else if args[i].starts_with("-") {
-            fail .Conflict { message: "${option_name(args[i])} must follow the name of the request: bloodrush run NAME [OPTION|ITEM...]" }
+            fail .Conflict { message: "${option_name(args[i])} must follow the name of the request: bloodrush run NAME [OPTIONS]" }
         } else {
             name = .Some(args[i].clone())
         }
@@ -89,7 +103,7 @@ priv fn read_test(args: [str]) -> ProjectCommand fails { Usage } {
         if options && args[i] == "--" { options = false; i += 1; continue }
         if options && args[i] == "-h" { return .Help(help_test()) }
         if options && args[i].starts_with("-") {
-            if !take_flag(args, mut i, ["--env", "--load", "--refresh"], mut f)? { fail unknown_flag(args[i], ["--env", "--load", "--refresh", "--help"]) }
+            if !take_flag(args, mut i, ["--env", "--load", "--refresh"], mut f)? { fail not_for_test(args[i]) }
             continue
         }
         names.push(args[i].clone())
@@ -143,6 +157,15 @@ priv fn read_vault(args: [str]) -> ProjectCommand fails { Usage } {
 
 /// What stands before `=`.
 priv fn option_name(arg: str) -> str { arg[0..arg.find("=") ?? arg.len()].clone() }
+
+/// The options of a request are in the file, and `run` takes more of them.
+priv fn not_for_test(arg: str) -> Usage {
+    let name = option_name(arg)
+    // `-vF` is `-v` and more.
+    let first = if name.starts_with("--") { name } else { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..std.num.min(name.len(), 2)]) }
+    if spec_index(first, .Send) is .None { return unknown_flag(arg, ["--env", "--load", "--refresh", "--help"]) }
+    .Conflict { message: "$name is an option of a request: add it to `send` in bloodrush.toml, or use it with bloodrush run NAME" }
+}
 
 priv fn unknown_flag(arg: str, known: [str]) -> Usage {
     let option = option_name(arg)

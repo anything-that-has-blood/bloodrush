@@ -28,7 +28,7 @@ test "run keeps everything behind the name in its order" {
 }
 
 test "what is wrong with run" {
-    assert read(["run", "-v", "login"]) == "-v must follow the name of the request: bloodrush run NAME [OPTION|ITEM...]"
+    assert read(["run", "-v", "login"]) == "-v must follow the name of the request: bloodrush run NAME [OPTIONS]"
     assert read(["run", "--auth=a:b", "login"]).starts_with("--auth must follow")
     assert read(["run", "--", "login"]).starts_with("-- must follow")
     assert read(["run", "login", "--env"]) == "--env needs a value"
@@ -42,7 +42,10 @@ test "test takes names and options in any order" {
     assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { names: ["a", "b"], env: .Some("x"), load: true, refresh: true })
     assert project_command(["test", "--", "--load"])? == .Some(.Test { names: ["--load"], env: .None, load: false, refresh: false })
     assert read(["test", "--laod"]) == "unknown option --laod; did you mean --load?"
-    assert read(["test", "-v"]) == "unknown option -v"
+    assert read(["test", "-x9"]).starts_with("-x9 is an option of a request")
+    assert read(["test", "-v", "a"]).contains("bloodrush run NAME")
+    assert read(["test", "--timeout=3"]).starts_with("--timeout is an option of a request")
+    assert read(["test", "-é"]) == "unknown option -é"
 }
 
 test "vault" {
@@ -66,6 +69,14 @@ test "a secret as an argument is refused and not repeated" {
         assert !read(args).contains("hunter2")
         assert read(args).contains("run `bloodrush vault set pw` and type it") || read(args) == "unknown option --value"
     }
+}
+
+test "help is a command too" {
+    assert project_command(["help"])? == .Some(.Help(help()))
+    assert project_command(["help", "load"])? == .Some(.Help(help_load()))
+    assert project_command(["help", "vault"])? == .Some(.Help(help_vault()))
+    assert read(["help", "a=b"]) == "none"
+    assert read(["help/x"]) == "none"
 }
 
 test "each project command has its help" {

@@ -1,12 +1,13 @@
 namespace rush.project
 
 /// What differs from the expectation, one sentence each; empty if nothing does. `body` is decoded, `total` nanoseconds.
-pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Vec<str> {
+/// No sentence shows a value of `known`.
+pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64, known: [str]) -> Vec<str> {
     let out: Vec<str> = []
-    if expect.status is .Some(status) && head.status != status { out.push("status is ${head.status}, expected $status") }
+    if !expect.status.is_empty() && !expect.status.contains(head.status) { out.push("status is ${head.status}, expected ${std.text.join(["$s" for s in expect.status], " or ")}") }
     if expect.time is .Some(limit) && total > limit { out.push("took ${duration(total)}, expected at most ${duration(limit)}") }
     for h in expect.headers {
-        if check_header(head.headers, h.0, h.1) is .Some(reason) { out.push(reason) }
+        if check_header(head.headers, h.0, h.1, known) is .Some(reason) { out.push(reason) }
     }
     for b in expect.body {
         let values = rush.render.select(body, b.0, false) catch {
@@ -15,7 +16,7 @@ pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Ve
                 return out
             }
             rush.render.SelectError.Missing { .. } => {
-                out.push("body ${printable(b.0)} is missing, expected ${short(b.1)}")
+                out.push("body ${printable(b.0)} is missing, expected ${short(b.1, known)}")
                 continue
             }
             e => {
@@ -23,25 +24,25 @@ pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Ve
                 continue
             }
         }
-        if check_value(b.0, values, b.1) is .Some(reason) { out.push(reason) }
+        if check_value(b.0, values, b.1, known) is .Some(reason) { out.push(reason) }
     }
     out
 }
 
 /// Of a header that comes more than once, one must match.
-priv fn check_header(headers: [rush.core.Header], name: str, expected: str) -> Option<str> {
+priv fn check_header(headers: [rush.core.Header], name: str, expected: str, known: [str]) -> Option<str> {
     let first: Option<str> = .None
     for h in headers {
         if !h.name.eq_ignore_ascii_case(name) { continue }
         if h.value.contains(expected) { return .None }
         if first.is_none() { first = .Some(h.value.clone()) }
     }
-    let wanted = "expected it to contain \"${short(expected)}\""
-    .Some(if first is .Some(v) { "header $name is \"${short(v)}\", $wanted" } else { "header $name is missing, $wanted" })
+    let wanted = "expected it to contain \"${short(expected, known)}\""
+    .Some(if first is .Some(v) { "header $name is \"${short(v, known)}\", $wanted" } else { "header $name is missing, $wanted" })
 }
 
 /// `values` are what the path leads to. With `[]` in it they are compared as one list.
-priv fn check_value(path: str, values: [str], expected: str) -> Option<str> {
+priv fn check_value(path: str, values: [str], expected: str, known: [str]) -> Option<str> {
     let actual = if values.len() == 1 && !path.contains("[]") { values[0].clone() } else {
         let list = "["
         for i in 0..values.len() {
@@ -52,7 +53,9 @@ priv fn check_value(path: str, values: [str], expected: str) -> Option<str> {
         list
     }
     if same_json(actual, expected) { return .None }
-    .Some("body ${printable(path)} is ${short(actual)}, expected ${short(expected)}")
+    // Servers escape in different ways; `known` is searched for in one of them.
+    match (try std.json.Value.parse(actual)) { .Ok(.Str { value }) => actual = quoted_json(value), _ => {} }
+    .Some("body ${printable(path)} is ${short(actual, known)}, expected ${short(expected, known)}")
 }
 
 priv fn same_json(a: str, b: str) -> bool {
@@ -117,8 +120,30 @@ priv fn decimal(x: f64, decimals: u8) -> str {
 }
 
 /// A value for one line of the terminal.
-priv fn short(text: str) -> str {
+priv fn short(value: str, known: [str]) -> str {
+    // First, or the beginning of a secret would stay.
+    let text = redact(value, known)
     let end = std.num.min(text.len(), 200)
     while !text.is_char_boundary(end) { end -= 1 }
     if end < text.len() { "${printable(text[0..end].clone())}..." } else { printable(text) }
+}
+
+/// `text` with every known value replaced, as it is or inside a JSON string. The longest first, since one can be a part
+/// of another.
+pub fn redact(text: str, known: [str]) -> str {
+    let values = known.to_vec()
+    for v in known {
+        let inside = quoted_json(v)
+        values.push(inside[1..inside.len() - 1].clone())
+    }
+    values.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for v in values { if !v.is_empty() { out = out.replace(v, "***") } }
+    out
+}
+
+priv fn quoted_json(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    std.text.from_utf8_lossy(out)
 }

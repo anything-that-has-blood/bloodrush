@@ -78,6 +78,7 @@ priv fn read_auth(s: Source, v: toml.Value, name: str) -> Auth fails { ProjectEr
         return Auth { name: name.clone(), way: .Command(TokenCommand { name: name.clone(), command: c.clone(), lifetime: expires }) }
     }
     let secret: Vec<Piece> = [.Text("--auth=")]
+    let name_pieces: Vec<Piece> = []
     if token is .Some(t) {
         secret.append_move(parse_pieces(s, t, under(at, "token"))?)
     } else {
@@ -85,13 +86,14 @@ priv fn read_auth(s: Source, v: toml.Value, name: str) -> Auth fails { ProjectEr
         for piece in u {
             if piece is .Text(t) && t.contains(":") { fail bad(s, under(at, "user"), "a user can't contain \":\"") }
         }
+        name_pieces = u.clone()
         secret.append_move(move u)
         secret.push(.Text(":"))
         secret.append_move(parse_pieces(s, password ?? { fail bad(s, at, "${title(at)} needs password") }, under(at, "password"))?)
     }
     let options: Vec<Vec<Piece>> = [[.Text("--auth-type=$kind")]]
     options.push(move secret)
-    Auth { name: name.clone(), way: .Options(options) }
+    Auth { name: name.clone(), way: .Options { words: options, user: name_pieces } }
 }
 
 priv fn read_request(s: Source, auths: [Auth], v: toml.Value, name: str) -> Saved fails { ProjectError } {
@@ -188,9 +190,14 @@ priv fn read_expect(s: Source, value: toml.Value, at: str) -> Expect fails { Pro
         let here = under(at, e.key)
         match e.key {
             "status" => {
-                let .Int { v } = e.value else { fail bad(s, here, "status must be a number such as 200") }
-                if v < 100 || v > 999 { fail bad(s, here, "status must be a number such as 200") }
-                out.status = .Some(v.to_u16())
+                let wrong = "status must be a number such as 200, or a list such as [200, 204]"
+                let list: Vec<toml.Value> = match e.value { .Array { items } => items.clone(), one => [one.clone()] }
+                for status in list {
+                    let .Int { v } = status else { fail bad(s, here, wrong) }
+                    if v < 100 || v > 999 { fail bad(s, here, wrong) }
+                    out.status.push(v.to_u16())
+                }
+                if out.status.is_empty() { fail bad(s, here, wrong) }
             }
             "time" => out.time = .Some(time(s, e.value, here)?),
             "headers" => for h in table(s, e.value, here)? {

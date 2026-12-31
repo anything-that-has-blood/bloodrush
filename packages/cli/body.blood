@@ -10,7 +10,7 @@ priv fn plain_content(kind: BodyKind, move bytes: Vec<u8>) -> Content fails { Us
     let mime = match kind {
         .Auto | .Json => "application/json",
         .Form => FORM_TYPE.clone(),
-        .Multipart => { fail .Conflict { message: "--multipart needs items: name=value or name@file" } }
+        .Multipart => { fail .Conflict { message: "--multipart needs fields: name=value or name@file" } }
     }
     Content { body: move bytes, mime: .Some(mime) }
 }

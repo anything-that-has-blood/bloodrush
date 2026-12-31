@@ -20,7 +20,7 @@ pub struct Scope { pub project: str, pub env: Option<str> }
 pub struct Stored { pub name: str, pub env: Option<str> }
 
 pub fn set(scope: Scope, name: str, value: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
-    put(scope, name, false, value, .None)?
+    put(scope, name, .None, value, .None)?
 }
 
 /// The variable `BLOODRUSH_SECRET_NAME` wins, then the value for `scope.env`, then the one without an environment.
@@ -52,22 +52,32 @@ pub fn list(project: str) -> Vec<Stored> needs { std.sys.Clock, std.sys.Env, std
     [Stored { name: e.name.clone(), env: e.env.clone() } for e in read_vault(config_dir()?)? if !e.token && e.project == project]
 }
 
-/// The kept token of `[auth.NAME]`, unless its time is over.
-pub fn token(scope: Scope, auth: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
+/// The kept token of `[auth.NAME]`, unless its time is over or another command made it.
+pub fn token(scope: Scope, auth: str, command: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
     check_name(auth)?
     let entries = read_vault(config_dir()?)?
     let now = std.sys.Clock.wall().ns
-    entries.retain { e => !is_expired(e, now) }
+    let maker: Option<str> = .Some(command.clone())
+    entries.retain { e => !is_expired(e, now) && e.command == maker }
     find(entries, scope, auth, true)
 }
 
 /// `lifetime` is nanoseconds; without it the token is used until a server refuses it.
-pub fn keep_token(scope: Scope, auth: str, value: str, lifetime: Option<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
+pub fn keep_token(scope: Scope, auth: str, command: str, value: str, lifetime: Option<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
     let expires: Option<i64> = match lifetime {
         .Some(ns) => .Some(std.sys.Clock.wall().ns.saturating_add(std.num.min(ns, std.i64.MAX.to_u64()).to_i64())),
         .None => .None,
     }
-    put(scope, auth, true, value, expires)?
+    put(scope, auth, .Some(command.clone()), value, expires)?
+}
+
+/// Waits until no other process makes a token for `[auth.NAME]`. Two at a time would use the same refresh token, and
+/// many servers then refuse both. Release it with `std.sys.Fs.Lock.release`.
+pub fn lock_token(scope: Scope, auth: str) -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs } fails { VaultError } {
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${scope.project}\0${scope.env ?? ""}\0$auth")))
+    let path = std.path.join(config_dir()?, "token-${digest[0..16]}")
+    make_private_dirs(path)?
+    std.sys.Fs.lock_path(path) catch { e => fail io_error(path, e) }
 }
 
 /// The error as a sentence for people, without control characters.
@@ -91,7 +101,8 @@ priv fn printable(text: str) -> str {
     out
 }
 
-priv fn check_name(name: str) fails { VaultError } {
+/// Fails for a name that no secret can have.
+pub fn check_name(name: str) fails { VaultError } {
     let b: [u8] = name
     for c in b { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-') { fail .Name { name: name.clone() } } }
     if b.len == 0 { fail .Name { name: "" } }
@@ -114,8 +125,8 @@ priv fn find(entries: [Entry], scope: Scope, name: str, token: bool) -> Option<s
 
 priv fn is_expired(e: Entry, now: i64) -> bool { if e.expires is .Some(t) { t <= now } else { false } }
 
-/// Replaces the entry with the same name, and drops the tokens whose time is over.
-priv fn put(scope: Scope, name: str, token: bool, value: str, expires: Option<i64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
+/// Replaces the entry with the same name, which is a token if it has a command, and drops the tokens whose time is over.
+priv fn put(scope: Scope, name: str, command: Option<str>, value: str, expires: Option<i64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
     check_name(name)?
     let dir = config_dir()?
     make_private_dirs(vault_path(dir))?
@@ -126,7 +137,7 @@ priv fn put(scope: Scope, name: str, token: bool, value: str, expires: Option<i6
         .None => Vault { key: find_key(dir)? ?? make_key(dir)?, entries: [] },
     }
     let now = std.sys.Clock.wall().ns
-    vault.entries.retain { e => !is_expired(e, now) && !is_for(e, scope, name, token) }
-    vault.entries.push(Entry { project: scope.project.clone(), env: scope.env.clone(), token, name: name.clone(), value: value.clone(), expires })
+    vault.entries.retain { e => !is_expired(e, now) && !is_for(e, scope, name, command.is_some()) }
+    vault.entries.push(Entry { project: scope.project.clone(), env: scope.env.clone(), token: command.is_some(), command: command.clone(), name: name.clone(), value: value.clone(), expires })
     write_vault(dir, vault)?
 }

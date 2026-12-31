@@ -41,8 +41,8 @@ priv const SPECS: [Spec; 52] = [
     Spec { opt: .Verify, long: "--verify", value: true },
     Spec { opt: .Insecure, long: "--insecure" },
     Spec { opt: .Proxy, long: "--proxy", value: true },
-    Spec { opt: .UnixSocket, long: "--unix-socket", value: true },
-    Spec { opt: .Http2, long: "--http2" },
+    Spec { opt: .UnixSocket, long: "--unix-socket", value: true, scope: .Send },
+    Spec { opt: .Http2, long: "--http2", scope: .Send },
     Spec { opt: .IgnoreStdin, long: "--ignore-stdin", short: "-I" },
     Spec { opt: .Output, long: "--output", short: "-o", value: true },
     Spec { opt: .Pretty, long: "--pretty", value: true, scope: .Send },
@@ -108,7 +108,7 @@ priv const MISSING: [Missing; 56] = [
     Missing { name: "-F", instead: "use --multipart with name=value and name@path", scope: .Load },
     Missing { name: "--proxy-header", scope: .Load },
     Missing { name: "--proxy-http-version", scope: .Load }, Missing { name: "--proxy-http2", scope: .Load },
-    Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
+    Missing { name: "--http-version", instead: "`load` uses HTTP/1.1", scope: .Load },
     Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
     Missing { name: "--disable-compression", instead: "write Accept-Encoding: after the URL to leave the header out", scope: .Load },
     Missing { name: "--redirect", scope: .Load }, Missing { name: "-r", scope: .Load },
@@ -187,6 +187,7 @@ priv fn spec_index(name: str, command: Command) -> Option<u64> {
 
 /// Why `name` isn't an option of `command`: gone, of the other command, or misspelled.
 priv fn refuse(name: str, command: Command) -> Usage {
+    if name == "--env" || name == "--refresh" { return .Conflict { message: "$name goes after the command that uses it, as in bloodrush run NAME $name${if name == "--env" { " staging" } else { "" }}" } }
     for m in MISSING {
         if m.name == name && in_scope(m.scope, command) { return .Unsupported { option: name.clone(), instead: m.instead.clone() } }
     }
