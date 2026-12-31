@@ -73,7 +73,7 @@ fn record(httpie: str, file: str) needs { std.sys.Host } fails { std.sys.IoError
         for w in words { std.sys.arg(mut command, w) }
         std.sys.in_dir(mut command, temp.path())
         let r = std.sys.Process.run_status(command)?
-        if r.status != .Code { code: 0 } { std.sys.Stdio.eprintln("${title(words)}: ${r.stderr}") }
+        if r.status != (std.sys.Exit.Code { code: 0 }) { std.sys.Stdio.eprintln("${title(words)}: ${r.stderr}") }
         out.push("${title(words)}\n${normal(r.stdout)}\n\u{1e}\n")
     }
     std.sys.write_text(file, out)?

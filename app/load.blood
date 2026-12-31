@@ -1,0 +1,7 @@
+/// The load generator: runs it and prints its report.
+namespace bloodrush
+
+fn load(plan: rush.core.Load) -> u8 needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let stats = rush.load.run(plan) catch { e => fail .Net(e) }
+    if stats.interrupted { 130 } else if stats.completed == 0 { 1 } else { 0 }
+}

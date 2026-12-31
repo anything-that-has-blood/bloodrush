@@ -60,6 +60,16 @@ pub fn open_session(session: rush.core.Session, url: rush.core.Url) -> Session n
     s
 }
 
+/// A session without a file, for the cookies of one chain of redirects. Don't `save` it.
+pub fn memory_session() -> Session {
+    Session { path: "", headers: [], auth: .None, cookies: [], writable: false, given: [] }
+}
+
+/// Keeps the cookies that `request` sends, for its host only.
+pub fn take_cookies(mut s: Session, request: rush.core.Request) needs { std.sys.Clock } {
+    if rush.core.header(request.headers, "cookie") is .Some(line) { add_given(mut s.cookies, line, request.url, now()) }
+}
+
 /// Takes over what the command line gives, then completes the request with what the session holds.
 /// `auth` is that of the command line; if there is none, it becomes that of the session.
 pub fn apply(mut s: Session, mut request: rush.core.Request, mut auth: rush.core.Auth) needs { std.sys.Clock } {
