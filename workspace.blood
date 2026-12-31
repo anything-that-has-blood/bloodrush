@@ -1,6 +1,6 @@
 /// Bloodrush: an HTTP client and load generator for the terminal.
 Workspace {
-    members: ["packages/core", "packages/cli", "packages/client", "packages/render", "packages/load", "packages/load/bench", "packages/store", "app", "site"]
+    members: ["packages/core", "packages/cli", "packages/client", "packages/render", "packages/load", "packages/load/bench", "packages/store", "app", "site", "tests/fixture", "tests/e2e"]
     toolchain: "0.0.28"
     grants: [
         // The HTTP stack of the client: TLS root certificates and sockets.

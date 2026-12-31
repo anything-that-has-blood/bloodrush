@@ -1,0 +1,121 @@
+/// Shows on stderr that something takes long, from a thread of its own.
+namespace bloodrush
+
+@derive(Copy, Eq)
+priv enum What {
+    Nothing,
+    /// Waits for the server, or receives a body that is shown when it is complete.
+    Request,
+    /// Waits for the other side of the pipe on stdin.
+    Input,
+    /// `rush.store` draws the progress; only a stall needs a word.
+    Download,
+}
+
+priv struct State { what: What, since: u64, received: u64, drawn: bool, warned: bool, server: str }
+
+/// End it with `Busy.end`. Before anything is printed, call `quiet`, or the lines mix.
+pub linear struct Busy { state: std.sync.Shared<std.sync.Mutex<State>>, thread: Option<std.sys.Thread<()>>, alive: std.sync.Sink<u8> }
+
+/// The thread ends as soon as the sink of `alive` is gone.
+priv linear struct Watch { state: std.sync.Shared<std.sync.Mutex<State>>, alive: std.sync.Channel<u8>, tty: bool }
+
+/// How long nothing may happen before it is mentioned.
+priv const PATIENCE: u64 = 500_000_000
+priv const STALL: u64 = 2_000_000_000
+priv const INPUT_PATIENCE: u64 = 10_000_000_000
+
+/// Without a terminal on stderr there is no animation, only one line about a stdin that never ends.
+pub fn Busy.start(server: str, tty: bool) -> Busy needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
+    let state = std.sync.Shared.new_mutex(State { what: .Nothing, since: 0, received: 0, drawn: false, warned: false, server: server.clone() })
+    let options = std.sys.Thread.Options { name: .Some("busy"), stack_bytes: .Some(131_072) }
+    let ended = std.sync.Channel.new<u8>(1)
+    let alive = ended.sink()
+    match move std.sys.Thread.spawn(Watch { state: state.share(), alive: move ended, tty }, options, { move w => watch(move w) }) {
+        .Ok(t) => Busy { state: move state, thread: .Some(move t), alive: move alive },
+        .Err(e) => {
+            // It works without the animation as well.
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            release(move arg)
+            Busy { state: move state, thread: .None, alive: move alive }
+        }
+    }
+}
+
+priv fn release(move w: Watch) {
+    let Watch { state, alive, .. } = move w
+    std.sync.Channel.release(move alive)
+    state.release_mutex()
+}
+
+priv fn watch(move w: Watch) needs { std.sys.Clock, std.sys.Stdio } {
+    let frame = 0u64
+    while w.alive.recv_timeout(80_000_000) is .Err(.Timeout) {
+        let now = std.sys.Clock.now()
+        // Drawing happens under the lock, so that no line comes after `quiet`.
+        std.sync.Shared.with_mutex(w.state, { mut s =>
+            let line = line_of(s, now.saturating_sub(s.since), w.tty)
+            if !line.is_empty() {
+                if w.tty {
+                    let _ = try std.sys.Stdio.write_err_bytes("\r${FRAMES[frame % FRAMES.len()]} $line\x1b[K")
+                    s.drawn = true
+                } else {
+                    std.sys.Stdio.eprintln("bloodrush: $line")
+                    s.warned = true
+                }
+            }
+        })
+        frame += 1
+    }
+    release(move w)
+}
+
+priv const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// What to show now, or nothing.
+fn line_of(s: State, waited: u64, tty: bool) -> str {
+    let seconds = waited / 1_000_000_000
+    if !tty {
+        return if s.what == .Input && waited >= INPUT_PATIENCE && !s.warned { "still reading the request body from stdin; use --ignore-stdin if there is none" } else { "" }
+    }
+    match s.what {
+        .Nothing => "",
+        .Request => if waited < PATIENCE { "" }
+            else if s.received > 0 { "Receiving, ${rush.store.size_text(s.received)}" }
+            else { "Waiting for ${s.server}, $seconds s" },
+        .Input => if waited < 2 * PATIENCE { "" } else { "Reading the request body from stdin; use --ignore-stdin if there is none" },
+        .Download => if waited < STALL { "" } else { "${rush.store.size_text(s.received)}, no data for $seconds s" },
+    }
+}
+
+fn Busy.on(b: Busy, what: What) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(b.state, { mut s => s.what = what; s.since = now; s.received = 0 })
+}
+
+/// Bytes arrived. A stalled download starts to count again.
+fn Busy.got(b: Busy, bytes: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(b.state, { mut s =>
+        s.received += bytes
+        if s.what == .Download { s.since = now }
+    })
+}
+
+/// Clears the line and says no more until the next `on`.
+pub fn Busy.quiet(b: Busy) needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(b.state, { mut s =>
+        if s.drawn { let _ = try std.sys.Stdio.write_err_bytes("\r\x1b[K") }
+        s.drawn = false
+        s.what = .Nothing
+    })
+}
+
+pub fn Busy.end(move b: Busy) needs { std.sys.Stdio } {
+    b.quiet()
+    let Busy { state, thread, alive } = move b
+    alive.close()
+    std.sync.Sink.release(move alive)
+    match move thread { .Some(t) => std.sys.Thread.join(move t), .None => {} }
+    state.release_mutex()
+}

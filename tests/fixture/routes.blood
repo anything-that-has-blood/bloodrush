@@ -1,0 +1,370 @@
+/// What the fixture answers. Pure, so that the paths can be tested without a socket.
+namespace fixture
+
+/// A request as it arrived. `raw` is every byte of it; over TLS and HTTP/2 it is empty.
+pub struct Seen {
+    pub method: str,
+    pub target: str,
+    pub version: str,
+    pub headers: Vec<(str, Vec<u8>)>,
+    pub body: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
+/// How the body goes out.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// With Content-Length.
+    Whole,
+    /// In chunks of `size` bytes with a pause after each.
+    Chunked { size: u64, pause_ms: u64 },
+    /// With Content-Length, `size` bytes at a time.
+    Drip { size: u64, pause_ms: u64 },
+    /// Promises `missing` bytes more than it sends, then closes.
+    Cut { missing: u64 },
+    /// Sends the first chunks and closes without the last one.
+    CutChunked,
+    /// Without a length: the end of the connection is the end of the body.
+    UntilClose,
+    /// Never answers.
+    Hang,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(str, Vec<u8>)>,
+    pub body: Vec<u8>,
+    pub style: Style = .Whole,
+    pub wait_ms: u64 = 0,
+}
+
+pub fn Reply.new(status: u16, content_type: str, move body: Vec<u8>) -> Reply {
+    let headers: Vec<(str, Vec<u8>)> = []
+    if !content_type.is_empty() { headers.push(("Content-Type", std.bytes.of_str(content_type))) }
+    Reply { status, headers: move headers, body: move body }
+}
+
+fn Reply.with(move r: Reply, name: str, value: str) -> Reply {
+    r.headers.push((name.clone(), std.bytes.of_str(value)))
+    r
+}
+
+fn Reply.styled(move r: Reply, style: Style) -> Reply {
+    r.style = style
+    r
+}
+
+pub fn Seen.header(s: Seen, name: str) -> Option<str> {
+    for h in s.headers {
+        if h.0.eq_ignore_ascii_case(name) { return .Some(lossy(h.1)) }
+    }
+    .None
+}
+
+pub fn Seen.path(s: Seen) -> str {
+    let target = origin_form(s.target)
+    match (try target.find("?")) { .Ok(at) => target[0..at].clone(), .Err(_) => target }
+}
+
+pub fn Seen.query(s: Seen, name: str) -> Option<str> {
+    for pair in pairs(s.query_text()) {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn Seen.query_text(s: Seen) -> str {
+    match (try s.target.find("?")) { .Ok(at) => s.target[at + 1..s.target.len()].clone(), .Err(_) => "" }
+}
+
+/// The path and query of `http://host/path?query`, which is what a proxy gets.
+priv fn origin_form(target: str) -> str {
+    if !target.starts_with("http://") { return target.clone() }
+    match (try target.find_from("/", 7)) { .Ok(at) => target[at..target.len()].clone(), .Err(_) => "/" }
+}
+
+/// Bytes that are not UTF-8 become a question mark.
+pub fn lossy(bytes: [u8]) -> str {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => text,
+        .Err(_) => {
+            let out = ""
+            for b in bytes { if b < 128 { out.push_byte(b) } else { out.push("?") } }
+            out
+        }
+    }
+}
+
+priv fn pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let (name, value) = match (try part.find("=")) {
+            .Ok(at) => (part[0..at].clone(), part[at + 1..part.len()].clone()),
+            .Err(_) => (part.clone(), ""),
+        }
+        out.push((decoded(name), decoded(value)))
+    }
+    out
+}
+
+priv fn decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
+}
+
+priv fn quoted(mut out: std.bytes.Bytes, text: str) { std.json.push_str(mut out, text) }
+
+/// The request as JSON: method, target, version, headers in their order and spelling, and the body as text and as hexadecimal.
+pub fn echo(s: Seen) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"method\":")
+    quoted(mut out, s.method)
+    out.push_str(",\"target\":")
+    quoted(mut out, s.target)
+    out.push_str(",\"version\":")
+    quoted(mut out, s.version)
+    out.push_str(",\"headers\":{")
+    let first = true
+    for h in s.headers {
+        if !first { out.push_str(",") }
+        first = false
+        quoted(mut out, h.0)
+        out.push_str(":")
+        quoted(mut out, lossy(h.1))
+    }
+    out.push_str("},\"body\":")
+    quoted(mut out, lossy(s.body))
+    out.push_str(",\"bytes\":")
+    out.push_u64(s.body.len())
+    out.push_str(",\"hex\":")
+    quoted(mut out, if s.body.len() <= 4096 { std.enc.hex_str(s.body) } else { "" })
+    out.push_str("}")
+    Reply.new(200, "application/json", std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn number(text: str, otherwise: u64) -> u64 { std.num.parse_u64(text) ?? otherwise }
+
+/// Bytes 0, 1, 2 ... 250, 0, 1 ...: a wrong offset shows.
+pub fn pattern(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn text(status: u16, body: str) -> Reply { Reply.new(status, "text/plain; charset=utf-8", std.bytes.of_str(body)) }
+priv fn json(status: u16, body: str) -> Reply { Reply.new(status, "application/json", std.bytes.of_str(body)) }
+
+priv const SAMPLE: str = r#"{"zeta":1,"alpha":[1,2,{"b":null,"a":true}],"name":"Zoë 日本","big":12345678901234567890,"float":1.50}"#
+
+pub fn answer(s: Seen) -> Reply {
+    let path = s.path()
+    let part = [p.clone() for p in path.split("/")]
+    // "/status/404" is ["", "status", "404"].
+    let first = if part.len() > 1 { part[1].clone() } else { "" }
+    let second = if part.len() > 2 { part[2].clone() } else { "" }
+    let third = if part.len() > 3 { part[3].clone() } else { "" }
+    match first {
+        "" => text(200, "fixture\n"),
+        "echo" => echo(s),
+        "raw" => Reply.new(200, "text/plain", s.raw.clone()),
+        "status" => {
+            let code = std.num.clamp(number(second, 400), 200, 599).to_u16()
+            let r = if code == 204 || code == 304 { Reply.new(code, "", []) } else { text(code, "status $code\n") }
+            if code >= 300 && code < 400 && code != 304 { r.with("Location", "/echo") } else { r }
+        },
+        "delay" => {
+            let r = text(200, "late\n")
+            r.wait_ms = number(second, 1000)
+            r
+        },
+        "hang" => text(200, "").styled(.Hang),
+        "redirect" => {
+            let left = number(second, 1)
+            let code = number(s.query("status") ?? "302", 302).to_u16()
+            let query = if s.query_text().is_empty() { "" } else { "?${s.query_text()}" }
+            text(code, "hop\n").with("Location", if left <= 1 { "/echo" } else { "/redirect/${left - 1}$query" })
+        },
+        // Also to another origin.
+        "redirect-to" => text(number(s.query("status") ?? "302", 302).to_u16(), "over there\n").with("Location", s.query("url") ?? "/echo"),
+        "loop" => text(302, "again\n").with("Location", "/loop"),
+        "stream" => {
+            let body = ""
+            for i in 0..number(second, 3) { body.push("{\"line\":$i}\n") }
+            let pause = number(s.query("pause") ?? "0", 0)
+            json(200, body).styled(.Chunked { size: 11, pause_ms: pause })
+        },
+        "chunked" => json(200, SAMPLE).styled(.Chunked { size: 7, pause_ms: 0 }),
+        "gzip" => json(200, SAMPLE).coded("gzip"),
+        "deflate" => json(200, SAMPLE).coded("deflate"),
+        "raw-deflate" => json(200, SAMPLE).coded("raw-deflate"),
+        "br" => json(200, SAMPLE).coded("br"),
+        "zstd" => json(200, SAMPLE).coded("zstd"),
+        // Says gzip, but is not.
+        "bad-gzip" => json(200, SAMPLE).with("Content-Encoding", "gzip"),
+        "basic-auth" => {
+            let want = "Basic ${std.enc.base64_str(std.bytes.of_str("$second:$third"), .Standard)}"
+            if s.header("Authorization") == .Some(want) { json(200, "{\"authenticated\":true}") }
+            else { text(401, "no\n").with("WWW-Authenticate", "Basic realm=\"fixture\"") }
+        },
+        "bearer" => {
+            if s.header("Authorization") == .Some("Bearer $second") { json(200, "{\"authenticated\":true}") }
+            else { text(401, "no\n").with("WWW-Authenticate", "Bearer") }
+        },
+        "digest-auth" => digest(s, second, third),
+        "cookies" => cookies(s, second),
+        "sse" => {
+            let body = "event: hello\nid: 1\ndata: {\"n\":1}\n\ndata: two\ndata: lines\n\n: comment\n\ndata: end\n\n"
+            Reply.new(200, "text/event-stream", std.bytes.of_str(body)).styled(.Chunked { size: 20, pause_ms: number(s.query("pause") ?? "0", 0) })
+        },
+        "range" => range(s, number(second, 1000)),
+        "download" => {
+            let name = s.query("name") ?? "report.txt"
+            Reply.new(200, "text/plain", std.bytes.of_str("downloaded\n")).with("Content-Disposition", "attachment; filename=\"$name\"")
+        },
+        "bytes" => Reply.new(200, "application/octet-stream", pattern(std.num.min(number(second, 100), 100_000_000))),
+        "json" => json(200, SAMPLE),
+        // Creates a user from a JSON object, for the samples of the website.
+        "users" => {
+            let given = lossy(s.body)
+            json(201, if given.starts_with("{") && given.len() > 2 { "{\"id\":7,${given[1..].clone()}" } else { "{\"id\":7}" }).with("Location", "/users/7")
+        },
+        "json-as-text" => text(200, SAMPLE),
+        "bad-json" => json(200, "{\"open\": [1, 2"),
+        "html" => Reply.new(200, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html><title>Hi</title><p>é</p>\n")),
+        "xml" => Reply.new(200, "application/xml", std.bytes.of_str("<?xml version=\"1.0\"?><a><b c=\"1\">x</b></a>")),
+        "latin1" => Reply.new(200, "text/plain; charset=iso-8859-1", [0x63, 0x61, 0x66, 0xe9, 0x0a]),
+        // Sequences that would change the title and the colours of a terminal.
+        "control" => {
+            let r = text(200, "a\u{1b}]0;owned\u{7}b\u{1b}[31mred\n")
+            r.headers.push(("X-Trick", std.bytes.of_str("x\u{1b}[2Jy")))
+            r
+        },
+        "cut" => text(200, "only the start").styled(.Cut { missing: 100 }),
+        "cut-chunked" => text(200, "only the start").styled(.CutChunked),
+        "drip" => text(200, "drip drip drip\n").styled(.Drip { size: 5, pause_ms: number(s.query("pause") ?? "20", 20) }),
+        "until-close" => text(200, "until the end\n").styled(.UntilClose),
+        "many-headers" => {
+            let r = text(200, "many\n")
+            for i in 0..number(second, 80) { r.headers.push(("X-Header-$i", std.bytes.of_str("value $i"))) }
+            r
+        },
+        "repeated" => text(200, "twice\n").with("X-Twice", "one").with("X-Twice", "two"),
+        "load" => {
+            // 1 in 4 fails on /load/mixed; the caller counts, see main.blood.
+            text(200, "ok")
+        },
+        _ => text(404, "no such path\n"),
+    }
+}
+
+fn Reply.coded(move r: Reply, coding: str) -> Reply {
+    r.body = match coding {
+        "gzip" => std.compress.gzip.compress(r.body),
+        "deflate" => std.compress.deflate.deflate_zlib(r.body),
+        "raw-deflate" => std.compress.deflate.deflate(r.body),
+        "br" => brotli.compress(r.body),
+        _ => std.compress.zstd.compress(r.body),
+    }
+    r.with("Content-Encoding", if coding == "raw-deflate" { "deflate" } else { coding })
+}
+
+/// The cookies of the request by name, `/cookies/set?a=1` and `/cookies/expire?a=`.
+priv fn cookies(s: Seen, what: str) -> Reply {
+    match what {
+        "set" | "expire" => {
+            let r = text(302, "done\n").with("Location", "/cookies")
+            for pair in pairs(s.query_text()) {
+                let life = if what == "set" { "" } else { "; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0" }
+                r.headers.push(("Set-Cookie", std.bytes.of_str("${pair.0}=${pair.1}; Path=/$life")))
+            }
+            r
+        },
+        _ => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"cookies\":{")
+            let first = true
+            for piece in (s.header("Cookie") ?? "").split(";") {
+                let piece = piece.trim()
+                let .Ok(at) = try piece.find("=") else { continue }
+                if !first { out.push_str(",") }
+                first = false
+                quoted(mut out, piece[0..at])
+                out.push_str(":")
+                quoted(mut out, piece[at + 1..piece.len()])
+            }
+            out.push_str("}}")
+            Reply.new(200, "application/json", std.bytes.Bytes.into_vec(move out))
+        }
+    }
+}
+
+/// `len` bytes of the pattern, or the part that `Range: bytes=N-` or `bytes=N-M` asks for.
+priv fn range(s: Seen, len: u64) -> Reply {
+    let whole = pattern(std.num.min(len, 10_000_000))
+    let ask = s.header("Range") ?? ""
+    let same = match s.header("If-Range") { .Some(tag) => tag == "\"v1\"", .None => true }
+    if !ask.starts_with("bytes=") || !same {
+        return Reply.new(200, "application/octet-stream", move whole).with("Accept-Ranges", "bytes").with("ETag", "\"v1\"")
+    }
+    let wanted = ask[6..ask.len()].clone()
+    let ends = wanted.split("-")
+    let from = number(if ends.len() > 0 { ends[0].clone() } else { "" }, 0)
+    let last = number(if ends.len() > 1 { ends[1].clone() } else { "" }, std.u64.MAX - 1)
+    let to = std.num.min(last + 1, whole.len())
+    if from >= whole.len() || from >= to {
+        return text(416, "no such range\n").with("Content-Range", "bytes */${whole.len()}")
+    }
+    let total = whole.len()
+    Reply.new(206, "application/octet-stream", whole.view_of()[from..to].to_vec())
+        .with("Content-Range", "bytes $from-${to - 1}/$total").with("Accept-Ranges", "bytes").with("ETag", "\"v1\"")
+}
+
+priv const NONCE: str = "dcd98b7102dd2f0e8b11d0f600bfb0c093"
+
+/// RFC 7616 with MD5 or, for `?algorithm=SHA-256`, SHA-256. `?qop=none` leaves qop out, as RFC 2069.
+priv fn digest(s: Seen, user: str, password: str) -> Reply {
+    let sha = s.query("algorithm") == .Some("SHA-256")
+    let with_qop = s.query("qop") != .Some("none")
+    let ask = "Digest realm=\"fix, ture\", nonce=\"$NONCE\", opaque=\"5ccc069c\"${if with_qop { ", qop=\"auth,auth-int\"" } else { "" }}, algorithm=${if sha { "SHA-256" } else { "MD5" }}"
+    let refused = text(401, "no\n").with("WWW-Authenticate", ask)
+    let given = s.header("Authorization") ?? ""
+    if !given.starts_with("Digest ") { return refused }
+    let field = directives(given[7..given.len()])
+    let a1 = hash(sha, "$user:fix, ture:$password")
+    let a2 = hash(sha, "${s.method}:${s.target}")
+    let want = if with_qop { hash(sha, "$a1:$NONCE:${field_of(field, "nc")}:${field_of(field, "cnonce")}:auth:$a2") } else { hash(sha, "$a1:$NONCE:$a2") }
+    let right = field_of(field, "username") == user && field_of(field, "uri") == s.target && field_of(field, "opaque") == "5ccc069c" && field_of(field, "response") == want
+    let complete = !with_qop || (field_of(field, "qop") == "auth" && field_of(field, "nc") == "00000001" && !field_of(field, "cnonce").is_empty())
+    if right && complete { json(200, "{\"authenticated\":true}") } else { refused }
+}
+
+priv fn field_of(fields: Map<str, str>, name: str) -> str { fields.lookup(name) ?? "" }
+
+priv fn hash(sha: bool, text: str) -> str {
+    if sha { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) } else { std.enc.hex_str(std.crypto.md5(std.bytes.of_str(text))) }
+}
+
+/// `a="1, 2", b=3` as a map.
+fn directives(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let name = ""
+    let value = ""
+    let state = 0u8 // 0 in the name, 1 in a bare value, 2 in quotes
+    for c in text.chars() {
+        let code: u32 = c
+        match state {
+            0 => if code == 0x3d { state = 1 } else if code != 0x20 && code != 0x2c { std.text.push_char(mut name, c) },
+            2 => if code == 0x22 { state = 1 } else { std.text.push_char(mut value, c) },
+            _ => if code == 0x22 { state = 2 } else if code == 0x2c {
+                out.insert(name.trim(), value.trim())
+                name = ""
+                value = ""
+                state = 0
+            } else { std.text.push_char(mut value, c) },
+        }
+    }
+    if !name.is_empty() { out.insert(name.trim(), value.trim()) }
+    out
+}

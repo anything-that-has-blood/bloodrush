@@ -1,0 +1,6 @@
+/// Runs the built `bloodrush` against the fixture and checks what it prints, how it ends and what the server received.
+Package {
+    name: "e2e"
+    entry: "e2e.main"
+    deps: []
+}

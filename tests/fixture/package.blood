@@ -1,0 +1,10 @@
+/// The server that the end-to-end tests talk to, in the spirit of httpbin. It is never part of a release.
+Package {
+    name: "fixture"
+    entry: "fixture.main"
+    deps: [
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

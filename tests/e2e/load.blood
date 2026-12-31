@@ -1,0 +1,27 @@
+/// `bloodrush load` against the fixture.
+namespace e2e
+
+priv fn many(name: str, args: Vec<str>) -> Case { let all: Vec<str> = ["load"]; for a in args { all.push(a.clone()) }; Case { name: "load: $name", args: all } }
+
+fn load_cases() -> Vec<Case> {
+    [
+        go("reset the counters", ["-I", "-q", "{http}/count/reset"]),
+        Case { out: ["Summary:", "Success rate:", "100.00%", "Requests/sec:", "Status code distribution:", "[200] 500 responses"], out_not: ["Error distribution"], ..many("-n and -c", ["-n", "500", "-c", "10", "--no-tui", "{http}/load"]) },
+        Case { out: ["\"load\":500"], ..go("the server got every request, on 10 connections", ["-I", "{http}/count"]) },
+        Case { out: ["[200] 300 responses", "[500] 100 responses"], ..many("statuses are counted apart", ["-n", "400", "-c", "4", "{http}/load/mixed"]) },
+        Case { out: ["[200]"], at_least_ms: 950, at_most_ms: 3000, ..many("-z", ["-z", "1s", "-c", "4", "{http}/load"]) },
+        Case { out: ["[200] 50 responses"], at_least_ms: 800, at_most_ms: 2500, ..many("-q", ["-n", "50", "-q", "50", "-c", "5", "{http}/load"]) },
+        Case { out: ["\"summary\"", "\"successRate\""], out_not: ["Summary:"], ..many("json", ["-n", "20", "-c", "2", "--output-format", "json", "{http}/load"]) },
+        Case { out: ["request-start"], out_not: ["Summary:"], ..many("csv", ["-n", "20", "-c", "2", "--output-format", "csv", "{http}/load"]) },
+        Case { exact: .Some(""), ..many("quiet", ["-n", "20", "-c", "2", "--output-format", "quiet", "{http}/load"]) },
+        Case { exact: .Some(""), after: [("r.json", "\"summary\"")], ..many("-o", ["-n", "20", "-c", "2", "--output-format", "json", "-o", "r.json", "{http}/load"]) },
+        Case { code: 130, interrupt_ms: 700, out: ["Stopped before the end", "[200]"], at_most_ms: 3000, ..many("Ctrl-C prints what there is", ["-z", "30s", "-c", "4", "{http}/load"]) },
+        Case { code: 1, err: ["bloodrush: error: "], ..many("nothing listens", ["-n", "10", "-c", "2", "http://127.0.0.1:1/"]) },
+        Case { out: ["[200] 100 responses"], ..many("--disable-keepalive", ["-n", "100", "-c", "5", "--disable-keepalive", "{http}/load"]) },
+        Case { out: ["[200] 200 responses"], ..many("https", ["-n", "200", "-c", "5", "--verify={dir}/ca.pem", "{tls}/load"]) },
+        Case { code: 1, ..many("https with an unknown certificate", ["-n", "2", "-c", "1", "{tls}/load"]) },
+        Case { out: ["[200] 20 responses"], ..many("an http proxy", ["-n", "20", "-c", "2", "--proxy=http:{http}", "http://nowhere.invalid/load"]) },
+        Case { code: 1, err: ["only http:// proxies"], ..many("SOCKS5 is refused with a reason", ["-n", "20", "-c", "2", "--proxy=all:socks5h://ada:secret@{socks}", "http://nowhere.invalid/load"]) },
+        Case { out: ["\u{1b}[J", "[200] 100 responses"], env: ["NO_COLOR=1"], tty: true, ..many("the live view on a terminal", ["-n", "100", "-c", "2", "-q", "100", "{http}/load"]) },
+    ]
+}

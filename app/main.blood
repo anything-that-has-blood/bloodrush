@@ -1,6 +1,104 @@
+/// The program `bloodrush`: what the command line asks for, done with the other packages.
 namespace bloodrush
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodrush: not built yet")
-    1
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } {
+    let outcome: Result<u8, Failure> = try { run()? }
+    match outcome {
+        .Ok(code) => code,
+        .Err(.Usage(u)) => { say_error(rush.cli.describe(u)); 1 }
+        .Err(.Store(e)) => { say_error(rush.store.message(e)); 1 }
+        .Err(.Net(e)) => { say_error(explain(e)); rush.core.exit_code(e) }
+        .Err(.Io(e)) => { say_error("${e.path}: ${std.sys.IoKind.message(e.kind)}"); 1 }
+        // The reader of a pipe, such as `head`, has seen enough.
+        .Err(.PipeClosed) => 0,
+    }
+}
+
+/// Everything that ends a run early.
+enum Failure { Usage(rush.cli.Usage), Store(rush.store.StoreError), Net(rush.core.NetError), Io(std.sys.IoError), PipeClosed }
+
+priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } fails { Failure } {
+    let args = std.os.args()
+    let defaults = rush.store.default_options() catch { e => fail .Store(e) }
+    let stdin: Option<Vec<u8>> = .None
+    if rush.cli.wants_stdin(args, defaults) && !std.sys.Stdio.is_tty(0) { stdin = .Some(read_input()?) }
+    let input = rush.cli.Input {
+        args: move args, stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
+    }
+    let plan = rush.cli.parse(input) catch { u => fail .Usage(u) }
+    match move plan {
+        .Help(text) => { print(text)?; 0 }
+        .Version => { print("bloodrush ${rush.cli.VERSION}\n")?; 0 }
+        .Send(s) => { let own = move s; send(mut own)? }
+        .Load(l) => load(l)?,
+    }
+}
+
+priv fn read_input() -> Vec<u8> needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads } fails { Failure } {
+    let busy = Busy.start("", std.sys.Stdio.is_tty(2))
+    defer Busy.end(move busy)
+    busy.on(.Input)
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => fail .Io(e) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn print(bytes: [u8]) needs { std.sys.Stdio } fails { Failure } {
+    let open = std.sys.Stdio.write_out_or_broken_pipe(bytes) catch { e => fail .Io(e) }
+    if !open { fail .PipeClosed }
+}
+
+fn say_error(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodrush: error: $text") }
+fn say_warning(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodrush: warning: $text") }
+
+/// What went wrong on the network, and what to do about it.
+fn explain(e: rush.core.NetError) -> str {
+    let text = match e {
+        .Dns { host } => "cannot find the host $host; check the name and the network",
+        .Connect { address, detail } => "cannot connect to $address: $detail; check the port and that the server is running",
+        .Timeout { phase } => "timeout $phase; allow more time with --timeout or --connect-timeout",
+        .Tls { detail } => "TLS: $detail",
+        .TlsVersion { host } => "$host does not offer TLS 1.3, and Bloodrush uses no older version",
+        .Protocol { detail } => detail.clone(),
+        .Closed => "the server closed the connection without an answer; try again",
+        .TooManyRedirects { max } => "more than $max redirects; allow more with --max-redirects",
+    }
+    printable(text)
+}
+
+/// The names in a message can come from a server, so characters that drive a terminal become `?`.
+fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if std.text.is_term_hazard(c) { out.push("?") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+fn is_no_color() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("NO_COLOR").is_some() }
+
+/// `http_proxy`, `https_proxy` or `all_proxy` for this address, unless `no_proxy` names the host.
+fn proxy_of_environment(url: rush.core.Url) -> Option<str> needs { std.sys.Env } {
+    if either("no_proxy") is .Some(list) { if is_exempt(list, url) { return .None } }
+    let own = either(match url.scheme { .Http => "http_proxy", .Https => "https_proxy" })
+    let .Some(address) = (if own.is_some() { own } else { either("all_proxy") }) else { return .None }
+    .Some(if address.contains("://") { address.clone() } else { "http://$address" })
+}
+
+/// The variable in lower case, else in upper case.
+priv fn either(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(value) { return .Some(value.clone()) }
+    std.sys.Env.var_non_empty(std.text.ascii_upper_str(name))
+}
+
+/// Whether `no_proxy` names the host, a domain above it, or everything with `*`. An entry may have a port.
+fn is_exempt(list: str, url: rush.core.Url) -> bool {
+    let host = std.text.ascii_lower_str(url.host)
+    let port = ":${url.port}"
+    for entry in list.split(",") {
+        let name = std.text.ascii_lower_str(entry.trim())
+        if name == "*" { return true }
+        if name.ends_with(port) && name != host { name = name[0..name.len() - port.len()].clone() }
+        if name.starts_with(".") { name = name[1..name.len()].clone() }
+        if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+        if !name.is_empty() && (host == name || host.ends_with(".$name")) { return true }
+    }
+    false
 }

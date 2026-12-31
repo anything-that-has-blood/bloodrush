@@ -1,0 +1,272 @@
+/// One request: session, redirects, digest authentication, and printing or saving the answer.
+namespace bloodrush
+
+/// A body that is formatted has to fit into memory; one that passes through has no limit.
+priv const MAX_SHOWN: u64 = 1 << 30
+
+/// Where the output goes, and how.
+priv linear struct Printer {
+    place: Place,
+    style: rush.render.Style,
+    /// The last thing printed was a body, and the output is no terminal: a separator has to come before the next message.
+    apart: bool,
+}
+
+priv linear enum Place { Stdout, Stderr, File { fd: std.os.Fd, path: str }, Nowhere }
+
+priv fn Printer.put(p: Printer, bytes: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    if bytes.len == 0 { return }
+    match p.place {
+        .Stdout => print(bytes)?,
+        .Stderr => { let _ = try std.sys.Stdio.write_err_bytes(bytes) }
+        .File { fd, .. } => std.sys.Fs.write_all(fd, bytes) catch { e => fail .Io(e) },
+        .Nowhere => {}
+    }
+}
+
+priv fn Printer.close(move p: Printer) needs { std.sys.Fs } {
+    let Printer { place, .. } = move p
+    match move place { .File { fd, .. } => std.sys.Fs.close_quiet(move fd), .Stdout | .Stderr | .Nowhere => {} }
+}
+
+priv fn open_printer(o: rush.core.Output) -> Printer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure } {
+    // Standard output may be the downloaded file.
+    let on_terminal = (o.file.is_none() || o.download) && std.sys.Stdio.is_tty(if o.download { 2 } else { 1 })
+    let place = if o.file is .Some(path) && !o.download {
+        let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail .Io(e) }
+        Place.File { fd: move fd, path: path.clone() }
+    } else if o.quiet > 0 { Place.Nowhere } else if o.download { Place.Stderr } else { Place.Stdout }
+    Printer { place: move place, style: rush.render.Style.new(o.pretty, on_terminal, is_no_color()), apart: false }
+}
+
+priv fn print_request(mut p: Printer, r: rush.core.Request, plan: rush.core.Send) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    let parts = plan.output.parts
+    if !parts.request_head && !parts.request_body { return }
+    let out = std.bytes.Bytes.new()
+    if p.apart { out.push_str("\n\n") }
+    if parts.request_head { rush.render.request_head(r, if plan.transport.http2 { .Http2 } else { .Http11 }, p.style, mut out) }
+    if parts.request_body {
+        rush.render.body(rush.core.header(r.headers, "content-type") ?? "", r.body, p.style, mut out)
+        if p.style.tty { out.push_str("\n\n") }
+    }
+    p.apart = parts.request_body && !p.style.tty
+    p.put(out)?
+}
+
+/// Runs the plan and gives the exit status.
+fn send(mut plan: rush.core.Send) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+    let start = plan.request.url.clone()
+    // Cookies also live from one redirect to the next when there is no session.
+    let session = rush.store.memory_session()
+    let to_save = plan.session.is_some()
+    if plan.session is .Some(asked) {
+        session = rush.store.open_session(asked, start) catch { e => fail .Store(e) }
+    }
+    if to_save { rush.store.apply(mut session, mut plan.request, mut plan.auth) }
+    else if !plan.offline { rush.store.take_cookies(mut session, plan.request) }
+    // Only now, so that credentials of .netrc never get into a session file.
+    if plan.auth is .None && rush.core.header(plan.request.headers, "authorization").is_none() {
+        let found = rush.store.netrc(start.host) catch { e => fail .Store(e) }
+        if found is .Some(auth) {
+            plan.auth = auth.clone()
+            rush.store.authorize(mut plan.request, plan.auth)
+        }
+    }
+    let printer = open_printer(plan.output)?
+    defer Printer.close(move printer)
+    if plan.offline {
+        print_request(mut printer, plan.request, plan)?
+        return 0
+    }
+    if plan.transport.proxy.is_none() && plan.transport.unix_socket.is_none() { plan.transport.proxy = proxy_of_environment(start) }
+    let busy = Busy.start("${start.host}:${start.port}", std.sys.Stdio.is_tty(2) && plan.output.quiet == 0)
+    defer Busy.end(move busy)
+
+    let target: rush.store.Target = .Auto
+    let have = 0u64
+    if plan.output.download {
+        target = if plan.output.file is .Some(path) { .File(path.clone()) } else if std.sys.Stdio.is_tty(1) { .Auto } else { .Stdout }
+        have = rush.store.prepare(mut plan.request, target, plan.output.resume) catch { e => fail .Store(e) }
+    }
+
+    let request = plan.request.clone()
+    let hops = 0u32
+    let answered = false
+    while true {
+        if plan.show_all { print_request(mut printer, request, plan)? }
+        busy.on(.Request)
+        let opened = try rush.client.Exchange.open(request, plan.transport)
+        busy.quiet()
+        let e = match move opened { .Ok(e) => move e, .Err(x) => fail .Net(x) }
+        errdefer rush.client.Exchange.close(move e)
+        let head = e.head().clone()
+        rush.store.receive(mut session, request.url, head)
+
+        let next = next_request(request, head, mut plan, session, mut hops, mut answered)?
+        if next is .Some(n) {
+            if plan.show_all { show(mut printer, mut e, plan, busy)? }
+            e.close()
+            request = n.clone()
+            continue
+        }
+        if plan.follow && head.status >= 300 && head.status < 400 && request.url.scheme is .Https {
+            if std.text.ascii_lower_str(rush.core.header(head.headers, "location") ?? "").starts_with("http://") {
+                say_warning("the redirect to ${printable(rush.core.header(head.headers, "location") ?? "")} was not followed, because it leaves https")
+            }
+        }
+
+        if to_save { rush.store.save(session) catch { x => fail .Store(x) } }
+        if !plan.show_all { print_request(mut printer, request, plan)? }
+        let code = status_code(head.status, plan)
+        if code != 0 && plan.output.quiet < 2 && (plan.output.quiet == 1 || !std.sys.Stdio.is_tty(1)) {
+            say_warning(printable("HTTP ${head.status} ${head.reason}"))
+        }
+        if !plan.output.download { show(mut printer, mut e, plan, busy)? }
+        else {
+            show_head(mut printer, head, plan)?
+            // 416 can mean that the file is complete; `begin` knows.
+            if code == 0 || head.status == 416 { download(mut e, plan, busy, start, target, have)?; code = 0 }
+            else if have > 0 { say_error("the server answered ${head.status}, so the file was left as it is") }
+        }
+        e.close()
+        return code
+    }
+    0
+}
+
+/// The request that `head` asks for: with the answer to a Digest challenge, or to where a redirect leads.
+priv fn next_request(request: rush.core.Request, head: rush.core.Head, mut plan: rush.core.Send, session: rush.store.Session, mut hops: u32, mut answered: bool) -> Option<rush.core.Request>
+    needs { std.sys.Random, std.sys.Clock } fails { Failure }
+{
+    if head.status == 401 && !answered && plan.auth is .Digest { user, password } {
+        let value = rush.client.digest_header(request, head, user, password) catch { x => fail .Net(x) }
+        let .Some(text) = value else { return .None }
+        let again = request.clone()
+        again.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
+        again.headers.push(rush.core.Header { name: "Authorization", value: text.clone() })
+        answered = true
+        return .Some(again)
+    }
+    if !plan.follow { return .None }
+    let .Some(to) = rush.client.redirect(request, head) else { return .None }
+    if hops >= plan.max_redirects { fail .Net(.TooManyRedirects { max: plan.max_redirects }) }
+    hops += 1
+    let same = to.url.scheme == request.url.scheme && to.url.host == request.url.host && to.url.port == request.url.port
+    // Credentials stay with the origin that they were given for. A digest is for one address only.
+    if !same { plan.auth = .None }
+    if plan.auth is .Digest { .. } { to.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") } }
+    answered = false
+    to.headers.retain { h => !h.name.eq_ignore_ascii_case("cookie") }
+    if rush.store.cookies_for(session, to.url) is .Some(line) { to.headers.push(rush.core.Header { name: "Cookie", value: line.clone() }) }
+    .Some(to)
+}
+
+/// 3, 4 or 5 for a status of that class with --check-status.
+fn status_code(status: u16, plan: rush.core.Send) -> u8 {
+    if !plan.check_status { return 0 }
+    if status >= 300 && status < 400 && !plan.follow { 3 } else if status >= 400 && status < 500 { 4 } else if status >= 500 && status < 600 { 5 } else { 0 }
+}
+
+priv fn show_head(mut p: Printer, head: rush.core.Head, plan: rush.core.Send) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    if !plan.output.parts.head { return }
+    let out = std.bytes.Bytes.new()
+    if p.apart { out.push_str("\n\n") }
+    p.apart = false
+    rush.render.response_head(head, p.style, mut out)
+    p.put(out)?
+}
+
+/// Prints the parts of the response that are asked for, and reads no more of the body than that needs. The caller
+/// closes `e`.
+priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, busy: Busy) needs { std.sys.Host } fails { Failure } {
+    let parts = plan.output.parts
+    let head = e.head().clone()
+    show_head(mut p, head, plan)?
+    if !parts.body && !parts.meta { return }
+    if p.apart { p.put("\n\n")? }
+    let content_type = rush.core.header(head.headers, "content-type") ?? ""
+    let raw = !p.style.color && !p.style.format && !p.style.tty
+    let live = raw || plan.output.stream || std.text.ascii_lower_str(content_type).starts_with("text/event-stream")
+    let decoder = rush.client.Decoder.new(head, if live { std.u64.MAX } else { MAX_SHOWN }) catch { x => fail .Net(x) }
+    let stream = rush.render.Stream.new(content_type, p.style)
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let binary = false
+    let failed: Option<rush.core.NetError> = .None
+    // On a line that is only half printed there is no place for the animation.
+    let animated = !(live && p.style.tty)
+    if animated { busy.on(.Request) }
+    while true {
+        wire.clear()
+        let n = 0u64
+        try { n = e.read(mut wire)? } catch { x => { failed = .Some(x) } }
+        if n == 0 { break }
+        busy.got(n)
+        if !parts.body { continue }
+        try { decoder.push(wire, mut plain)? } catch { x => { failed = .Some(x) } }
+        if live {
+            out.clear()
+            let more = stream.push(plain, mut out)
+            plain.clear()
+            if animated { busy.quiet() }
+            p.put(out)?
+            if animated { busy.on(.Request) }
+            if !more { binary = true; break }
+        } else if rush.render.is_binary(content_type, plain) {
+            binary = true
+            break
+        }
+        if failed.is_some() { break }
+    }
+    busy.quiet()
+    if parts.body {
+        if failed.is_none() && !binary { try { decoder.finish(mut plain)? } catch { x => { failed = .Some(x) } } }
+        out.clear()
+        if !live {
+            // Also what came before the connection broke. A binary body becomes a notice.
+            rush.render.body(content_type, plain, p.style, mut out)
+        } else if !binary {
+            let _ = stream.push(plain, mut out)
+            stream.finish(mut out)
+        }
+        p.put(out)?
+    }
+    if failed is .Some(x) {
+        if p.style.tty { p.put("\n")? }
+        fail .Net(x.clone())
+    }
+    out.clear()
+    if parts.body && (p.style.tty || parts.meta) { out.push_str("\n\n") }
+    if parts.meta {
+        rush.render.meta(e.timing(), p.style, mut out)
+        out.push_str("\n")
+    }
+    p.apart = parts.body && !p.style.tty && !parts.meta
+    p.put(out)?
+}
+
+/// Saves the body. The caller closes `e`.
+priv fn download(mut e: rush.client.Exchange, plan: rush.core.Send, busy: Busy, start: rush.core.Url, target: rush.store.Target, have: u64) needs { std.sys.Host } fails { Failure } {
+    let progress: rush.store.Progress = if plan.output.quiet > 0 { .Quiet } else if std.sys.Stdio.is_tty(2) { .Live } else { .Lines }
+    let d = rush.store.begin(start, e.head(), target, have, progress) catch { x => fail .Store(x) }
+    let failure: Option<Failure> = .None
+    // The body of a 416 is a message, not a part of the file.
+    let wire = std.bytes.Bytes.new()
+    while e.head().status != 416 {
+        wire.clear()
+        let n = 0u64
+        busy.on(.Download)
+        busy.got(d.received)
+        try { n = e.read(mut wire)? } catch { x => { failure = .Some(.Net(x)) } }
+        busy.quiet()
+        if n == 0 { break }
+        try { rush.store.write_chunk(mut d, wire)? } catch { x => { failure = .Some(.Store(x)) } }
+        if failure.is_some() { break }
+    }
+    if failure is .Some(x) {
+        rush.store.abort(move d)
+        fail x.clone()
+    }
+    let _ = rush.store.finish(move d) catch { x => fail .Store(x) }
+}

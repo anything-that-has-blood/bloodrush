@@ -1,0 +1,234 @@
+/// `e2e BLOODRUSH FIXTURE HTTPIE_ANSWERS [TEXT]` runs every case, or those with TEXT in their name, and ends with 1 if one fails.
+/// `e2e record HTTPIE HTTPIE_ANSWERS` writes what HTTPie prints for the commands of offline.blood.
+namespace e2e
+
+/// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{socks}` is its proxy without a scheme, `{elsewhere}` is
+/// `{other}` under the name localhost, `{dir}` is the folder
+/// that all cases share, which is also the working directory and HOME.
+pub struct Case {
+    pub name: str,
+    pub args: Vec<str>,
+    /// Files to write before the run, such as ("a.txt", "text").
+    pub files: Vec<(str, str)> = [],
+    pub stdin: Stdin = .Null,
+    pub env: Vec<str> = [],
+    /// Runs it in a terminal of 80 columns. Both outputs are then in `out`.
+    pub tty: bool = false,
+    /// A shell command after the arguments, such as `| head -1`.
+    pub then: str = "",
+    pub code: u8 = 0,
+    /// Texts that the output must hold, in this order.
+    pub out: Vec<str> = [],
+    pub out_not: Vec<str> = [],
+    /// The whole output.
+    pub exact: Option<str> = .None,
+    /// What HTTPie printed, compared with `normal`.
+    pub httpie: Option<str> = .None,
+    pub err: Vec<str> = [],
+    pub err_not: Vec<str> = [],
+    /// Files after the run, with a text that each must hold; `=` in front asks for exactly the rest.
+    pub after: Vec<(str, str)> = [],
+    pub after_not: Vec<(str, str)> = [],
+    /// Limits for how long the run takes.
+    pub at_least_ms: u64 = 0,
+    pub at_most_ms: u64 = 10_000,
+    /// Sends Ctrl-C after this time.
+    pub interrupt_ms: u64 = 0,
+}
+
+pub enum Stdin { Null, Text(str), Open }
+
+struct Ports { http: str, other: str, tls: str, old: str, socks: str, dir: str }
+
+struct Ran { code: std.sys.Exit, out: str, err: str, ms: u64 }
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "record" {
+        return try { record(args[1], args[2])?; 0 } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("e2e: $path: $kind"); 1 } }
+    }
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: e2e BLOODRUSH FIXTURE HTTPIE_ANSWERS [TEXT]")
+        return 2
+    }
+    try { run_all(args[0], args[1], std.sys.Fs.read_text(args[2])?, if args.len() > 3 { args[3].clone() } else { "" })? } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("e2e: $path: $kind"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("e2e: the recorded answers are not UTF-8"); 1 }
+    }
+}
+
+/// Cases that build on each other or share files are in one group. Each group has a fixture and a folder of its own, so
+/// all groups run at the same time.
+struct Group { dir: str, cases: Vec<Case>, program: str, fixture: str }
+
+struct Outcome { text: str, passed: u64, failed: u64 }
+
+priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
+    let lists: [Vec<Case>] = [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases()]
+    let temp = std.r#test.TempDir.with_prefix("bloodrush-e2e")?
+    defer temp.close() ?? ()
+    let root = std.sys.Fs.resolve(temp.path())?
+    let threads = Vec.new_linear<std.sys.Thread<Outcome>>()
+    let sum = Outcome { text: "", passed: 0, failed: 0 }
+    for l in lists {
+        let cases = [c.clone() for c in l if c.name.contains(only)]
+        if cases.is_empty() { continue }
+        let group = Group { dir: "$root/${threads.len_linear()}", cases, program: program.clone(), fixture: fixture.clone() }
+        match move std.sys.Thread.spawn(move group, std.sys.Thread.Options {}, { move g => run_group(g) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; sum.add(run_group(arg)) }
+        }
+    }
+    threads.drain_with { move t => sum.add(std.sys.Thread.join(move t)) }
+    std.sys.Stdio.write_out("${sum.text}\n${sum.passed} passed, ${sum.failed} failed\n")?
+    if sum.passed + sum.failed == 0 { 2 } else if sum.failed == 0 { 0 } else { 1 }
+}
+
+priv fn Outcome.add(mut o: Outcome, other: Outcome) {
+    o.text.push(other.text)
+    o.passed += other.passed
+    o.failed += other.failed
+}
+
+/// A group that can't run counts as failed.
+priv fn run_group(g: Group) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let o = Outcome { text: "", passed: 0, failed: 0 }
+    try { run_cases(g, mut o)? } catch {
+        std.sys.IoError { path, kind } => { o.failed += 1; o.text.push("FAIL  $path: $kind\n") }
+        std.Malformed { .. } => { o.failed += 1; o.text.push("FAIL  the fixture did not start\n") }
+    }
+    o
+}
+
+priv fn run_cases(g: Group, mut o: Outcome) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let program = std.sys.Fs.resolve(g.program)?
+    let dir = g.dir
+    std.sys.Fs.make_dir_all("$dir/.run")?
+    let command = std.sys.command(g.fixture)
+    std.sys.arg(mut command, "$dir/ca.pem")
+    let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move server)
+    let line = std.bytes.Bytes.new()
+    while !lossy(line).contains("\n") { if server.read_stdout_within(mut line, 5_000_000_000)? == 0 { fail std.Malformed { at: 0 } } }
+    let port: Vec<str> = []
+    for w in lossy(line).trim().split(" ") { if w.split("=").len() == 2 { port.push(w.split("=")[1].clone()) } }
+    if port.len() != 5 { fail std.Malformed { at: 0 } }
+    let ports = Ports { http: "http://127.0.0.1:${port[0]}", other: "http://127.0.0.1:${port[1]}", tls: "https://127.0.0.1:${port[2]}", old: "https://127.0.0.1:${port[3]}", socks: "127.0.0.1:${port[4]}", dir: dir.clone() }
+
+    for c in g.cases {
+        let wrong = attempt(c, program, ports)?
+        if wrong.is_empty() { o.passed += 1 } else { o.failed += 1 }
+        o.text.push(if wrong.is_empty() { "ok    ${c.name}\n" } else { "FAIL  ${c.name}\n$wrong" })
+    }
+}
+
+priv fn fill(text: str, p: Ports) -> str {
+    text.replace("{http}", p.http).replace("{other}", p.other).replace("{tls}", p.tls).replace("{old}", p.old).replace("{socks}", p.socks).replace("{dir}", p.dir)
+        .replace("{elsewhere}", p.other.replace("127.0.0.1", "localhost")).replace("{host}", p.http[7..].clone()).replace("{other-host}", p.other[7..].clone())
+}
+
+/// What is wrong with the run, one line each; empty when it is right.
+priv fn attempt(c: Case, program: str, p: Ports) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    for f in c.files {
+        let path = "${p.dir}/${f.0}"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? p.dir)?
+        std.sys.write_text(path, fill(f.1, p))?
+    }
+    let r = start(c, program, p)?
+    let wrong = ""
+    let code = match r.code { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 2000 }
+    if code != c.code.to_u64() { wrong.push("      exit status $code, not ${c.code}\n") }
+    if r.ms < c.at_least_ms { wrong.push("      took ${r.ms} ms, at least ${c.at_least_ms} were expected\n") }
+    if r.ms > c.at_most_ms { wrong.push("      took ${r.ms} ms, at most ${c.at_most_ms} were expected\n") }
+    let at = 0u64
+    for text in c.out {
+        let want = fill(text, p)
+        match (try r.out.find_from(want, at)) {
+            .Ok(found) => at = found + want.len(),
+            .Err(_) => wrong.push("      stdout lacks ${show(want)}\n"),
+        }
+    }
+    for text in c.out_not { if r.out.contains(fill(text, p)) { wrong.push("      stdout has ${show(fill(text, p))}\n") } }
+    if c.exact is .Some(text) { if r.out != fill(text, p) { wrong.push("      stdout is not ${show(fill(text, p))}\n") } }
+    if c.httpie is .Some(text) { if normal(r.out) != text { wrong.push("      HTTPie has ${show(text)}\n      this has   ${show(normal(r.out))}\n") } }
+    for text in c.err { if !r.err.contains(fill(text, p)) { wrong.push("      stderr lacks ${show(fill(text, p))}\n") } }
+    for text in c.err_not { if r.err.contains(fill(text, p)) { wrong.push("      stderr has ${show(fill(text, p))}\n") } }
+    for f in c.after {
+        let text = lossy(std.sys.Fs.read("${p.dir}/${f.0}") ?? [])
+        let want = fill(f.1, p)
+        let right = if want.starts_with("=") { text == want[1..].clone() } else { std.sys.Fs.exists("${p.dir}/${f.0}")? && text.contains(want) }
+        if !right { wrong.push("      ${f.0} lacks ${show(want)}: ${show(text)}\n") }
+    }
+    for f in c.after_not {
+        let text = lossy(std.sys.Fs.read("${p.dir}/${f.0}") ?? [])
+        if text.contains(fill(f.1, p)) { wrong.push("      ${f.0} has ${show(f.1)}\n") }
+    }
+    if !wrong.is_empty() { wrong.push("      stdout: ${show(r.out)}\n      stderr: ${show(r.err)}\n") }
+    wrong
+}
+
+priv fn shell_word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let args = [fill(a, p) for a in c.args]
+    let command = std.sys.command(program)
+    if c.tty || !c.then.is_empty() {
+        let line = shell_word(program)
+        for a in args { line.push(" "); line.push(shell_word(a)) }
+        if !c.then.is_empty() { line.push(" "); line.push(fill(c.then, p)) }
+        command = std.sys.command(if c.tty { "script" } else { "/bin/sh" })
+        let words: Vec<str> = if !c.tty { ["-c", line] } else if std.os.linux() { ["-qec", "stty cols 80 rows 24; $line", "/dev/null"] }
+            else { ["-q", "/dev/null", "/bin/sh", "-c", "stty cols 80 rows 24; $line"] }
+        for w in words { std.sys.arg(mut command, w) }
+    } else {
+        for a in args { std.sys.arg(mut command, a) }
+    }
+    std.sys.in_dir(mut command, p.dir)
+    let env: Vec<str> = ["HOME=${p.dir}", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", "TERM=xterm-256color"]
+    for e in c.env { env.push(fill(e, p)) }
+    command.env = .Some(env)
+    let out = "${p.dir}/.run/out"
+    let err = "${p.dir}/.run/err"
+    std.sys.write_text(out, "")?
+    std.sys.write_text(err, "")?
+    let from = std.sys.Clock.now()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: if c.stdin is .Null { .Null } else { .Pipe }, stdout: .File { path: out.clone() }, stderr: .File { path: err.clone() }
+        own_group: true, reset_sigpipe: true
+    })?
+    if c.stdin is .Text(text) {
+        // A program that does not read its input may have ended by now.
+        let _ = try child.write_all(std.bytes.of_str(text))
+        child.close_stdin()
+    }
+    if c.interrupt_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(c.interrupt_ms.to_i64()))
+        std.sys.Process.kill(child.pid().to_u64(), 2) ?? ()
+    }
+    let ended = child.wait_within(20_000_000_000) catch { _ => .None }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    let code = match ended {
+        .Some(exit) => { let _ = try child.close_exit(); exit }
+        .None => { child.abort(); std.sys.Exit.Unknown }
+    }
+    Ran { code, out: lossy(std.sys.Fs.read(out)?), err: lossy(std.sys.Fs.read(err)?), ms }
+}
+
+/// Bytes that are not UTF-8 show as `<e9>`.
+priv fn lossy(bytes: [u8]) -> str {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => text,
+        .Err(_) => {
+            let out = ""
+            for b in bytes { if b < 128 { out.push_byte(b) } else { out.push("<${std.enc.hex_str([b])}>") } }
+            out
+        }
+    }
+}
+
+/// On one line and not too long.
+priv fn show(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, if text.len() > 1500 { "${text[0..text.floor_char_boundary(1500)]}..." } else { text.clone() })
+    lossy(out)
+}

@@ -1,0 +1,414 @@
+# example.org
+GET / HTTP/1.1
+Accept: */*
+Host: example.org
+
+# example.org/path?a=1
+GET /path?a=1 HTTP/1.1
+Accept: */*
+Host: example.org
+
+# :/foo
+GET /foo HTTP/1.1
+Accept: */*
+Host: localhost
+
+# :3000/bar
+GET /bar HTTP/1.1
+Accept: */*
+Host: localhost:3000
+
+# :
+GET / HTTP/1.1
+Accept: */*
+Host: localhost
+
+# localhost:8080
+GET / HTTP/1.1
+Accept: */*
+Host: localhost:8080
+
+# https://example.org:8443/x
+GET /x HTTP/1.1
+Accept: */*
+Host: example.org:8443
+
+# --default-scheme=https ␣ example.org
+GET / HTTP/1.1
+Accept: */*
+Host: example.org
+
+# example.org/a/../b/./c
+GET /b/c HTTP/1.1
+Accept: */*
+Host: example.org
+
+# --path-as-is ␣ example.org/a/../b/./c
+GET /a/../b/./c HTTP/1.1
+Accept: */*
+Host: example.org
+
+# example.org ␣ q==a b&c ␣ lang==é
+GET /?q=a+b%26c&lang=%C3%A9 HTTP/1.1
+Accept: */*
+Host: example.org
+
+# example.org/?x=1 ␣ y==2
+GET /?x=1&y=2 HTTP/1.1
+Accept: */*
+Host: example.org
+
+# example.org/a b
+GET /a%20b HTTP/1.1
+Accept: */*
+Host: example.org
+
+# DELETE ␣ example.org/x
+DELETE /x HTTP/1.1
+Accept: */*
+Content-Length: 0
+Host: example.org
+
+# purge ␣ example.org
+PURGE / HTTP/1.1
+Accept: */*
+Content-Length: 0
+Host: example.org
+
+# HEAD ␣ example.org
+HEAD / HTTP/1.1
+Accept: */*
+Host: example.org
+
+# POST ␣ example.org
+POST / HTTP/1.1
+Accept: */*
+Content-Length: 0
+Host: example.org
+
+# PUT ␣ example.org
+PUT / HTTP/1.1
+Accept: */*
+Content-Length: 0
+Host: example.org
+
+# example.org ␣ name=Ada
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"name":"Ada"}
+
+# PUT ␣ example.org ␣ name=Ada ␣ age:=36 ␣ ok:=true ␣ none:=null ␣ list:=[1, 2] ␣ o:={"a": {"b": 1}}
+PUT / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"name":"Ada","age":36,"ok":true,"none":null,"list":[1,2],"o":{"a":{"b":1}}}
+
+# example.org ␣ text=Zoë 日本 ␣ quote=a"b\c
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"text":"Zoë 日本","quote":"a\"b\\c"}
+
+# example.org ␣ X-Token:abc ␣ User-Agent:me
+GET / HTTP/1.1
+Accept: */*
+Host: example.org
+User-Agent: me
+X-Token: abc
+
+# example.org ␣ Accept:
+GET / HTTP/1.1
+Host: example.org
+
+# example.org ␣ X-Empty;
+GET / HTTP/1.1
+Accept: */*
+Host: example.org
+X-Empty:
+
+# example.org ␣ X-Twice:1 ␣ X-Twice:2
+GET / HTTP/1.1
+Accept: */*
+Host: example.org
+X-Twice: 1
+X-Twice: 2
+
+# example.org ␣ Host:other.example
+GET / HTTP/1.1
+Accept: */*
+Host: other.example
+
+# example.org ␣ a=1 ␣ Content-Type:application/vnd.api+json
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/vnd.api+json
+Host: example.org
+{"a":"1"}
+
+# example.org ␣ Cookie:a=1;b=2
+GET / HTTP/1.1
+Accept: */*
+Cookie: a=1;b=2
+Host: example.org
+
+# example.org ␣ foo\==bar
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"foo=":"bar"}
+
+# example.org ␣ a\:b=c
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"a:b":"c"}
+
+# --form ␣ example.org ␣ name=John Smith ␣ x=a&b=ü
+POST / HTTP/1.1
+Accept: */*
+Content-Length: of the JSON
+Content-Type: application/x-www-form-urlencoded; charset=utf-8
+Host: example.org
+name=John+Smith&x=a%26b%3D%C3%BC
+
+# --form ␣ POST ␣ example.org
+POST / HTTP/1.1
+Accept: */*
+Content-Length: of the JSON
+Content-Type: application/x-www-form-urlencoded; charset=utf-8
+Host: example.org
+
+# --form ␣ example.org ␣ n:=1
+POST / HTTP/1.1
+Accept: */*
+Content-Length: of the JSON
+Content-Type: application/x-www-form-urlencoded; charset=utf-8
+Host: example.org
+n=1
+
+# --json ␣ example.org
+GET / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Type: application/json
+Host: example.org
+
+# --multipart ␣ --boundary=xoxo ␣ example.org ␣ hello=world
+POST / HTTP/1.1
+Accept: */*
+Content-Length: 73
+Content-Type: multipart/form-data; boundary=xoxo
+Host: example.org
+--xoxo
+Content-Disposition: form-data; name="hello"
+
+world
+--xoxo--
+
+# --form ␣ --boundary=xoxo ␣ example.org ␣ note=hi ␣ f@note.txt
+POST / HTTP/1.1
+Accept: */*
+Content-Length: 177
+Content-Type: multipart/form-data; boundary=xoxo
+Host: example.org
+--xoxo
+Content-Disposition: form-data; name="note"
+
+hi
+--xoxo
+Content-Disposition: form-data; name="f"; filename="note.txt"
+Content-Type: text/plain
+
+a note
+
+--xoxo--
+
+# --form ␣ --boundary=xoxo ␣ example.org ␣ f@note.txt;type=text/markdown
+POST / HTTP/1.1
+Accept: */*
+Content-Length: 121
+Content-Type: multipart/form-data; boundary=xoxo
+Host: example.org
+--xoxo
+Content-Disposition: form-data; name="f"; filename="note.txt"
+Content-Type: text/markdown
+
+a note
+
+--xoxo--
+
+# example.org ␣ text=@note.txt ␣ data:=@data.json
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"text":"a note\n","data":{"in":[1,2]}}
+
+# example.org ␣ X-Data:@line.txt ␣ q==@line.txt
+GET /?q=one+line HTTP/1.1
+Accept: */*
+Host: example.org
+X-Data: one line
+
+# POST ␣ example.org ␣ @note.txt
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: 7
+Content-Type: text/plain
+Host: example.org
+a note
+
+# POST ␣ example.org ␣ @data.json
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"in":[1,2]}
+
+# --raw ␣ plain words ␣ example.org
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+plain words
+
+# -a ␣ ada:secret ␣ example.org
+GET / HTTP/1.1
+Accept: */*
+Authorization: Basic YWRhOnNlY3JldA==
+Host: example.org
+
+# -a ␣ ada: ␣ example.org
+GET / HTTP/1.1
+Accept: */*
+Authorization: Basic YWRhOg==
+Host: example.org
+
+# -A ␣ bearer ␣ -a ␣ token123 ␣ example.org
+GET / HTTP/1.1
+Accept: */*
+Authorization: Bearer token123
+Host: example.org
+
+# http://ada:secret@example.org/x
+GET /x HTTP/1.1
+Accept: */*
+Authorization: Basic YWRhOnNlY3JldA==
+Host: example.org
+
+# --chunked ␣ example.org ␣ a=1
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Type: application/json
+Host: example.org
+Transfer-Encoding: chunked
+{"a":"1"}
+
+# -xx ␣ --print=H ␣ example.org ␣ a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Encoding: deflate
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+
+# example.org ␣ a[b]=c ␣ a[d][]=1 ␣ a[d][]=2
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"a":{"b":"c","d":["1","2"]}}
+
+# example.org ␣ a[0]:=1 ␣ a[2]:=3
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"a":[1,null,3]}
+
+# example.org ␣ []:=1 ␣ []:=2
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+[1,2]
+
+# example.org ␣ [0][x]=y
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+[{"x":"y"}]
+
+# example.org ␣ a\[b\]=c
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"a[b]":"c"}
+
+# --print=H ␣ example.org ␣ a=1
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+
+# --print=B ␣ example.org ␣ a=1
+{"a":"1"}
+
+# --pretty=format ␣ --print=B ␣ example.org ␣ a=é ␣ b:=[1,{"a":2,"z":1}]
+{
+    "a": "é",
+    "b": [
+        1,
+        {
+            "a": 2,
+            "z": 1
+        }
+    ]
+}
+
+# example.org ␣ big:=12345678901234567890 ␣ f:=1.5
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"big":12345678901234567890,"f":1.5}
+
+# POST ␣ example.org ␣ dup=1 ␣ dup=2
+POST / HTTP/1.1
+Accept: application/json, */*;q=0.5
+Content-Length: of the JSON
+Content-Type: application/json
+Host: example.org
+{"dup":"2"}
+
+# --form ␣ example.org ␣ dup=1 ␣ dup=2
+POST / HTTP/1.1
+Accept: */*
+Content-Length: of the JSON
+Content-Type: application/x-www-form-urlencoded; charset=utf-8
+Host: example.org
+dup=1&dup=2
+

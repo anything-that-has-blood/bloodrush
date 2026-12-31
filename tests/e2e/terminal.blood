@@ -1,0 +1,19 @@
+/// What only shows on a terminal: colors, the notice for binary bodies, the animation and its end.
+namespace e2e
+
+priv fn on(name: str, args: Vec<str>) -> Case { Case { name: "terminal: $name", args: args.clone(), tty: true } }
+
+fn terminal_cases() -> Vec<Case> {
+    [
+        Case { out: ["200", "\u{1b}["], ..on("headers and a formatted body in color", ["{http}/json"]) },
+        Case { out: ["HTTP/1.1 200 OK", "    \"zeta\": 1"], out_not: ["\u{1b}[3"], env: ["NO_COLOR=1"], ..on("NO_COLOR", ["{http}/json"]) },
+        Case { out: ["binary data not shown in terminal"], ..on("a binary body", ["{http}/bytes/300"]) },
+        Case { out: ["Waiting for 127.0.0.1", "\r\u{1b}[K", "HTTP/1.1 200 OK"], env: ["NO_COLOR=1"], ..on("a wait is shown and cleared", ["{http}/delay/1200"]) },
+        Case { out_not: ["Waiting"], ..on("a quick answer has no animation", ["{http}/json"]) },
+        Case { out_not: ["\u{1b}]"], ..on("a body can't drive the terminal", ["{http}/control"]) },
+        Case { out: ["é"], ..on("latin1 is converted", ["{http}/latin1"]) },
+        Case { out: ["Downloading", "Done."], after: [("told.txt", "")], ..on("a download into the file that the server names", ["-d", "{http}/download?name=told.txt"]) },
+        Case { out: ["no data for"], code: 2, ..on("a download that stalls says so", ["-d", "-o", "slow.bin", "--timeout=4", "{http}/drip?pause=3000"]) },
+        Case { code: 130, interrupt_ms: 700, at_most_ms: 5000, ..on("Ctrl-C while it waits", ["{http}/hang"]) },
+    ]
+}

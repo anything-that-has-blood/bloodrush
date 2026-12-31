@@ -1,0 +1,49 @@
+namespace fixture
+
+test "the certificate can be served" {
+    provide { tls.Unaudited } {
+        let server = tls_server(identity()?)?
+        tls.Tls.close_server(move server)
+    }
+}
+
+priv fn get(target: str) -> Seen {
+    Seen { method: "GET", target: target.clone(), version: "HTTP/1.1", headers: [], body: [], raw: [] }
+}
+
+test "paths, queries and whole addresses" {
+    assert get("/a/b?x=1&y=a%20b+c").path() == "/a/b"
+    assert get("/a?x=1&y=a%20b+c").query("y") == .Some("a b c")
+    assert get("http://host:1/a?x=1").path() == "/a"
+    assert get("http://host").path() == "/"
+}
+
+test "every path answers, also with nonsense" {
+    for name in ["", "echo", "raw", "status", "delay", "redirect", "redirect-to", "stream", "gzip", "zstd", "br", "digest-auth", "cookies", "range", "bytes", "x"] {
+        for rest in ["", "/", "/99999999999999999999999", "/-1", "/a/b/c", "?", "?status=x&url"] { assert answer(get("/$name$rest")).status >= 200 }
+    }
+}
+
+test "ranges" {
+    for (value, status, len) in [("bytes=4-", 206u16, 6u64), ("bytes=0-0", 206, 1), ("bytes=10-", 416, 14), ("bytes=5-2", 416, 14), ("lines=1-", 200, 10)] {
+        let s = get("/range/10")
+        s.headers.push(("Range", std.bytes.of_str(value)))
+        let r = answer(s)
+        assert r.status == status && r.body.len() == len
+    }
+}
+
+test "chunks" {
+    let body: Vec<u8> = []
+    assert unchunk(b"3\r\nabc\r\n0\r\n\r\nGET", 0, mut body) == .Some(13)
+    assert body == std.bytes.of_str("abc")
+    for part in ["", "3", "3\r\nab", "3\r\nabc\r\n", "3\r\nabc\r\n0\r\n"] {
+        let body: Vec<u8> = []
+        assert unchunk(std.bytes.of_str(part), 0, mut body) == .None
+    }
+}
+
+test "the directives of a digest keep commas in quotes" {
+    let d = directives("username=\"a\", realm=\"x, y\",nc=00000001, qop=auth")
+    assert d.lookup("realm") == .Some("x, y") && d.lookup("nc") == .Some("00000001") && d.lookup("qop") == .Some("auth")
+}

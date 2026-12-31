@@ -1,0 +1,128 @@
+/// How a request is put together. HTTPie's own answers to these commands are in httpie.txt; `e2e record` makes them.
+namespace e2e
+
+/// Commands that Bloodrush and HTTPie must understand alike. All run with --offline and --ignore-stdin.
+priv fn commands() -> Vec<Vec<str>> {
+    [
+        ["example.org"],
+        ["example.org/path?a=1"],
+        [":/foo"], [":3000/bar"], [":"], ["localhost:8080"],
+        ["https://example.org:8443/x"],
+        ["--default-scheme=https", "example.org"],
+        ["example.org/a/../b/./c"], ["--path-as-is", "example.org/a/../b/./c"],
+        ["example.org", "q==a b&c", "lang==é"],
+        ["example.org/?x=1", "y==2"],
+        ["example.org/a b"],
+        ["DELETE", "example.org/x"], ["purge", "example.org"], ["HEAD", "example.org"],
+        ["POST", "example.org"], ["PUT", "example.org"],
+        ["example.org", "name=Ada"],
+        ["PUT", "example.org", "name=Ada", "age:=36", "ok:=true", "none:=null", "list:=[1, 2]", "o:={\"a\": {\"b\": 1}}"],
+        ["example.org", "text=Zoë 日本", "quote=a\"b\\c"],
+        ["example.org", "X-Token:abc", "User-Agent:me"],
+        ["example.org", "Accept:"], ["example.org", "X-Empty;"],
+        ["example.org", "X-Twice:1", "X-Twice:2"],
+        ["example.org", "Host:other.example"],
+        ["example.org", "a=1", "Content-Type:application/vnd.api+json"],
+        ["example.org", "Cookie:a=1;b=2"],
+        ["example.org", "foo\\==bar"], ["example.org", "a\\:b=c"],
+        ["--form", "example.org", "name=John Smith", "x=a&b=ü"],
+        ["--form", "POST", "example.org"],
+        ["--form", "example.org", "n:=1"],
+        ["--json", "example.org"],
+        ["--multipart", "--boundary=xoxo", "example.org", "hello=world"],
+        ["--form", "--boundary=xoxo", "example.org", "note=hi", "f@note.txt"],
+        ["--form", "--boundary=xoxo", "example.org", "f@note.txt;type=text/markdown"],
+        ["example.org", "text=@note.txt", "data:=@data.json"],
+        ["example.org", "X-Data:@line.txt", "q==@line.txt"],
+        ["POST", "example.org", "@note.txt"],
+        ["POST", "example.org", "@data.json"],
+        ["--raw", "plain words", "example.org"],
+        ["-a", "ada:secret", "example.org"],
+        ["-a", "ada:", "example.org"],
+        ["-A", "bearer", "-a", "token123", "example.org"],
+        ["http://ada:secret@example.org/x"],
+        ["--chunked", "example.org", "a=1"],
+        ["-xx", "--print=H", "example.org", "a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["example.org", "a[b]=c", "a[d][]=1", "a[d][]=2"],
+        ["example.org", "a[0]:=1", "a[2]:=3"],
+        ["example.org", "[]:=1", "[]:=2"],
+        ["example.org", "[0][x]=y"],
+        ["example.org", "a\\[b\\]=c"],
+        ["--print=H", "example.org", "a=1"], ["--print=B", "example.org", "a=1"],
+        ["--pretty=format", "--print=B", "example.org", "a=é", "b:=[1,{\"a\":2,\"z\":1}]"],
+        ["example.org", "big:=12345678901234567890", "f:=1.5"],
+        ["POST", "example.org", "dup=1", "dup=2"],
+        ["--form", "example.org", "dup=1", "dup=2"],
+    ]
+}
+
+priv fn inputs() -> Vec<(str, str)> {
+    [("note.txt", "a note\n"), ("data.json", "{\"in\": [1, 2]}"), ("line.txt", "one line")]
+}
+
+/// Runs HTTPie in an empty folder and writes `# command`, then its output, for each command.
+fn record(httpie: str, file: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bloodrush-record")?
+    defer temp.close() ?? ()
+    for f in inputs() { std.sys.write_text(temp.join(f.0), f.1)? }
+    let out = ""
+    for words in commands() {
+        let command = std.sys.command(httpie)
+        for w in ["--offline", "--ignore-stdin"] { std.sys.arg(mut command, w) }
+        for w in words { std.sys.arg(mut command, w) }
+        std.sys.in_dir(mut command, temp.path())
+        let r = std.sys.Process.run_status(command)?
+        if r.status != (std.sys.Exit.Code { code: 0 }) { std.sys.Stdio.eprintln("${title(words)}: ${r.stderr}") }
+        out.push("${title(words)}\n${normal(r.stdout)}\n\u{1e}\n")
+    }
+    std.sys.write_text(file, out)?
+}
+
+priv fn title(words: [str]) -> str { "# ${std.text.join(words.to_vec(), " ␣ ")}" }
+
+/// What must be equal in both: the request line, the set of header fields and the body. These may differ: the order of
+/// the fields, the name of the program, the spaces and \u escapes in JSON with the length that follows from them, and
+/// the Content-Length that HTTPie shows next to chunked transfer coding.
+fn normal(text: str) -> str {
+    let whole = text.replace("\r\n", "\n")
+    if !whole.contains(" HTTP/1.1\n") { return same_json(whole.trim()) }
+    let split = whole.find("\n\n") ?? whole.len()
+    let lines = whole[0..split].clone().split("\n")
+    if !lines[0].ends_with(" HTTP/1.1") { return whole.trim() }
+    let body = whole[split..].clone().trim()
+    let is_json = whole.contains("\nContent-Type: application/")
+    let fields: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("User-Agent: HTTPie/") || line.starts_with("User-Agent: bloodrush/") || line.starts_with("Accept-Encoding: gzip, deflate") || line == "Connection: keep-alive" { continue }
+        if line.starts_with("Content-Length: ") && is_json { fields.push("Content-Length: of the JSON"); continue }
+        fields.push(line)
+    }
+    if fields.contains("Transfer-Encoding: chunked") { fields.retain { f => !f.starts_with("Content-Length: ") } }
+    fields.sort()
+    "${lines[0]}\n${std.text.join(fields, "\n")}\n${same_json(body)}".trim()
+}
+
+priv fn same_json(text: str) -> str {
+    if text.contains("\n") { return text.clone() }
+    match (try std.json.Value.parse(text)) { .Ok(v) => v.encode(), .Err(_) => text.clone() }
+}
+
+/// One case for each recorded command.
+fn recorded_cases(recorded: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    for words in commands() {
+        let args: Vec<str> = ["--offline", "--ignore-stdin"]
+        for w in words { args.push(w.clone()) }
+        let head = "${title(words)}\n"
+        let want = match (try recorded.find(head)) {
+            .Ok(at) => {
+                let rest = recorded[at + head.len()..].clone()
+                rest[0..rest.find("\n\u{1e}\n") ?? rest.len()].clone()
+            }
+            .Err(_) => "no answer of HTTPie is recorded"
+        }
+        out.push(Case { name: "like HTTPie: ${std.text.join(words, " ")}", args, files: inputs(), httpie: .Some(want) })
+    }
+    out
+}
