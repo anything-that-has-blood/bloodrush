@@ -1,0 +1,133 @@
+namespace rush.cli
+
+/// The text of `bloodrush --help`.
+pub fn help() -> str {
+    r#"bloodrush: an HTTP client and load generator for the terminal
+
+Usage:
+  bloodrush [OPTIONS] [METHOD] URL [ITEM...]        send one request
+  bloodrush load [OPTIONS] [METHOD] URL [ITEM...]   send it many times and measure
+                                                    (see bloodrush load --help)
+
+METHOD is GET, or POST when there is data. URL can leave out http://, and
+:3000/path is short for http://localhost:3000/path.
+
+Items:
+  Name:value       request header            Name:@file     value from a file
+  Name:            leave a header out        Name;          send it empty
+  name==value      URL parameter             name==@file    value from a file
+  name=value       JSON string or form field name=@file     text of a file
+  name:=json       number, true, [..], {..}  name:=@file    JSON from a file
+  name@file        upload, with --form       @file          the file is the body
+  a[b][0]=x        nested JSON; a[]=x appends
+  A backslash escapes a separator: name\:x=value. -- ends the options.
+
+Body:
+  -j, --json                  send data as JSON (default)
+  -f, --form                  send data as a form
+      --multipart             send data as multipart/form-data
+      --boundary TEXT         boundary for multipart data
+      --raw TEXT              send TEXT as the body
+  -x, --compress              compress the body with Deflate if that makes it
+                              smaller; -xx always
+      --chunked               send the body with chunked transfer encoding
+  -I, --ignore-stdin          do not read the body from stdin
+
+Output:
+  -p, --print WHAT            H request headers, B request body, h response
+                              headers, b response body, m metadata
+  -h, --headers               same as --print=h
+  -b, --body                  same as --print=b
+  -m, --meta                  same as --print=m
+  -v, --verbose               same as --all --print=HBhb; -vv adds m
+      --all                   show redirects and other requests in between too
+      --pretty STYLE          all, colors, format or none
+  -S, --stream                print the body as it arrives
+  -o, --output FILE           write the output to FILE
+  -d, --download              save the body to a file
+  -c, --continue              continue a partial download; needs -d and -o
+  -q, --quiet                 print nothing but errors and warnings; -qq only
+                              errors
+
+Authentication and sessions:
+  -a, --auth USER:PASSWORD    credentials, or the token with -A bearer
+  -A, --auth-type TYPE        basic (default), digest or bearer
+      --session NAME|PATH     keep headers, credentials and cookies
+      --session-read-only NAME|PATH
+                              use a session without changing it
+
+Network:
+  -F, --follow                follow redirects
+      --max-redirects N       default 30
+      --check-status          exit with 3, 4 or 5 for a 3xx, 4xx or 5xx status
+      --offline               print the request without sending it
+      --timeout TIME          seconds, or a time such as 500ms; default no limit
+      --connect-timeout TIME  default 5s
+      --verify VALUE          yes, no or the path of a CA bundle
+      --insecure              same as --verify=no
+      --proxy PROTOCOL:URL    for example http:http://localhost:3128
+      --unix-socket PATH      connect to a Unix socket
+      --http2                 use HTTP/2
+      --default-scheme SCHEME http (default) or https
+      --path-as-is            keep /../ and /./ in the path
+
+  --no-OPTION undoes an option, for example one of the configuration file.
+      --help                  show this text
+      --version               show the version
+
+Examples:
+  bloodrush example.org
+  bloodrush PUT :3000/users/1 name=Ada age:=36 X-Token:abc
+  bloodrush -f POST :3000/upload title=Photo image@photo.png
+  bloodrush -v example.org/search q==blood
+"#
+}
+
+/// The text of `bloodrush load --help`.
+pub fn help_load() -> str {
+    r#"bloodrush load: send a request many times and measure the answers
+
+Usage:
+  bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
+
+METHOD, URL and ITEM are those of a single request; see bloodrush --help.
+Load only servers that you may load.
+
+Load:
+  -n N                        number of requests, such as 500, 10k or 1m;
+                              default 200
+  -z TIME                     run for a time instead, such as 30s or 5m
+  -c N                        number of connections; default 50
+  -q N                        requests per second over all connections;
+                              default no limit
+      --latency-correction    with -q, measure from the time a request was due
+      --disable-keepalive     open a new connection for every request
+      --worker-threads N      default is chosen for this machine
+
+Output:
+      --no-tui                no live display while running
+      --output-format FORMAT  text (default), json, csv or quiet
+  -o, --output FILE           write the results to FILE
+
+Request:
+  -j, --json  -f, --form  --multipart  --boundary TEXT  --raw TEXT
+  -x, --compress  --chunked  -I, --ignore-stdin
+  -a, --auth USER:PASSWORD    -A, --auth-type basic|digest|bearer
+
+Network:
+  -t, --timeout TIME          for each request; default no limit
+      --connect-timeout TIME  default 5s
+      --insecure              accept any certificate
+      --verify VALUE          yes, no or the path of a CA bundle
+      --proxy PROTOCOL:URL    --unix-socket PATH
+      --http2                 use HTTP/2
+      --default-scheme SCHEME --path-as-is
+
+  -h, --help                  show this text
+  -V, --version               show the version
+
+Examples:
+  bloodrush load -n 10k -c 100 :3000/
+  bloodrush load -z 30s -q 500 --latency-correction POST :3000/users name=Ada
+"#
+}

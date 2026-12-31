@@ -1,0 +1,222 @@
+namespace rush.cli
+
+/// The separator of a request item, named after what it makes.
+@derive(Copy, Eq, Show)
+priv enum Kind { Header, EmptyHeader, HeaderFile, Query, QueryFile, Data, DataFile, Json, JsonFile, File }
+
+@derive(Eq, Show)
+priv struct Item { kind: Kind, key: str, value: str, orig: str }
+
+// Longest first, because `:=@` begins with `:=` and that with `:`.
+priv const SEPARATORS: [(str, Kind); 10] = [
+    (":=@", .JsonFile), ("==@", .QueryFile), (":=", .Json), (":@", .HeaderFile), ("==", .Query), ("=@", .DataFile),
+    ("=", .Data), ("@", .File), (":", .Header), (";", .EmptyHeader),
+]
+
+priv fn is_data(kind: Kind) -> bool {
+    kind is .Data | .DataFile | .Json | .JsonFile | .File
+}
+
+priv fn is_special(b: u8) -> bool { b == ':' || b == ';' || b == '=' || b == '@' }
+
+/// Splits at the first separator that no backslash hides.
+priv fn parse_item(text: str) -> Item fails { Usage } {
+    let b: [u8] = text
+    let at = 0u64
+    while at < b.len() {
+        if b[at] == '\\' {
+            // A backslash takes the next character with it, also when that is another backslash.
+            at += if at + 1 < b.len() && b[at + 1] < 128 { 2u64 } else { 1u64 }
+            continue
+        }
+        if is_special(b[at]) {
+            for s in SEPARATORS {
+                if std.text.matches_at(text, at, s.0) {
+                    let from = at + s.0.len()
+                    return Item { kind: s.1, key: unescape(b[0..at]), value: unescape(b[from..]), orig: text.clone() }
+                }
+            }
+        }
+        at += 1
+    }
+    fail .InvalidItem { item: text.clone(), reason: "expected Name:value, name==value, name=value, name:=json or name@file" }
+}
+
+/// Drops the backslash before a character of a separator. Others stay, for the paths of nested JSON.
+priv fn unescape(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let at = 0u64
+    while at < b.len() {
+        if b[at] == '\\' && at + 1 < b.len() && b[at + 1] < 128 {
+            if !is_special(b[at + 1]) { out.push_byte('\\') }
+            out.push_byte(b[at + 1])
+            at += 2
+        } else {
+            out.push_byte(b[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A header of the command line; no value means that it is not sent.
+priv struct Given { name: str, value: Option<str> }
+
+/// A field of a form; `file` holds the name and type of an upload.
+priv struct Field { name: str, value: Vec<u8>, file: Option<Upload> }
+priv struct Upload { name: str, mime: Option<str> }
+
+priv struct Items {
+    headers: Vec<Given> = [],
+    query: str = "",
+    fields: Vec<Field> = [],
+    json: Tree,
+    /// `@file` without a name: the whole body.
+    body: Option<Field> = .None,
+}
+
+priv fn read_items(items: [Item], kind: BodyKind, home: Option<str>) -> Items needs { std.sys.Fs } fails { Usage } {
+    let out = Items { json: new_tree() }
+    let form = kind is .Form | .Multipart
+    for item in items {
+        match item.kind {
+            .Header => {
+                let value = item.value.trim()
+                add_header(mut out.headers, item, if value.is_empty() { .None } else { .Some(value) })?
+            }
+            .EmptyHeader => {
+                if !item.value.is_empty() {
+                    fail .InvalidItem { item: item.orig.clone(), reason: "to send an empty header use Name;" }
+                }
+                add_header(mut out.headers, item, .Some(""))?
+            }
+            .HeaderFile => {
+                let text = read_text(item, item.value, home)?
+                add_header(mut out.headers, item, .Some(text.trim()))?
+            }
+            .Query => push_param(mut out.query, item.key, item.value),
+            .QueryFile => push_param(mut out.query, item.key, without_newline(read_text(item, item.value, home)?)),
+            .Data | .DataFile => {
+                let text = if item.kind == .Data { item.value.clone() } else { read_text(item, item.value, home)? }
+                if form {
+                    out.fields.push(Field { name: item.key.clone(), value: std.bytes.of_str(text), file: .None })
+                } else {
+                    let node = add_str(mut out.json, text)
+                    set_at(mut out.json, item.key, node)?
+                }
+            }
+            .Json | .JsonFile => {
+                let text = if item.kind == .Json { item.value.clone() } else { read_text(item, item.value, home)? }
+                if form {
+                    let value = plain_json(item, text)?
+                    out.fields.push(Field { name: item.key.clone(), value: std.bytes.of_str(value), file: .None })
+                } else {
+                    let node = add_raw(mut out.json, item, text)?
+                    set_at(mut out.json, item.key, node)?
+                }
+            }
+            .File => {
+                let cut = item.value.find(";type=") ?? item.value.len()
+                let path = item.value[0..cut].clone()
+                let mime: Option<str> = if cut < item.value.len() { .Some(item.value[cut + 6..].clone()) } else { std.mime.from_path(path) }
+                if mime is .Some(m) {
+                    if !is_header_value(m) { fail .InvalidItem { item: item.orig.clone(), reason: "the type has a line break" } }
+                }
+                if !form && !item.key.is_empty() {
+                    fail .InvalidItem { item: item.orig.clone(), reason: "files can be uploaded only with --form or --multipart" }
+                }
+                if !form && out.body.is_some() {
+                    fail .InvalidItem { item: item.orig.clone(), reason: "the body can come from one file only" }
+                }
+                let field = Field {
+                    name: item.key.clone(),
+                    value: read_bytes(item, path, home)?,
+                    file: .Some(Upload { name: std.path.file_name(path) ?? path.clone(), mime }),
+                }
+                if form { out.fields.push(move field) } else { out.body = .Some(move field) }
+            }
+        }
+    }
+    out
+}
+
+/// Several headers of one name are all sent. Leaving one out clears those before it, and a value after that counts again.
+priv fn add_header(mut headers: Vec<Given>, item: Item, value: Option<str>) fails { Usage } {
+    let name: [u8] = item.key
+    let ok = name.len() > 0
+    for c in name { if !std.text.is_ascii_alnum(c) && !has_byte("!#$$%&'*+-.^_`|~", c) { ok = false } }
+    if !ok { fail .InvalidItem { item: item.orig.clone(), reason: "'${item.key}' is not a header name" } }
+    if value is .Some(v) {
+        if !is_header_value(v) { fail .InvalidItem { item: item.orig.clone(), reason: "a header value cannot have line breaks or control characters" } }
+    }
+    let unset = value.is_none()
+    headers.retain { h => !(h.name.eq_ignore_ascii_case(item.key) && (unset || h.value.is_none())) }
+    headers.push(Given { name: item.key.clone(), value: value.clone() })
+}
+
+priv fn is_header_value(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if (c < 32 && c != '\t') || c == 127 { return false } }
+    true
+}
+
+priv fn push_param(mut query: str, name: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    std.url.encode_form(mut query, name)
+    query.push("=")
+    std.url.encode_form(mut query, value)
+}
+
+/// A form has only text: strings lose their quotes, numbers and booleans stay as written.
+priv fn plain_json(item: Item, text: str) -> str fails { Usage } {
+    let doc = parse_json(item, text)?
+    let root = doc.root()
+    match root.kind() {
+        .Str => root.as_str() ?? "",
+        .Number | .Bool => std.text.from_utf8_lossy(root.raw_bytes()),
+        .Null | .Array | .Object => {
+            fail .InvalidItem { item: item.orig.clone(), reason: "null, arrays and objects cannot be sent with --form or --multipart" }
+        }
+    }
+}
+
+priv fn parse_json(item: Item, text: str) -> std.json.Doc fails { Usage } {
+    try { std.json.Doc.parse(text)? } catch {
+        e => {
+            let place = e.location(text)
+            let hint = if item.kind == .Json { "; use = for a string" } else { "" }
+            fail .InvalidItem { item: item.orig.clone(), reason: "not valid JSON at line ${place.line}, column ${place.column}$hint" }
+        }
+    }
+}
+
+priv fn without_newline(text: str) -> str {
+    let end = std.text.rskip_bytes(text, text.len()) { b => b == '\n' || b == '\r' }
+    text[0..end].clone()
+}
+
+priv fn read_text(item: Item, path: str, home: Option<str>) -> str needs { std.sys.Fs } fails { Usage } {
+    let bytes = read_bytes(item, path, home)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => { fail .File { item: item.orig.clone(), path: path.clone(), reason: "it is not UTF-8 text" } }
+    }
+}
+
+priv fn read_bytes(item: Item, path: str, home: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { Usage } {
+    let real = path.clone()
+    if home is .Some(h) {
+        if path == "~" || path.starts_with("~/") { real = "$h${path[1..]}" }
+    }
+    try { std.sys.Fs.read(real)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = match kind {
+                .NotFound => "no such file",
+                .Denied | .NotPermitted => "permission denied",
+                .IsDir => "it is a directory",
+                .NotDir => "a part of the path is not a directory",
+                _ => "$kind",
+            }
+            fail .File { item: item.orig.clone(), path: path.clone(), reason }
+        }
+    }
+}

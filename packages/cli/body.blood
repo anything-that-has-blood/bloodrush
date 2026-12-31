@@ -1,0 +1,172 @@
+namespace rush.cli
+
+/// The body with the headers that describe it. `boundary` is set for multipart.
+priv struct Content { body: Vec<u8>, mime: Option<str> = .None, boundary: Option<str> = .None }
+
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded; charset=utf-8"
+
+/// A body from stdin or `--raw`.
+priv fn plain_content(kind: BodyKind, move bytes: Vec<u8>) -> Content fails { Usage } {
+    let mime = match kind {
+        .Auto | .Json => "application/json",
+        .Form => FORM_TYPE.clone(),
+        .Multipart => { fail .Conflict { message: "--multipart needs items: name=value or name@file" } }
+    }
+    Content { body: move bytes, mime: .Some(mime) }
+}
+
+priv fn item_content(s: Settings, items: Items) -> Content needs { std.sys.Random } fails { Usage } {
+    if s.kind is .Auto | .Json {
+        if items.body is .Some(file) {
+            if items.json.root.is_some() { fail .TwoBodies }
+            let mime = "application/json"
+            if file.file is .Some(upload) { if upload.mime is .Some(m) { mime = m.clone() } }
+            return Content { body: file.value.clone(), mime: .Some(mime) }
+        }
+        let body = encode_json(items.json)
+        let mime: Option<str> = if body.len() > 0 || s.kind == .Json { .Some("application/json") } else { .None }
+        return Content { body, mime }
+    }
+    let upload = s.kind == .Multipart
+    for f in items.fields { if f.file.is_some() { upload = true } }
+    if !upload {
+        let text = ""
+        for f in items.fields { push_param(mut text, f.name, std.text.from_utf8_lossy(f.value)) }
+        return Content { body: std.bytes.of_str(text), mime: .Some(FORM_TYPE.clone()) }
+    }
+    if s.compress > 0 { fail .Conflict { message: "--compress cannot be combined with file uploads" } }
+    let boundary = s.boundary.clone() ?? new_boundary()?
+    Content { body: multipart(items.fields, boundary), mime: .Some("multipart/form-data"), boundary: .Some(boundary) }
+}
+
+priv fn new_boundary() -> str needs { std.sys.Random } fails { Usage } {
+    try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { _ => { fail .NoRandom } }
+}
+
+/// RFC 7578, with names escaped as browsers do.
+priv fn multipart(fields: [Field], boundary: str) -> Vec<u8> {
+    let size = 0u64
+    for f in fields { size += f.value.len() + 256 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for f in fields {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"")
+        push_quoted_name(mut out, f.name)
+        out.push_byte('"')
+        if f.file is .Some(upload) {
+            out.push_str("; filename=\"")
+            push_quoted_name(mut out, upload.name)
+            out.push_byte('"')
+            if upload.mime is .Some(mime) { out.push_str("\r\nContent-Type: $mime") }
+        }
+        out.push_str("\r\n\r\n")
+        out.push_bytes(f.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_quoted_name(mut out: std.bytes.Bytes, name: str) {
+    let b: [u8] = name
+    for c in b {
+        if c == '"' { out.push_str("%22") }
+        else if c == '\r' { out.push_str("%0D") }
+        else if c == '\n' { out.push_str("%0A") }
+        else { out.push_byte(c) }
+    }
+}
+
+priv fn given_value(given: [Given], name: str) -> Option<str> {
+    for g in given { if g.name.eq_ignore_ascii_case(name) { return g.value.clone() } }
+    .None
+}
+
+/// The complete list of headers. Those of the command line replace the default of the same name, in its place.
+/// Compresses the body if asked to, because that changes its length.
+priv fn build_headers(s: Settings, command: Command, method: str, url: rush.core.Url, auth: rush.core.Auth, items: [Given], has_data: bool, mut content: Content) -> Vec<rush.core.Header> fails { Usage } {
+    let given = [Given { name: g.name.clone(), value: g.value.clone() } for g in items]
+    let usual: Vec<rush.core.Header> = []
+    let accept = if s.kind == .Json || (s.kind == .Auto && has_data) { "application/json, */*;q=0.5" } else { "*/*" }
+    usual.push(rush.core.Header { name: "Host", value: host_header(url) })
+    usual.push(rush.core.Header { name: "User-Agent", value: "bloodrush/$VERSION" })
+    // A download is saved as it arrives, so it must not be compressed.
+    usual.push(rush.core.Header { name: "Accept-Encoding", value: if s.download && !s.offline { "identity" } else { "gzip, deflate" } })
+    usual.push(rush.core.Header { name: "Accept", value: accept })
+    // HTTP/2 has no Connection header, and HTTP/1.1 stays open without one.
+    if !s.http2 {
+        if command == .Send {
+            usual.push(rush.core.Header { name: "Connection", value: "keep-alive" })
+        } else if !s.keep_alive {
+            usual.push(rush.core.Header { name: "Connection", value: "close" })
+        }
+    }
+    let credentials = match auth {
+        .Basic { user, password } => "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}",
+        .Bearer { token } => "Bearer $token",
+        .Digest { .. } | .None => "",
+    }
+    if !credentials.is_empty() {
+        given.retain { g => !g.name.eq_ignore_ascii_case("Authorization") }
+        usual.push(rush.core.Header { name: "Authorization", value: credentials })
+    }
+
+    if content.boundary is .Some(boundary) {
+        let mime = given_value(given, "Content-Type") ?? "multipart/form-data"
+        if !std.text.ascii_lower_str(mime).contains("boundary=") {
+            let plain = true
+            let b: [u8] = boundary
+            for c in b { if !std.text.is_ascii_alnum(c) && !has_byte("'+_-.", c) { plain = false } }
+            mime = if plain { "$mime; boundary=$boundary" } else { "$mime; boundary=\"$boundary\"" }
+        }
+        given.retain { g => !g.name.eq_ignore_ascii_case("Content-Type") }
+        usual.push(rush.core.Header { name: "Content-Type", value: mime })
+    } else if content.mime is .Some(mime) {
+        usual.push(rush.core.Header { name: "Content-Type", value: mime.clone() })
+    }
+
+    if s.compress > 0 && content.body.len() > 0 {
+        let small = std.compress.deflate.deflate_zlib(content.body)
+        if s.compress > 1 || small.len() < content.body.len() {
+            content.body = move small
+            given.retain { g => !g.name.eq_ignore_ascii_case("Content-Encoding") }
+            usual.push(rush.core.Header { name: "Content-Encoding", value: "deflate" })
+        }
+    }
+
+    let chunked = s.chunked
+    if given_value(given, "Transfer-Encoding") is .Some(coding) {
+        if coding.eq_ignore_ascii_case("chunked") { chunked = true } else {
+            fail .InvalidItem { item: "Transfer-Encoding:$coding", reason: "only chunked can be sent" }
+        }
+        given.retain { g => !g.name.eq_ignore_ascii_case("Transfer-Encoding") }
+    }
+    if content.body.len() > 0 {
+        // The framing must match the body, or the server waits for more or reads the rest as the next request.
+        given.retain { g => !g.name.eq_ignore_ascii_case("Content-Length") }
+        if !chunked {
+            usual.push(rush.core.Header { name: "Content-Length", value: "${content.body.len()}" })
+        } else if !s.http2 {
+            usual.push(rush.core.Header { name: "Transfer-Encoding", value: "chunked" })
+        }
+    } else if !is_one_of(["GET", "HEAD", "OPTIONS", "TRACE", "CONNECT"], method) {
+        usual.push(rush.core.Header { name: "Content-Length", value: "0" })
+    }
+
+    let out: Vec<rush.core.Header> = []
+    for u in usual {
+        let replaced = false
+        for g in given {
+            if g.name.eq_ignore_ascii_case(u.name) {
+                replaced = true
+                if g.value is .Some(v) { out.push(rush.core.Header { name: g.name.clone(), value: v.clone() }) }
+            }
+        }
+        if !replaced { out.push(u.clone()) }
+    }
+    for g in given {
+        let known = false
+        for u in usual { if u.name.eq_ignore_ascii_case(g.name) { known = true } }
+        if !known { if g.value is .Some(v) { out.push(rush.core.Header { name: g.name.clone(), value: v.clone() }) } }
+    }
+    out
+}

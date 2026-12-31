@@ -1,0 +1,294 @@
+namespace rush.cli
+
+@derive(Copy, Eq, Show)
+priv enum NodeKind { Null, Bool, Number, Str, Array, Object }
+
+/// A value of the body. `text` is its JSON; arrays and objects that were opened to set something in them have
+/// `kids` instead, and `keys` beside them for objects.
+priv struct Node { kind: NodeKind, text: str = "", open: bool = false, keys: Vec<str> = [], kids: Vec<u64> = [] }
+
+/// The JSON body while items fill it. Nodes refer to each other by index; node 0 is the null that fills gaps in arrays.
+priv struct Tree { nodes: Vec<Node>, root: Option<u64> }
+
+@derive(Eq, Show)
+priv enum Step { Key(str), Index(u64), Append }
+
+/// `start` and `end` are the columns of the step in the key.
+priv struct Place { step: Step, start: u64, end: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind { Text, Number, Open, Close }
+priv struct Token { kind: TokenKind, text: str, start: u64, end: u64 }
+
+// Nothing useful is deeper or longer, and a slip such as a[99999999999]=1 must not fill the memory.
+priv const MAX_STEPS: u64 = 100
+priv const MAX_INDEX: u64 = 999_999
+
+priv fn new_tree() -> Tree { Tree { nodes: [Node { kind: .Null, text: "null" }], root: .None } }
+
+priv fn Tree.add(mut t: Tree, move n: Node) -> u64 {
+    t.nodes.push(move n)
+    t.nodes.len() - 1
+}
+
+priv fn add_str(mut t: Tree, text: str) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    t.add(Node { kind: .Str, text: std.text.from_utf8_lossy(out.view_of()) })
+}
+
+priv fn add_raw(mut t: Tree, item: Item, text: str) -> u64 fails { Usage } {
+    let doc = parse_json(item, text)?
+    let kind = node_kind(doc.root().kind())
+    t.add(Node { kind, text: text.trim() })
+}
+
+priv fn node_kind(k: std.json.Kind) -> NodeKind {
+    match k { .Null => .Null, .Bool => .Bool, .Number => .Number, .Str => .Str, .Array => .Array, .Object => .Object }
+}
+
+/// Puts `value` where the path in `key` leads, and makes the arrays and objects on the way.
+priv fn set_at(mut t: Tree, key: str, value: u64) fails { Usage } {
+    let path = parse_path(key)?
+    let here = t.root ?? t.add(container(path[0].step))
+    t.root = .Some(here)
+    for i in 0..path.len() {
+        let place = path[i]
+        let want = if place.step is .Key(_) { NodeKind.Object } else { NodeKind.Array }
+        if t.nodes[here].kind != want {
+            fail type_error(key, path, i, t.nodes[here].kind, want)
+        }
+        t.open(here) catch {
+            std.json.Bad { .. } => { fail .Nested { kind: .Value, message: "The value that is there cannot be read.", key: key.clone(), start: place.start, end: place.end } }
+        }
+        let last = i + 1 == path.len()
+        // The slot for the next step: an index into `kids`.
+        let slot = match place.step {
+            .Key(name) => {
+                let found: Option<u64> = .None
+                for k in 0..t.nodes[here].keys.len() { if t.nodes[here].keys[k] == name { found = .Some(k) } }
+                found ?? {
+                    t.nodes[here].keys.push(name.clone())
+                    t.nodes[here].kids.push(0)
+                    t.nodes[here].kids.len() - 1
+                }
+            }
+            .Index(n) => {
+                while t.nodes[here].kids.len() <= n { t.nodes[here].kids.push(0) }
+                n
+            }
+            .Append => {
+                t.nodes[here].kids.push(0)
+                t.nodes[here].kids.len() - 1
+            }
+        }
+        if last {
+            t.nodes[here].kids[slot] = value
+        } else {
+            let next = t.nodes[here].kids[slot]
+            if t.nodes[next].kind == .Null {
+                next = t.add(container(path[i + 1].step))
+                t.nodes[here].kids[slot] = next
+            }
+            here = next
+        }
+    }
+}
+
+priv fn container(step: Step) -> Node {
+    if step is .Key(_) { Node { kind: .Object, open: true } } else { Node { kind: .Array, open: true } }
+}
+
+/// Splits an array or object that came as text into its members, one level.
+priv fn Tree.open(mut t: Tree, at: u64) fails { std.json.Bad } {
+    if t.nodes[at].open { return }
+    let text = t.nodes[at].text.clone()
+    let keys: Vec<str> = []
+    let kids: Vec<u64> = []
+    let cursor = std.json.Cursor.new(text)
+    let object = t.nodes[at].kind == .Object
+    while true {
+        let value = if object {
+            let field = cursor.next_field()? ?? { break }
+            keys.push(field.key_str()?)
+            field.value
+        } else {
+            cursor.next_elem()? ?? { break }
+        }
+        let kind = node_kind(value.kind()?)
+        kids.push(t.add(Node { kind, text: std.text.from_utf8_lossy(value.raw()?) }))
+    }
+    t.nodes[at].keys = move keys
+    t.nodes[at].kids = move kids
+    t.nodes[at].text = ""
+    t.nodes[at].open = true
+}
+
+/// The body, without spaces between tokens. Empty when no item set anything.
+priv fn encode_json(t: Tree) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if t.root is .Some(root) { t.write(root, mut out) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// The depth is that of the longest path, MAX_STEPS.
+priv fn Tree.write(t: Tree, at: u64, mut out: std.bytes.Bytes) {
+    let n = t.nodes[at]
+    if !n.open {
+        push_compact(mut out, n.text)
+        return
+    }
+    let object = n.kind == .Object
+    out.push_byte(if object { '{' } else { '[' })
+    for i in 0..n.kids.len() {
+        if i > 0 { out.push_byte(',') }
+        if object {
+            std.json.push_str(mut out, n.keys[i])
+            out.push_byte(':')
+        }
+        t.write(n.kids[i], mut out)
+    }
+    out.push_byte(if object { '}' } else { ']' })
+}
+
+/// Copies valid JSON and leaves out the spaces outside strings.
+priv fn push_compact(mut out: std.bytes.Bytes, text: str) {
+    let b: [u8] = text
+    let quoted = false
+    let from = 0u64
+    let at = 0u64
+    while at < b.len() {
+        let c = b[at]
+        if quoted && c == '\\' { at += 2; continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && std.json.is_ws(c) {
+            out.push_bytes(b[from..at])
+            from = at + 1
+        }
+        at += 1
+    }
+    out.push_bytes(b[from..])
+}
+
+priv fn type_error(key: str, path: [Place], at: u64, found: NodeKind, want: NodeKind) -> Usage {
+    let before = ""
+    for i in 0..at {
+        match path[i].step {
+            .Key(name) => if i == 0 { before.push(name) } else { before.push("[$name]") },
+            .Index(n) => before.push("[$n]"),
+            .Append => before.push("[]"),
+        }
+    }
+    let access = match path[at].step { .Key(_) => "key", .Index(_) => "index", .Append => "append" }
+    let message = "Cannot perform '$access' based access on '$before' which has a type of '${kind_name(found)}' but this operation requires a type of '${kind_name(want)}'."
+    .Nested { kind: .Type, message, key: key.clone(), start: path[at].start, end: path[at].end }
+}
+
+priv fn kind_name(k: NodeKind) -> str {
+    match k { .Null => "null", .Bool => "boolean", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
+}
+
+/// `root[key][0][]`: a name or a bracket first, then brackets. HTTPie's grammar.
+priv fn parse_path(key: str) -> Vec<Place> fails { Usage } {
+    let tokens = tokenize(key)
+    let path: Vec<Place> = []
+    if tokens.len() == 0 {
+        path.push(Place { step: .Key(""), start: 0, end: 0 })
+        return path
+    }
+    let at = 0u64
+    if tokens[0].kind is .Text | .Number {
+        path.push(Place { step: .Key(tokens[0].text.clone()), start: tokens[0].start, end: tokens[0].end })
+        at = 1
+    } else if tokens[0].kind == .Close {
+        fail syntax_error(key, tokens, 0, "Expecting a text, a number or '['")
+    }
+    while at < tokens.len() {
+        let start = tokens[at].start
+        if tokens[at].kind != .Open { fail syntax_error(key, tokens, at, "Expecting '['") }
+        let inner = at + 1
+        // Only a name can start a path; `[name]` in front would be a second way to write it.
+        let first = path.len() == 0
+        if inner >= tokens.len() || tokens[inner].kind == .Open || (first && tokens[inner].kind == .Text) {
+            fail syntax_error(key, tokens, inner, if first { "Expecting a number or ']'" } else { "Expecting a text, a number or ']'" })
+        }
+        let step = match tokens[inner].kind {
+            .Close => Step.Append,
+            .Number => Step.Index(index_value(key, tokens[inner])?),
+            .Text | .Open => Step.Key(tokens[inner].text.clone()),
+        }
+        let close = if tokens[inner].kind == .Close { inner } else { inner + 1 }
+        if close >= tokens.len() || tokens[close].kind != .Close { fail syntax_error(key, tokens, close, "Expecting ']'") }
+        path.push(Place { step, start, end: tokens[close].end })
+        if path.len() > MAX_STEPS {
+            fail .Nested { kind: .Value, message: "More than $MAX_STEPS levels are not supported.", key: key.clone(), start, end: tokens[close].end }
+        }
+        at = close + 1
+    }
+    path
+}
+
+priv fn index_value(key: str, token: Token) -> u64 fails { Usage } {
+    let message = "Negative indexes are not supported."
+    if !token.text.starts_with("-") {
+        let n = std.num.parse_u64(token.text) ?? std.u64.MAX
+        if n <= MAX_INDEX { return n }
+        message = "Indexes above $MAX_INDEX are not supported."
+    }
+    fail .Nested { kind: .Value, message, key: key.clone(), start: token.start, end: token.end }
+}
+
+/// Points at token `at`, or at the column behind the key when the key ends too early.
+priv fn syntax_error(key: str, tokens: [Token], at: u64, message: str) -> Usage {
+    let start = tokens[tokens.len() - 1].end
+    let end = start + 1
+    if at < tokens.len() {
+        start = tokens[at].start
+        end = tokens[at].end
+    }
+    .Nested { kind: .Syntax, message: message.clone(), key: key.clone(), start, end }
+}
+
+priv fn tokenize(key: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let text = ""
+    let escaped = false
+    let start = 0u64
+    let column = 0u64
+    let after_backslash = false
+    for c in key.chars() {
+        let s = std.text.from_scalar(c)
+        if after_backslash {
+            after_backslash = false
+            if s == "[" || s == "]" || s == "\\" { escaped = true } else { text.push("\\") }
+            text.push(s)
+        } else if s == "\\" {
+            after_backslash = true
+        } else if s == "[" || s == "]" {
+            push_literal(mut tokens, text, escaped, start, column)
+            tokens.push(Token { kind: if s == "[" { .Open } else { .Close }, text: s, start: column, end: column + 1 })
+            text = ""
+            escaped = false
+            start = column + 1
+        } else {
+            text.push(s)
+        }
+        column += 1
+    }
+    if after_backslash { text.push("\\") }
+    push_literal(mut tokens, text, escaped, start, column)
+    tokens
+}
+
+/// Digits are a number, and `\1` is the text `1`.
+priv fn push_literal(mut tokens: Vec<Token>, text: str, escaped: bool, start: u64, end: u64) {
+    if text.is_empty() { return }
+    let kind = if !escaped && is_number(text) { TokenKind.Number } else { TokenKind.Text }
+    let value = if !escaped && text.starts_with("\\") && is_number(text[1..].clone()) { text[1..].clone() } else { text.clone() }
+    tokens.push(Token { kind, text: value, start, end })
+}
+
+priv fn is_number(text: str) -> bool {
+    let from = if text.starts_with("-") { 1u64 } else { 0u64 }
+    text.len() > from && digits_from(text, from) == text.len()
+}

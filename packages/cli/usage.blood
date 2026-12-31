@@ -1,0 +1,67 @@
+namespace rush.cli
+
+/// A command line that can't be run. `describe` turns it into the message for the terminal; every one exits with 1.
+@derive(Eq, Show)
+pub enum Usage {
+    UnknownOption { option: str, suggestion: Option<str> },
+    /// The option exists in HTTPie or oha. `instead` is what to do here, or empty.
+    Unsupported { option: str, instead: str },
+    /// An option of `bloodrush load` given to a single request, or the reverse.
+    WrongCommand { option: str, load_only: bool },
+    MissingValue { option: str },
+    UnexpectedValue { option: str },
+    InvalidValue { option: str, value: str, expected: str },
+    /// Options, or options and items, that exclude each other. The text is the whole message.
+    Conflict { message: str },
+    MissingUrl { load: bool },
+    InvalidUrl { url: str, reason: str },
+    InvalidItem { item: str, reason: str },
+    File { item: str, path: str, reason: str },
+    /// `start` and `end` are columns of `key`, counted in characters from 0.
+    Nested { kind: NestedError, message: str, key: str, start: u64, end: u64 },
+    /// The body comes from stdin, `--raw` or `@file`, and also from items.
+    TwoBodies,
+    /// The system gave no random bytes for the multipart boundary.
+    NoRandom,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NestedError { Syntax, Type, Value }
+
+/// The message for the terminal, without the name of the program and without a newline at the end.
+pub fn describe(u: Usage) -> str {
+    match u {
+        .UnknownOption { option, suggestion } => {
+            if suggestion is .Some(near) { "unknown option $option; did you mean $near?" } else { "unknown option $option" }
+        }
+        .Unsupported { option, instead } => {
+            if instead.is_empty() { "$option is not supported by Bloodrush" } else { "$option is not supported by Bloodrush; $instead" }
+        }
+        .WrongCommand { option, load_only } => {
+            if load_only { "$option is an option of `bloodrush load`" } else { "$option works only for a single request, not with `bloodrush load`" }
+        }
+        .MissingValue { option } => "$option needs a value",
+        .UnexpectedValue { option } => "$option takes no value",
+        .InvalidValue { option, value, expected } => "invalid value '$value' for $option; expected $expected",
+        .Conflict { message } => message.clone(),
+        .MissingUrl { load } => {
+            if load {
+                "a URL is needed\nusage: bloodrush load [OPTIONS] [METHOD] URL [ITEM...]"
+            } else {
+                "a URL is needed\nusage: bloodrush [OPTIONS] [METHOD] URL [ITEM...]"
+            }
+        }
+        .InvalidUrl { url, reason } => "invalid URL '$url': $reason",
+        .InvalidItem { item, reason } => "invalid item '$item': $reason",
+        .File { item, path, reason } => "'$item': cannot read '$path': $reason",
+        .Nested { kind, message, key, start, end } => {
+            let title = match kind { .Syntax => "Syntax", .Type => "Type", .Value => "Value" }
+            let out = "JSON key $title Error: $message\n$key\n"
+            for _ in 0..start { out.push(" ") }
+            for _ in start..std.num.max(end, start.saturating_add(1)) { out.push("^") }
+            out
+        }
+        .TwoBodies => "the request body (from stdin, --raw or a file) and request data (key=value) cannot be mixed; use --ignore-stdin to send only the items",
+        .NoRandom => "the system gave no random bytes for the multipart boundary; set one with --boundary",
+    }
+}
