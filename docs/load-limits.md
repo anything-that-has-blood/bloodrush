@@ -9,11 +9,19 @@ lead: What a load test with Bloodrush does not do, and what limits its results.
 
 ## Protocols
 
-- HTTP/3 is not supported.
-- HTTPS uses TLS 1.3 only, as [HTTPS](https) describes. TLS in the client costs CPU time, so test the server without TLS if you want to know the throughput of the application.
+`bloodrush load` uses HTTP/1.1 without TLS. These are refused before anything is sent:
+
+- `https://` URLs
+- `--http2`
+- `--unix-socket`
+- SOCKS5 proxies; an `http://` proxy works
+- Digest authentication, because each request would need a challenge of its own
+
+A single request supports all of them.
 
 ## Requests
 
 - Every request of a test is the same. URLs from a file, random URLs and bodies that change from line to line are not supported.
-- Redirects are not followed.
-- Digest authentication and sessions are for single requests.
+- Redirects are not followed. They are counted under their status code.
+- Sessions are for single requests.
+- Response bodies are counted and discarded, not decoded or checked.

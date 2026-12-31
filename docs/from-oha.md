@@ -8,7 +8,7 @@ bloodrush load -z 30s -c 100 -q 500 --latency-correction :8080/users
 ## The same
 
 - `-n`, `-c`, `-z`, `-q` and `-t`, with the same defaults
-- `--latency-correction`, `--disable-keepalive`, `--connect-timeout`, `--unix-socket`, `--insecure`, `--http2` and `--worker-threads`
+- `--latency-correction`, `--disable-keepalive`, `--connect-timeout` and `--worker-threads`
 - `--output-format` with `text`, `json`, `csv` and `quiet`, and `-o`
 - `--no-tui`
 
@@ -27,7 +27,6 @@ Options that describe the request are replaced by a method and [items](request-i
 | `-F name=value` | `--multipart` and `name=value` |
 | `--host NAME` | `Host:NAME` |
 | `-x URL` | `--proxy=http:URL` |
-| `--cacert PATH` | `--verify=PATH` |
 
 These two commands send the same request:
 
@@ -46,6 +45,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 
 - `-n` and `-z` cannot be combined. In oha, `-z` overrides `-n`.
 - `load` must be the first argument.
+- By default, Bloodrush uses at most 3 threads. oha uses one for each physical core.
 
 ## Not available
 
@@ -56,6 +56,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 - `--redirect`: redirects are counted, not followed
 - `--connect-to`, `--ipv4`, `--ipv6` and `--no-pre-lookup`
 - `--stats-success-breakdown`, `--db-url` and `--time-unit`
-- HTTP/3, client certificates and AWS signatures
+- HTTPS, HTTP/2, HTTP/3 and unix sockets under load. [A single request](https) supports HTTPS, HTTP/2 and unix sockets.
+- Client certificates and AWS signatures
 
 An option that is not available is refused with a message, never ignored.

@@ -15,6 +15,10 @@ Bloodrush uses the TLS implementation of Blood's own `tls` package. It is writte
 
 A server that supports TLS 1.2 or older only cannot be reached. The request fails with a message that names the reason, and Bloodrush never falls back to an older version or to plain HTTP.
 
+## Load tests
+
+`bloodrush load` does not support HTTPS. [Limits](load-limits) lists what it refuses.
+
 ## Use another certificate authority
 
 `--verify` with a path trusts the certificates in that PEM file, for example those of an internal authority:

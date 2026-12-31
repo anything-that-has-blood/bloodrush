@@ -10,4 +10,4 @@ bloodrush load -n 2000 -c 50 POST :8080/users name=Ada age:=36 > site/samples/lo
 bloodrush --pretty=all --offline PUT :8080/users/7 name=Ada X-Team:core > site/samples/offline.txt
 ```
 
-After recording `load.txt`, change the caption below it in `site/theme/home.html` to name the machine and the server.
+Keep the summary, the rows for 50%, 90%, 99% and 99.9%, and the status codes of `load.txt`. Then change the caption below it in `site/theme/home.html` to name the machine and the server.

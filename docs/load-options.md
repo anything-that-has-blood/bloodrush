@@ -15,7 +15,7 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 | `-q N` | Requests per second for the whole test. No limit by default. |
 | `--latency-correction` | Measures from the time a request was due. Needs `-q`. |
 | `--disable-keepalive` | Opens a new connection for each request |
-| `--worker-threads=N` | Number of threads. Defaults to `4`, and is never more than the number of connections. |
+| `--worker-threads=N` | Number of threads. By default one for every 8 connections, and at most `3`. |
 
 ## Report
 
@@ -31,13 +31,11 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 |---|---|
 | `--timeout=TIME`, `-t` | Limits each request. No limit by default. |
 | `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
-| `--proxy=SCHEME:URL` | Uses a proxy for `http`, `https` or `all` URLs |
-| `--unix-socket=PATH` | Connects to a unix socket |
-| `--http2` | Uses HTTP/2 |
-| `--verify=VALUE` | `yes`, `no` or the path of a CA file |
-| `--insecure` | Same as `--verify=no` |
+| `--proxy=SCHEME:URL` | Uses an `http://` proxy |
 | `--default-scheme=SCHEME` | The scheme for URLs without one. Defaults to `http`. |
 | `--path-as-is` | Sends `..` and `.` in the path unchanged |
+
+`--http2`, `--unix-socket`, `--verify` and `--insecure` have no use yet, because a load test runs over plain HTTP/1.1. [Limits](load-limits) has the details.
 
 ## Request
 

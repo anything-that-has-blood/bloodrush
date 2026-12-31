@@ -31,7 +31,7 @@ With a rate, turn on [latency correction](latency).
 
 ## Connections
 
-`-c` defaults to 50. Connections are kept open and used again. `--disable-keepalive` opens a new one for each request, which measures the cost of connecting, and of the TLS handshake with HTTPS.
+`-c` defaults to 50. Connections are kept open and used again. `--disable-keepalive` opens a new one for each request, which adds the cost of connecting to the measurement.
 
 ```sh
 bloodrush load -c 20 --disable-keepalive :8080/users

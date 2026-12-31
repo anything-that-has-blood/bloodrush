@@ -7,7 +7,7 @@ lead: `--output-format` prints the report as JSON, or one line of CSV for each r
 bloodrush load --output-format json -n 1000 :8080/users
 ```
 
-The names of the fields and their structure follow those of oha, so that scripts for its JSON output can be used. Times are in seconds.
+The names of the fields and their structure follow those of oha, so that scripts for its JSON output can be used. Times are in seconds and sizes in bytes. A value that does not exist, such as a latency without any response, is `null`.
 
 ## Check a threshold
 
@@ -21,7 +21,7 @@ jq -e '.latencyPercentiles.p99 < 0.1' report.json
 
 ## CSV
 
-`csv` prints one line for each request, for your own analysis:
+`csv` prints a header and one line for each request while the test runs. The columns are `request-start`, `DNS`, `DNS+dialup`, `Response-delay`, `request-duration`, `bytes`, `status` and `error`, with times in seconds.
 
 ```sh
 bloodrush load --output-format csv -n 1000 :8080/users > requests.csv
