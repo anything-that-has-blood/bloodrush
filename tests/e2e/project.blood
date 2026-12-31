@@ -1,0 +1,480 @@
+/// `--select`, more methods, and what `bloodrush.toml` adds: run, test, vault and tokens.
+/// The cases of one group build on each other, in this order; each group has its own folder with a `bloodrush.toml`.
+namespace e2e
+
+priv fn cmd(name: str, args: Vec<str>) -> Case { Case { name: name.clone(), args: args.clone() } }
+
+/// Runs the program again after the first time; `;` keeps only the last exit status.
+priv fn again(words: str) -> str { "; bloodrush $words" }
+
+fn select_cases() -> Vec<Case> {
+    [
+        Case { exact: .Some("Zoë 日本\n"), ..cmd("select: a string is raw", ["{http}/json", "--select", "name"]) },
+        Case { exact: .Some("12345678901234567890\n"), ..cmd("select: a big number keeps its digits", ["{http}/json", "--select", "big"]) },
+        Case { exact: .Some("1.50\n"), ..cmd("select: a fraction keeps its digits", ["{http}/json", "--select", "float"]) },
+        Case { exact: .Some("true\n"), ..cmd("select: into an array and an object", ["{http}/json", "--select=alpha[2].a"]) },
+        Case { exact: .Some("null\n"), ..cmd("select: null is a value", ["{http}/json", "--select=alpha[2].b"]) },
+        Case { exact: .Some("{\"b\":null,\"a\":true}\n"), ..cmd("select: from the end, an object is compact", ["{http}/json", "--select=alpha[-1]"]) },
+        Case { exact: .Some("1\n2\n{\"b\":null,\"a\":true}\n"), ..cmd("select: each element on a line", ["{http}/json", "--select=alpha[]"]) },
+        Case { exact: .Some("Ada\n"), ..cmd("select: a nested name", ["{http}/users", "user[name]=Ada", "--select", "user.name"]) },
+        Case { exact: .Some("1\nb\n"), ..cmd("select: one member of each element", ["{http}/users", "items:=[{\"id\":1},{\"id\":\"b\"}]", "--select", "items[].id"]) },
+        Case { out: ["{\"zeta\":1,", "\"float\":1.50}\n"], ..cmd("select: a dot is everything", ["{http}/json", "--select", "."]) },
+        Case { exact: .Some("Zoë 日本\n"), ..cmd("select: a compressed answer", ["{http}/gzip", "--select", "name"]) },
+        Case { exact: .Some("Zoë 日本\r\n"), tty: true, ..cmd("select: nothing else on a terminal", ["{http}/json", "--select", "name"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "nope"], ..cmd("select: a missing value", ["{http}/json", "--select", "nope"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "[9]"], ..cmd("select: an index past the end", ["{http}/json", "--select", "alpha[9]"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "JSON"], ..cmd("select: a body that is not JSON", ["{http}/html", "--select", "name"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "alpha["], ..cmd("select: a wrong path", ["{http}/json", "--select", "alpha["]) },
+
+        Case { out: ["M-SEARCH /raw HTTP/1.1\r\n"], ..cmd("method: M-SEARCH", ["-I", "M-SEARCH", "{http}/raw"]) },
+        Case { out: ["QUERY /raw HTTP/1.1\r\n", "{\"a\":\"1\"}"], ..cmd("method: QUERY with a body", ["-I", "QUERY", "{http}/raw", "a=1"]) },
+        Case { out: ["PROPFIND /raw HTTP/1.1\r\n", "Depth: 1\r\n"], ..cmd("method: PROPFIND", ["-I", "PROPFIND", "{http}/raw", "Depth:1"]) },
+        Case { out: ["M-SEARCH /raw HTTP/1.1\r\n"], ..cmd("method: lower case", ["-I", "m-search", "{http}/raw"]) },
+        Case { out: ["\"method\":\"QUERY\"", "HTTP/2"], ..cmd("method: QUERY over HTTP/2", ["-I", "--pretty=none", "--http2", "--verify={dir}/ca.pem", "QUERY", "{tls}/echo", "a=1"]) },
+        Case { out: ["[200] 20 responses"], ..cmd("method: PROPFIND in a load test", ["load", "-n", "20", "-c", "2", "PROPFIND", "{http}/load"]) },
+    ]
+}
+
+priv const PROJECT: str = r#"
+[vars]
+base = "{http}"
+who = "Ada"
+greeting = "hello big world"
+home = "{{$RUSH_PLACE}}"
+
+[env.staging]
+who = "Grace"
+
+[env.moved]
+base = "{other}"
+
+[request.create-user]
+send = "POST {{base}}/echo name=Ada age:=36"
+
+[request.list]
+send = ["POST", "{{base}}/echo", "name=Ada Lovelace"]
+
+[request.quotes]
+send = '''POST {{base}}/echo 'a=it has "two" words' b="one'two" c=back\ slash'''
+
+[request.who]
+send = "{{base}}/raw X-Who:{{who}}"
+
+[request.greet]
+send = "POST {{base}}/echo text={{greeting}}"
+
+[request.place]
+send = "{{base}}/raw X-Place:{{home}} X-Direct:{{$RUSH_PLACE}}"
+
+[request.literal]
+send = '''POST {{base}}/echo 'text=\{{who}}' '''
+
+[request.upload]
+send = "POST {{base}}/raw @data.txt"
+
+[request.hole]
+send = "{{base}}/raw X-A:{{nobody}}"
+
+[load.quick]
+send = "{{base}}/load"
+options = "-n 40 -c 2"
+
+[load.quick-create]
+request = "create-user"
+options = ["-n", "30", "-c", "3"]
+"#
+
+fn project_cases() -> Vec<Case> {
+    [
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "bloodrush.toml"], ..cmd("run: without a project", ["run", "create-user"]) },
+        Case { files: [("bloodrush.toml", PROJECT), ("data.txt", "from the project")], out: ["create-user", "who", "quick"], out_not: ["{{$$"], ..cmd("run: lists what there is", ["run"]) },
+        Case { exact: .Some("{\"name\":\"Ada\",\"age\":36}\n"), ..cmd("run: a saved request", ["run", "create-user", "--select", "body"]) },
+        Case { out: ["POST /echo HTTP/1.1", "X-Trace: 7", "\"name\":\"Bob\"", "HTTP/1.1 200"], ..cmd("run: more items and options", ["run", "create-user", "name=Bob", "X-Trace:7", "-v", "--pretty=none"]) },
+        Case { out: ["POST /echo HTTP/1.1", "\"age\":36"], out_not: ["200"], ..cmd("run: --offline", ["run", "create-user", "--offline", "--pretty=none"]) },
+        Case { exact: .Some("{\"name\":\"Ada\",\"age\":36}\n"), cd: "sub/deep", ..cmd("run: from a subfolder", ["run", "create-user", "--select", "body"]) },
+        Case { out: ["POST /raw", "from the project"], cd: "sub", ..cmd("run: a file is relative to the project", ["run", "upload"]) },
+        Case { exact: .Some("{\"name\":\"Ada Lovelace\"}\n"), ..cmd("run: a list of words", ["run", "list", "--select", "body"]) },
+        Case { exact: .Some("{\"a\":\"it has \\\"two\\\" words\",\"b\":\"one'two\",\"c\":\"back slash\"}\n"), ..cmd("run: quotes as in a shell", ["run", "quotes", "--select", "body"]) },
+        Case { exact: .Some("{\"text\":\"hello big world\"}\n"), ..cmd("run: a value never becomes two words", ["run", "greet", "--select", "body"]) },
+        Case { exact: .Some("{\"text\":\"{{who}}\"}\n"), ..cmd("run: a literal placeholder", ["run", "literal", "--select", "body"]) },
+
+        Case { out: ["X-Who: Ada\r\n"], ..cmd("run: without an environment", ["run", "who"]) },
+        Case { out: ["X-Who: Grace\r\n"], ..cmd("run: --env", ["run", "who", "--env", "staging"]) },
+        Case { out: ["X-Who: Grace\r\n"], env: ["BLOODRUSH_ENV=staging"], ..cmd("run: BLOODRUSH_ENV", ["run", "who"]) },
+        Case { out: ["Host: {other-host}\r\n", "X-Who: Ada\r\n"], env: ["BLOODRUSH_ENV=staging"], ..cmd("run: --env wins over BLOODRUSH_ENV, and [vars] fills the rest", ["run", "--env=moved", "who"]) },
+        Case { code: 1, exact: .Some(""), err: ["stagin", "staging"], ..cmd("run: an unknown environment", ["run", "who", "--env", "stagin"]) },
+        Case { out: ["X-Place: a b\r\n", "X-Direct: a b\r\n"], env: ["RUSH_PLACE=a b"], ..cmd("run: environment variables", ["run", "place"]) },
+        Case { code: 1, exact: .Some(""), err: ["RUSH_PLACE"], ..cmd("run: an environment variable that is not set", ["run", "place"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "nobody"], ..cmd("run: a placeholder without a value", ["run", "hole"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "creat-user", "create-user"], ..cmd("run: an unknown name", ["run", "creat-user"]) },
+
+        Case { out: ["[200] 40 responses"], ..cmd("run: a load test", ["run", "quick"]) },
+        Case { out: ["[200] 30 responses"], ..cmd("run: a load test of a saved request", ["run", "quick-create"]) },
+
+        Case { code: 1, exact: .Some(""), cd: "syntax", files: [("syntax/bloodrush.toml", "[vars]\na = \"1\"\nb = = 2\n")], err: ["bloodrush.toml:3"], ..cmd("file: a syntax error names the line", ["run"]) },
+        Case { code: 1, exact: .Some(""), cd: "key", files: [("key/bloodrush.toml", "[vars]\na = \"1\"\n\n[request.x]\nsned = \"example.org\"\n")], err: ["bloodrush.toml:5", "sned", "send"], ..cmd("file: an unknown key names the line and the right one", ["run"]) },
+        Case { code: 1, exact: .Some(""), cd: "table", files: [("table/bloodrush.toml", "[vars]\n\n[requests.x]\nsend = \"example.org\"\n")], err: ["bloodrush.toml:3", "requests"], ..cmd("file: an unknown table", ["run"]) },
+        Case { code: 1, exact: .Some(""), cd: "twice", files: [("twice/bloodrush.toml", "[request.x]\nsend = \"example.org\"\n\n[load.x]\nrequest = \"x\"\n")], err: ["bloodrush.toml", "x"], ..cmd("file: one name for a request and a load test", ["run"]) },
+        Case { code: 1, exact: .Some(""), cd: "status", files: [("status/bloodrush.toml", "[request.x]\nsend = \"example.org\"\n[request.x.expect]\nstatus = \"fine\"\n")], err: ["bloodrush.toml:4", "status"], ..cmd("file: a value of the wrong type", ["test"]) },
+    ]
+}
+
+/// With everything that a shell, a TOML file or a placeholder could change.
+priv const SECRET: str = r#"it's "a b"  $HOME \ {{who}} `x` é"#
+
+priv const SECRETS: str = r#"
+[vars]
+base = "{http}"
+who = "Ada"
+both = "{{secret.api-key}}"
+
+[env.staging]
+who = "Grace"
+
+[auth.box]
+type = "digest"
+user = "ada"
+password = "{{secret.password}}"
+
+[auth.simple]
+type = "basic"
+user = "ada"
+password = "{{secret.password}}"
+
+[auth.fixed]
+token = "{{secret.password}}"
+
+[request.key]
+send = "POST {{base}}/echo key={{secret.api-key}}"
+
+[request.through-var]
+send = "POST {{base}}/echo key={{both}}"
+
+[request.password]
+send = "{{base}}/raw X-Password:{{secret.password}}"
+
+[request.digest]
+send = "{{base}}/digest-auth/ada/s3cr3t-word"
+auth = "box"
+
+[request.basic]
+send = "{{base}}/basic-auth/ada/s3cr3t-word"
+auth = "simple"
+
+[request.bearer]
+send = "{{base}}/bearer/s3cr3t-word"
+auth = "fixed"
+
+[request.bad-option]
+send = "{{base}}/raw --timeout={{secret.password}}"
+
+[request.bad-url]
+send = "{{base}}:{{secret.password}}/raw"
+
+[request.nowhere]
+send = "http://127.0.0.1:1/{{secret.password}}"
+
+[request.none]
+send = "{{base}}/raw X-A:{{secret.nothing}}"
+
+[request.expects]
+send = "{{base}}/raw X-Password:{{secret.password}}"
+[request.expects.expect]
+status = 201
+"#
+
+priv const VAULT: str = ".config/bloodrush/vault.json"
+
+fn vault_cases() -> Vec<Case> {
+    [
+        Case { code: 1, err: ["bloodrush.toml"], stdin: .Text("x\n"), ..cmd("vault: needs a project", ["vault", "set", "api-key"]) },
+        Case { files: [("bloodrush.toml", SECRETS)], stdin: .Text("$SECRET\n"), out_not: ["it's"], err_not: ["it's"], after: [(VAULT, "{")], after_not: [(VAULT, "it's"), (VAULT, "api-key"), (VAULT, "{dir}")], ..cmd("vault: set reads stdin, and the file shows neither name nor value", ["vault", "set", "api-key"]) },
+        Case { exact: .Some("$SECRET\n"), ..cmd("vault: get", ["vault", "get", "api-key"]) },
+        Case { exact: .Some("$SECRET\n"), cd: "sub", ..cmd("vault: get from a subfolder", ["vault", "get", "api-key"]) },
+        Case { stdin: .Text("s3cr3t-word"), ..cmd("vault: set without a newline at the end", ["vault", "set", "password"]) },
+        Case { out: ["api-key", "password"], out_not: ["it's", "s3cr3t-word"], ..cmd("vault: list shows no values", ["vault", "list"]) },
+        Case { out: ["-rw-------"], out_not: ["-rw-r"], then: "; ls -l {dir}/.config/bloodrush", ..cmd("vault: only the user can read its files", ["vault", "list"]) },
+        Case { code: 1, err_not: ["hunter2"], ..cmd("vault: a value as an argument is refused and not repeated", ["vault", "set", "other", "hunter2"]) },
+
+        Case { exact: .Some("$SECRET\n"), then: "| sed 's/^{\"key\":\"//; s/\"}$$//; s/\\\\\\(.\\)/\\1/g'", ..cmd("vault: a secret arrives unchanged", ["run", "key", "--select", "body"]) },
+        Case { exact: .Some("$SECRET\n"), then: "| sed 's/^{\"key\":\"//; s/\"}$$//; s/\\\\\\(.\\)/\\1/g'", ..cmd("vault: a secret inside [vars]", ["run", "through-var", "--select", "body"]) },
+        Case { out: ["\"authenticated\":true"], ..cmd("vault: a password for digest", ["run", "digest"]) },
+        Case { out: ["\"authenticated\":true"], ..cmd("vault: a password for basic", ["run", "basic"]) },
+        Case { out: ["\"authenticated\":true"], ..cmd("vault: a fixed token", ["run", "bearer"]) },
+
+        Case { out: ["X-Password: from outside\r\n"], env: ["BLOODRUSH_SECRET_PASSWORD=from outside"], ..cmd("vault: BLOODRUSH_SECRET_PASSWORD wins", ["run", "password"]) },
+        Case { exact: .Some("from outside\n"), env: ["BLOODRUSH_SECRET_API_KEY=from outside"], ..cmd("vault: a dash in a name is _ in the variable", ["vault", "get", "api-key"]) },
+        Case { stdin: .Text("staging-word\n"), ..cmd("vault: set for an environment", ["vault", "set", "password", "--env", "staging"]) },
+        Case { out: ["X-Password: staging-word\r\n"], ..cmd("vault: the secret of the environment", ["run", "password", "--env", "staging"]) },
+        Case { out: ["X-Password: s3cr3t-word\r\n"], ..cmd("vault: the one without an environment is still there", ["run", "password"]) },
+        Case { exact: .Some("$SECRET\n"), ..cmd("vault: an environment without its own secret", ["vault", "get", "api-key", "--env", "staging"]) },
+        Case { out: ["password", "staging"], out_not: ["staging-word"], ..cmd("vault: list names the environment", ["vault", "list"]) },
+
+        // Errors without the secret.
+        Case { code: 1, exact: .Some(""), err: ["***"], err_not: ["s3cr3t"], ..cmd("vault: a wrong option value hides the secret", ["run", "bad-option"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: "], err_not: ["s3cr3t"], ..cmd("vault: a wrong URL hides the secret", ["run", "bad-url"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: "], err_not: ["s3cr3t"], ..cmd("vault: a failed connection hides the secret", ["run", "nowhere"]) },
+        Case { code: 1, out_not: ["s3cr3t"], err_not: ["s3cr3t"], ..cmd("vault: a failed test hides the secret", ["test", "expects"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "vault set nothing"], ..cmd("vault: a missing secret says what to do", ["run", "none"]) },
+
+        // Another project with the same names and the same vault file.
+        Case { code: 1, exact: .Some(""), cd: "../other", files: [("../other/bloodrush.toml", SECRETS)], err: ["password"], err_not: ["s3cr3t"], ..cmd("vault: another project can't read the secret", ["vault", "get", "password"]) },
+        Case { code: 1, exact: .Some(""), cd: "../other", err: ["vault set password"], err_not: ["s3cr3t"], ..cmd("vault: nor send it", ["run", "password"]) },
+        Case { out_not: ["api-key", "password"], cd: "../other", ..cmd("vault: nor list it", ["vault", "list"]) },
+
+        Case { out_not: ["s3cr3t"], ..cmd("vault: remove", ["vault", "remove", "password"]) },
+        Case { code: 1, exact: .Some(""), err: ["password"], ..cmd("vault: get after remove", ["vault", "get", "password"]) },
+        Case { exact: .Some("staging-word\n"), ..cmd("vault: remove leaves the other environment", ["vault", "get", "password", "--env", "staging"]) },
+        Case { code: 1, err: ["password"], ..cmd("vault: remove of nothing", ["vault", "remove", "password"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "damaged/vault.json"], files: [("damaged/vault.json", "{\"v\":1}")], env: ["BLOODRUSH_CONFIG_DIR={dir}/damaged"], after: [("damaged/vault.json", "={\"v\":1}")], ..cmd("vault: a damaged file is an error and stays as it is", ["vault", "get", "api-key"]) },
+        Case { code: 1, stdin: .Text("x\n"), err: ["damaged/vault.json"], env: ["BLOODRUSH_CONFIG_DIR={dir}/damaged"], after: [("damaged/vault.json", "={\"v\":1}")], ..cmd("vault: set does not replace a damaged file", ["vault", "set", "api-key"]) },
+    ]
+}
+
+priv const TOKENS: str = r#"
+[vars]
+base = "{http}"
+
+[env.staging]
+
+[auth.api]
+command = "bloodrush run login --select access_token"
+
+[auth.short]
+command = "bloodrush run login --select access_token"
+expires = "2s"
+
+[auth.fresh]
+command = "echo wrong"
+
+[auth.told]
+command = "pwd > where.txt; echo tok-$BLOODRUSH_ENV"
+
+[auth.self]
+command = "bloodrush run self --print=b"
+
+[auth.ping]
+command = "bloodrush run pong --print=b"
+
+[auth.pong]
+command = "bloodrush run ping --print=b"
+
+[auth.broken]
+command = "echo no luck >&2; exit 3"
+
+[auth.silent]
+command = "true"
+
+[request.login]
+send = "POST {{base}}/login user=ada"
+
+[request.me]
+send = "{{base}}/private"
+auth = "api"
+
+[request.closed]
+send = "{{base}}/private/closed"
+auth = "api"
+
+[request.closed-fresh]
+send = "{{base}}/private/closed"
+auth = "fresh"
+
+[request.short]
+send = "{{base}}/private"
+auth = "short"
+
+[request.told]
+send = "{{base}}/raw"
+auth = "told"
+
+[request.self]
+send = "{{base}}/raw"
+auth = "self"
+
+[request.ping]
+send = "{{base}}/raw"
+auth = "ping"
+
+[request.pong]
+send = "{{base}}/raw"
+auth = "pong"
+
+[request.broken]
+send = "{{base}}/raw"
+auth = "broken"
+
+[request.silent]
+send = "{{base}}/raw"
+auth = "silent"
+
+[request.checked]
+send = "{{base}}/private"
+auth = "api"
+[request.checked.expect]
+status = 200
+
+[load.many]
+request = "me"
+options = "-n 60 -c 3"
+"#
+
+/// What /logins must say after the case before.
+priv fn so_far(logins: u64, refused: u64) -> Case {
+    Case { name: "token: $logins logins and $refused refusals so far", args: ["{http}/logins"], exact: .Some("{\"logins\":$logins,\"refused\":$refused}") }
+}
+
+priv fn revoke() -> Case { cmd("token: (the server forgets the token)", ["{http}/revoke"]) }
+
+priv fn holds(n: u64) -> Option<str> { .Some("{\"token\":\"token-$n\"}") }
+
+fn token_cases() -> Vec<Case> {
+    [
+        Case { files: [("bloodrush.toml", TOKENS)], exact: holds(1), ..cmd("token: the command makes one", ["run", "me"]) },
+        Case { exact: holds(1), after_not: [(VAULT, "token-1")], ..cmd("token: the second request uses it again", ["run", "me"]) },
+        so_far(1, 0),
+        revoke(),
+        Case { exact: holds(2), err_not: ["401"], ..cmd("token: a refused one is renewed, and the 401 is not printed", ["run", "me", "--check-status"]) },
+        so_far(2, 1),
+        revoke(),
+        Case { out: ["Authorization: Bearer token-3", "HTTP/1.1 200", "token-3"], out_not: ["401", "token-2"], ..cmd("token: -v shows only the second try", ["run", "me", "-v"]) },
+        revoke(),
+        Case { exact: .Some(""), after: [("got.json", "={\"token\":\"token-4\"}")], ..cmd("token: -o gets only the second answer", ["run", "me", "-o", "got.json"]) },
+        so_far(4, 3),
+        Case { out: ["{\"error\":\"refused\"}"], at_most_ms: 5000, ..cmd("token: always refused, tried twice", ["run", "closed"]) },
+        so_far(5, 5),
+        Case { out: ["{\"error\":\"refused\"}"], ..cmd("token: a new one that is refused is not made again", ["run", "closed-fresh"]) },
+        so_far(5, 6),
+        Case { exact: holds(6), ..cmd("token: --refresh", ["run", "me", "--refresh"]) },
+        Case { exact: holds(6), ..cmd("token: --refresh keeps the new one", ["run", "me"]) },
+        so_far(6, 6),
+        Case { exact: .Some("{\"token\":\"token-7\"}{\"token\":\"token-7\"}"), then: again("run short"), ..cmd("token: used until it expires", ["run", "short"]) },
+        Case { exact: holds(8), then: "> /dev/null; sleep 2.1; bloodrush run short", ..cmd("token: a new one after it expired", ["run", "short"]) },
+        // Without a refusal: the time alone was enough.
+        so_far(8, 6),
+
+        Case { out: ["Bearer tok-staging\r\n"], cd: "sub", after: [("where.txt", "={dir}\n")], ..cmd("token: the command runs in the project folder with BLOODRUSH_ENV", ["run", "told", "--env", "staging"]) },
+        Case { out: ["Bearer tok-\r\n"], ..cmd("token: each environment has its own", ["run", "told"]) },
+        Case { code: 1, exact: .Some(""), at_most_ms: 5000, err: ["[auth.self]", "needs its own token"], ..cmd("token: a command that needs its own token", ["run", "self"]) },
+        Case { code: 1, exact: .Some(""), at_most_ms: 5000, err: ["needs its own token"], ..cmd("token: two commands that need each other", ["run", "ping"]) },
+        Case { code: 1, exact: .Some(""), err: ["no luck", "bloodrush: error: ", "auth.broken"], ..cmd("token: a command that fails", ["run", "broken"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "auth.silent"], ..cmd("token: a command that prints nothing", ["run", "silent"]) },
+
+        Case { exact: holds(9), ..cmd("token: before the load test", ["run", "me"]) },
+        so_far(9, 7),
+        Case { out: ["[200] 60 responses"], ..cmd("token: a load test uses it", ["run", "many"]) },
+        Case { out: ["[200] 60 responses"], ..cmd("token: a load test with --refresh", ["run", "many", "--refresh"]) },
+        so_far(10, 7),
+        revoke(),
+        Case { out: ["checked"], ..cmd("token: test renews it too", ["test", "checked"]) },
+        so_far(11, 8),
+    ]
+}
+
+priv const TESTS: str = r#"
+[vars]
+base = "{http}"
+
+[request.good]
+send = "POST {{base}}/users name=Ada age:=36 tags:='[\"a\", \"b\"]' user[name]=Ada"
+[request.good.expect]
+status = 201
+time = "5s"
+headers.content-type = "application/json"
+headers.Location = "/users/"
+body.name = "Ada"
+body.age = 36
+body.id = 7
+body."user.name" = "Ada"
+body."tags[1]" = "b"
+body.tags = ["a", "b"]
+
+[request.bad-status]
+send = "{{base}}/status/404"
+[request.bad-status.expect]
+status = 201
+
+[request.bad-header]
+send = "{{base}}/json"
+[request.bad-header.expect]
+headers.content-type = "text/html"
+headers.x-missing = "1"
+
+[request.bad-body]
+send = "{{base}}/json"
+[request.bad-body.expect]
+status = 200
+body.name = "Bob"
+body.zeta = "1"
+body.nowhere = true
+
+[request.bad-time]
+send = "{{base}}/delay/400"
+[request.bad-time.expect]
+time = "100ms"
+
+[request.no-server]
+send = "http://127.0.0.1:1/"
+[request.no-server.expect]
+status = 200
+
+[request.plain]
+send = "{{base}}/json"
+
+[load.fast]
+send = "{{base}}/load"
+options = "-n 100 -c 4"
+[load.fast.expect]
+success = 100
+rate = 1
+p50 = "5s"
+p99 = "9s"
+
+[load.slow]
+send = "{{base}}/load/slow"
+options = "-n 8 -c 4"
+[load.slow.expect]
+rate = 1000000
+p95 = "10ms"
+
+[load.dead]
+send = "http://127.0.0.1:1/"
+options = "-n 4 -c 2"
+[load.dead.expect]
+success = 100
+"#
+
+priv const ONLY_GOOD: str = r#"
+[request.good]
+send = "{http}/json"
+expect.status = 200
+
+[load.fast]
+send = "{http}/load"
+options = "-n 50 -c 2"
+expect.success = 100
+"#
+
+fn test_cases() -> Vec<Case> {
+    [
+        Case { files: [("bloodrush.toml", TESTS)], out: ["good", "201"], out_not: ["FAIL", "bad-"], ..cmd("test: passes", ["test", "good"]) },
+        Case { code: 1, out: ["FAIL", "bad-status", "404", "201"], ..cmd("test: a wrong status", ["test", "bad-status"]) },
+        Case { code: 1, out: ["FAIL", "bad-header", "text/html"], ..cmd("test: a wrong header", ["test", "bad-header"]) },
+        Case { code: 1, out: ["FAIL", "bad-header", "x-missing"], ..cmd("test: a missing header", ["test", "bad-header"]) },
+        Case { code: 1, out: ["FAIL", "bad-body", "name", "Bob"], ..cmd("test: a wrong value in the body", ["test", "bad-body"]) },
+        Case { code: 1, out: ["FAIL", "zeta"], ..cmd("test: a number is not a string", ["test", "bad-body"]) },
+        Case { code: 1, out: ["FAIL", "nowhere"], ..cmd("test: a missing value in the body", ["test", "bad-body"]) },
+        Case { code: 1, out: ["FAIL", "bad-time", "100"], ..cmd("test: too slow", ["test", "bad-time"]) },
+        Case { code: 1, out: ["no-server"], at_most_ms: 5000, ..cmd("test: a request that fails is a failed test", ["test", "no-server"]) },
+        Case { code: 1, out: ["good", "bad-status", "bad-header", "bad-body", "bad-time", "no-server"], out_not: ["plain", "fast", "slow", "zeta\":1"], ..cmd("test: all run, also after a failure, without load tests", ["test"]) },
+        Case { code: 1, out: ["bad-time"], out_not: ["bad-body"], ..cmd("test: only those named", ["test", "good", "bad-time"]) },
+        Case { code: 1, err: ["bad-tmie", "bad-time"], ..cmd("test: an unknown name", ["test", "bad-tmie"]) },
+        Case { out: ["fast"], out_not: ["FAIL"], ..cmd("test: a load test by name", ["test", "fast"]) },
+        Case { code: 1, out: ["FAIL", "slow", "1000000"], ..cmd("test: a load test under its rate", ["test", "slow"]) },
+        Case { code: 1, out: ["FAIL", "slow", "p95"], ..cmd("test: a load test over its latency", ["test", "slow"]) },
+        Case { code: 1, out: ["dead", "100"], at_most_ms: 5000, ..cmd("test: a load test without a server", ["test", "dead"]) },
+        Case { cd: "all", files: [("all/bloodrush.toml", ONLY_GOOD)], out: ["good"], out_not: ["fast"], ..cmd("test: no failure is 0", ["test"]) },
+        Case { cd: "all", out: ["good", "fast"], out_not: ["FAIL"], ..cmd("test: --load adds the load tests", ["test", "--load"]) },
+        Case { cd: "none", code: 1, files: [("none/bloodrush.toml", "[request.x]\nsend = \"example.org\"\n")], err: ["expect"], ..cmd("test: a request without expectations", ["test", "x"]) },
+    ]
+}

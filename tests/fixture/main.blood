@@ -10,7 +10,7 @@ namespace fixture
 priv const WORKERS: u64 = 160
 
 @derive(Copy)
-struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0 }
+struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0, logins: u64 = 0, refused: u64 = 0, valid: u64 = 0 }
 
 @derive(Copy, Eq)
 enum Kind { Plain, Tls, Old, Socks }
@@ -219,6 +219,9 @@ priv fn is_whole(text: str) -> bool {
     true
 }
 
+/// Whether the request has the valid token of /login.
+priv fn lets_in(s: Seen, valid: u64) -> bool { valid > 0 && s.path() == "/private" && s.header("Authorization") == .Some("Bearer token-$valid") }
+
 /// The paths that need the counters come first.
 priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Reply {
     let path = s.path()
@@ -226,10 +229,19 @@ priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Repl
         if path == "/count/reset" { c = Counts { open: c.open } }
         c.all += 1
         if path.starts_with("/load") { c.load += 1 }
+        if path == "/login" { c.logins += 1; c.valid = c.logins }
+        if path == "/revoke" { c.valid = 0 }
+        if path.starts_with("/private") && !lets_in(s, c.valid) { c.refused += 1 }
         c
     })
     match path {
         "/count" | "/count/reset" => Reply.new(200, "application/json", std.bytes.of_str("{\"load\":${now.load},\"connections\":${now.connections},\"most_open\":${now.most_open}}")),
+        // Each call gives a new token: token-1, token-2 ... Only the last one is valid, until /revoke.
+        "/login" => Reply.new(200, "application/json", std.bytes.of_str("{\"access_token\":\"token-${now.logins}\",\"expires_in\":3600}")),
+        "/revoke" | "/logins" => Reply.new(200, "application/json", std.bytes.of_str("{\"logins\":${now.logins},\"refused\":${now.refused}}")),
+        // /private/closed lets nobody in.
+        "/private" | "/private/closed" => if lets_in(s, now.valid) { Reply.new(200, "application/json", std.bytes.of_str("{\"token\":\"token-${now.valid}\"}")) }
+            else { Reply.new(401, "application/json", std.bytes.of_str("{\"error\":\"refused\"}")) },
         "/load/mixed" => Reply.new(if now.load % 4 == 0 { 500 } else { 200 }, "text/plain", std.bytes.of_str("ok")),
         "/load/slow" => {
             let r = answer(s)
@@ -244,12 +256,23 @@ priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) nee
     let rx = std.bytes.Bytes.new()
     let limits = http.ConnLimits { max_head: 64 * 1024, max_headers: 200 }
     while true {
+        // The parser knows only the usual methods. Another one is kept here, and POST stands in its place.
+        let method = ""
         let scan = 0u64
         let read = loop {
             match http.next_head(rx, mut scan, limits) {
                 .Whole { head, end } => break Option.Some((head, end)),
                 .More => if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { break Option.None },
                 .Refused { status, .. } => {
+                    if method.is_empty() {
+                        method = method_of(rx)
+                        let rest = rx.view_of()[method.len()..rx.len()].to_vec()
+                        rx.clear()
+                        rx.push_str("POST")
+                        rx.push_bytes(rest)
+                        scan = 0
+                        continue
+                    }
                     std.sys.Net.send(fd, "HTTP/1.1 $status Refused\r\nContent-Length: 8\r\nConnection: close\r\n\r\nrefused\n")?
                     break Option.None
                 }
@@ -272,9 +295,13 @@ priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) nee
             while rx.len() < used { if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return } }
             body = rx.view_of()[end..used].to_vec()
         }
+        let after = method_of(rx).len()
+        if method.is_empty() { method = method_of(rx) }
+        let raw = std.bytes.of_str(method)
+        for b in rx.view_of()[after..used] { raw.push(b) }
         let seen = Seen {
-            method: method_of(rx), target: http.target(rx, head), version: "HTTP/1.${head.minor}"
-            headers: fields(rx.view_of()[0..end]), body: move body, raw: rx.view_of()[0..used].to_vec()
+            method, target: http.target(rx, head), version: "HTTP/1.${head.minor}"
+            headers: fields(rx.view_of()[0..end]), body: move body, raw: move raw
         }
         let rest = rx.view_of()[used..rx.len()].to_vec()
         rx.clear()

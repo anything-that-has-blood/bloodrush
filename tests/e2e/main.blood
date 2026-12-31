@@ -4,14 +4,19 @@ namespace e2e
 
 /// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{socks}` is its proxy without a scheme, `{elsewhere}` is
 /// `{other}` under the name localhost, `{dir}` is the folder
-/// that all cases share, which is also the working directory and HOME.
+/// that all cases share, which is also the working directory and HOME. All of these are replaced in every text below, so
+/// the variables of a `bloodrush.toml` need other names: `{{host}}` would become the address.
+/// Every run has a vault with a key file in `{dir}/.config/bloodrush`, never the keychain, and finds itself as `bloodrush` in PATH.
 pub struct Case {
     pub name: str,
     pub args: Vec<str>,
     /// Files to write before the run, such as ("a.txt", "text").
     pub files: Vec<(str, str)> = [],
     pub stdin: Stdin = .Null,
+    /// Wins over the variables that every run has.
     pub env: Vec<str> = [],
+    /// The working directory, from `{dir}`; it is made if it is not there.
+    pub cd: str = ".",
     /// Runs it in a terminal of 80 columns. Both outputs are then in `out`.
     pub tty: bool = false,
     /// A shell command after the arguments, such as `| head -1`.
@@ -64,7 +69,8 @@ struct Group { dir: str, cases: Vec<Case>, program: str, fixture: str }
 struct Outcome { text: str, passed: u64, failed: u64 }
 
 priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
-    let lists: [Vec<Case>] = [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases()]
+    let lists: [Vec<Case>] = [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases(),
+        select_cases(), project_cases(), vault_cases(), token_cases(), test_cases()]
     let temp = std.r#test.TempDir.with_prefix("bloodrush-e2e")?
     defer temp.close() ?? ()
     let root = std.sys.Fs.resolve(temp.path())?
@@ -103,7 +109,8 @@ priv fn run_group(g: Group) -> Outcome needs { std.sys.Fs, std.sys.Process, std.
 priv fn run_cases(g: Group, mut o: Outcome) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let program = std.sys.Fs.resolve(g.program)?
     let dir = g.dir
-    std.sys.Fs.make_dir_all("$dir/.run")?
+    std.sys.Fs.make_dir_all("$dir/.run/bin")?
+    std.sys.Fs.symlink(program, "$dir/.run/bin/bloodrush")?
     let command = std.sys.command(g.fixture)
     std.sys.arg(mut command, "$dir/ca.pem")
     let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
@@ -183,9 +190,13 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sy
     } else {
         for a in args { std.sys.arg(mut command, a) }
     }
-    std.sys.in_dir(mut command, p.dir)
-    let env: Vec<str> = ["HOME=${p.dir}", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", "TERM=xterm-256color"]
-    for e in c.env { env.push(fill(e, p)) }
+    std.sys.Fs.make_dir_all("${p.dir}/${c.cd}")?
+    std.sys.in_dir(mut command, "${p.dir}/${c.cd}")
+    let env = [fill(e, p) for e in c.env]
+    for e in ["HOME={dir}", "PATH={dir}/.run/bin:/usr/bin:/bin", "LANG=en_US.UTF-8", "TERM=xterm-256color", "BLOODRUSH_VAULT_KEY=file", "BLOODRUSH_CONFIG_DIR={dir}/.config/bloodrush"] {
+        let name = "${e.split("=")[0]}="
+        if !c.env.any({ own => own.starts_with(name) }) { env.push(fill(e, p)) }
+    }
     command.env = .Some(env)
     let out = "${p.dir}/.run/out"
     let err = "${p.dir}/.run/err"
