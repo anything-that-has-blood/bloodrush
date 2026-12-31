@@ -136,9 +136,39 @@ test "damaged, cut and too large bodies are errors" {
         assert f_coded(name, "this is not compressed", 1 << 20).starts_with("error")
         assert f_coded(name, "", 1 << 20) == ""
     }
-    assert f_coded("compress", "x", 10).contains("not supported")
     assert f_coded("gzip,gzip,gzip,gzip,gzip", "x", 10).contains("more than")
     assert f_coded("identity", "12345678901", 10).contains("larger")
+}
+
+test "a coding that is not known stays" {
+    let text = "hello"
+    assert f_coded("utf-8", text, 10) == text
+    assert f_coded("aws-chunked, gzip", std.compress.gzip.compress(text), 10) == text
+    // The one that was applied last hides the others.
+    let packed = std.compress.gzip.compress(text)
+    assert decode_body(f_head(200, [w_field("Content-Encoding", "gzip, aws-chunked")]), packed, 100)? == packed
+}
+
+test "a piece decodes to little" {
+    // A frame of blocks that each repeat one byte 128 KiB times.
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x58])
+    for _ in 0..1000 { body.push_bytes([0x02u8, 0x00, 0x10, 'a']) }
+    body.push_bytes([0x01u8, 0x00, 0x00])
+    let d = Decoder.new(f_head(200, [w_field("Content-Encoding", "zstd")]), std.u64.MAX)?
+    let out = std.bytes.Bytes.new()
+    let all = 0u64
+    let at = 0u64
+    while at < body.len() {
+        let to = std.num.min(at + PIECE, body.len())
+        d.push(body.view_range(at, to), mut out)?
+        assert out.len() <= 32 << 20
+        all += out.len()
+        out.clear()
+        at = to
+    }
+    d.finish(mut out)?
+    assert all + out.len() == 1000 * 131_072
 }
 
 test "a coded body can come byte by byte" {

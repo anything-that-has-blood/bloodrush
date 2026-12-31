@@ -37,18 +37,45 @@ priv fn decoded(text: str) -> str {
 priv struct Dialed { link: Link, timing: rush.core.Timing, http2: bool, form: TargetForm, proxy_auth: Option<str> }
 
 priv fn dial(request: rush.core.Request, transport: rush.core.Transport, started: u64, total: Until) -> Dialed
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix, std.sys.Threads }
     fails { rush.core.NetError }
 {
     let url = request.url
-    let https = url.scheme is .Https
+    let until = until_sooner(until_new(started, transport.connect_timeout, .Connect), total)
+    if url.scheme is .Http { return reach(url, transport, until)? }
+
     // Everything that can be refused without a connection is refused first.
-    let config: Option<tls.ClientConfig> = if https { .Some(tls_config(url, transport)?) } else { .None }
+    let server_name = tls_name(url, transport)?
+    let alpn: Vec<str> = if transport.http2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+    let (reached, roots) = if transport.ca_file is .Some(path) {
+        let store = roots_in(path)?
+        (try reach(url, transport, until), Option.Some(store))
+    } else {
+        // macOS takes a tenth of a second for its roots, which is about as long as connecting.
+        let loading = std.sys.Thread.spawn((), std.sys.Thread.Options { name: .Some("roots") }, { move _ => system_roots() })
+        let reached = try reach(url, transport, until)
+        (reached, match move loading { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => system_roots() })
+    }
+    let d = (move reached)?
+    errdefer link_close(move d.link)
+    let .Some(store) = move roots else { fail .Tls { detail: "the trusted certificates of the system cannot be read" } }
+    let from = std.sys.Clock.now()
+    let chosen = link_secure(mut d.link, tls.ClientConfig { server_name, roots: store, alpn }, url.host, until_during(until, .Tls))?
+    d.timing.tls = std.sys.Clock.now() - from
+    d.http2 = chosen is .Some(name) && name == "h2"
+    d
+}
+
+/// Connects to the server or to the proxy before it, up to where TLS or HTTP begins.
+priv fn reach(url: rush.core.Url, transport: rush.core.Transport, until: Until) -> Dialed
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Unix }
+    fails { rush.core.NetError }
+{
+    let https = url.scheme is .Https
     let proxy: Option<Proxy> = match transport.proxy {
         .Some(text) if transport.unix_socket is .None => .Some(parse_proxy(text)?),
         _ => .None
     }
-    let until = until_sooner(until_new(started, transport.connect_timeout, .Connect), total)
     let timing = rush.core.Timing {}
 
     let link = match transport.unix_socket {
@@ -81,39 +108,28 @@ priv fn dial(request: rush.core.Request, transport: rush.core.Transport, started
         }
         timing.connect += std.sys.Clock.now() - from
     }
-
-    let http2 = transport.http2 && !https && form is .Path
-    if move config is .Some(c) {
-        let from = std.sys.Clock.now()
-        let alpn = link_secure(mut link, move c, url.host, until_during(until, .Tls))?
-        timing.tls = std.sys.Clock.now() - from
-        http2 = alpn is .Some(name) && name == "h2"
-    }
-    if https { form = .Path }
-    Dialed { link, timing, http2, form, proxy_auth: if https { .None } else { proxy_auth } }
+    Dialed { link, timing, http2: transport.http2 && form is .Path, form, proxy_auth: if https { .None } else { proxy_auth } }
 }
 
-priv fn tls_config(url: rush.core.Url, transport: rush.core.Transport) -> tls.ClientConfig
-    needs { std.sys.TlsRoots, std.sys.Fs } fails { rush.core.NetError }
-{
+priv fn tls_name(url: rush.core.Url, transport: rush.core.Transport) -> tls.ServerName fails { rush.core.NetError } {
     if !transport.verify {
         // The `tls` package has no way to accept a certificate it did not verify, and going on with
         // verification would do something else than was asked for.
         fail .Tls { detail: "certificate verification cannot be turned off: Blood's TLS always verifies. Trust the certificate authority of the server with a CA file instead" }
     }
     let name = if url.host.ends_with(".") { url.host[0..url.host.len() - 1].clone() } else { url.host.clone() }
-    let server_name = tls.ServerName.parse(name) catch { _ => fail .Tls { detail: "the host name cannot be used with TLS" } }
-    let roots: tls.TrustStore = match transport.ca_file {
-        .None => tls.TrustStore.system() catch { _ => fail .Tls { detail: "the trusted certificates of the system cannot be read" } }
-        .Some(path) => {
-            let pem = std.sys.Fs.read(path) catch { e => fail .Tls { detail: "the CA file $path cannot be read: ${e.kind.message()}" } }
-            let store = tls.TrustStore.from_pem(pem) catch { _ => fail .Tls { detail: "the CA file $path is not a PEM file with certificates" } }
-            if store.len() == 0 { fail .Tls { detail: "the CA file $path has no certificate authority that can be used" } }
-            store
-        }
-    }
-    let alpn: Vec<str> = if transport.http2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
-    tls.ClientConfig { server_name, roots, alpn }
+    tls.ServerName.parse(name) catch { _ => fail .Tls { detail: "the host name cannot be used with TLS" } }
+}
+
+priv fn system_roots() -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+}
+
+priv fn roots_in(path: str) -> tls.TrustStore needs { std.sys.Fs } fails { rush.core.NetError } {
+    let pem = std.sys.Fs.read(path) catch { e => fail .Tls { detail: "the CA file $path cannot be read: ${e.kind.message()}" } }
+    let store = tls.TrustStore.from_pem(pem) catch { _ => fail .Tls { detail: "the CA file $path is not a PEM file with certificates" } }
+    if store.len() == 0 { fail .Tls { detail: "the CA file $path has no certificate authority that can be used" } }
+    store
 }
 
 priv fn connect_unix(path: str) -> Link needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { rush.core.NetError } {

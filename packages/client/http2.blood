@@ -23,8 +23,10 @@ priv fn stream2_open(mut l: Link, request: rush.core.Request, until: Until) -> (
         mode: .Streaming,
         max_header_list: MAX_HEAD,
         max_header_fields: MAX_FIELDS,
-        max_send_body: SEND_AHEAD * 2,
-        max_send_buffered: SEND_AHEAD * 2,
+        // `SEND_AHEAD` keeps the queue short. These count more than what waits, so a smaller limit ends uploads to a
+        // server that gives room in small steps.
+        max_send_body: request.body.len() + SEND_AHEAD,
+        max_send_buffered: request.body.len() + SEND_AHEAD,
         initial_stream_window: STREAM_WINDOW,
         connection_window: STREAM_WINDOW,
     }

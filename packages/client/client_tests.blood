@@ -2,7 +2,7 @@
 namespace rush.client
 
 /// Every service that `send` asks for.
-pub bundle TestNet = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+pub bundle TestNet = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix, std.sys.Threads }
 
 priv fn t_request(method: str, port: u16, body: str) -> rush.core.Request {
     let headers: Vec<rush.core.Header> = [rush.core.Header { name: "Host", value: "127.0.0.1:$port" }]
@@ -67,31 +67,31 @@ priv fn t_get(pieces: Vec<str>) -> str needs { TestNet, std.tasks.Tasks } fails 
 }
 
 test "a response with a length arrives in pieces, and the rest of the connection is ignored" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["HTTP/1.1 200 OK\r\nConte", "nt-Length: 5\r\n\r\nhe", "lloEXTRA"])? == "200 hello"
     }
 }
 
 test "a chunked response may be cut anywhere" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5", ";a=b\r", "\nhel", "lo\r", "\n1\r\n!\r\n0\r\nX: 1\r\n", "\r\n"])? == "200 hello!"
     }
 }
 
 test "without a length the body ends with the connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["HTTP/1.0 200 OK\r\n\r\nall ", "of it"])? == "200 all of it"
     }
 }
 
 test "informational responses are skipped" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"])? == "201 "
     }
 }
 
 test "HEAD, 204 and 304 have no body whatever their headers say" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_ok(t_talk("HEAD", "", ["HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n"], rush.core.Transport {})?) == "200 "
         assert t_get(["HTTP/1.1 204 No Content\r\n\r\n"])? == "204 "
         assert t_get(["HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n"])? == "304 "
@@ -99,7 +99,7 @@ test "HEAD, 204 and 304 have no body whatever their headers say" {
 }
 
 test "a body that ends too early is an error" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"])?.contains("after 5 bytes")
         assert t_get(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"])?.contains("before the body was complete")
         assert t_get(["HTTP/1.1 200 OK\r\nConte"])?.contains("inside the response head")
@@ -108,13 +108,13 @@ test "a body that ends too early is an error" {
 }
 
 test "what is not HTTP is an error" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         assert t_get(["SSH-2.0-OpenSSH_9.9\r\n"])?.contains("did not answer with HTTP/1.1")
     }
 }
 
 test "the request arrives as it was built" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let talk = t_talk("POST", "a=1", ["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"], rush.core.Transport {})?
         assert talk.request.starts_with("POST /x HTTP/1.1\r\nHost: 127.0.0.1:")
         assert talk.request.ends_with("\r\nContent-Length: 3\r\n\r\na=1")
@@ -122,7 +122,7 @@ test "the request arrives as it was built" {
 }
 
 test "a large body goes both ways" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let big = "x".repeat(3_000_000)
         let talk = t_talk("PUT", big, ["HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n", big.clone()], rush.core.Transport {})?
         assert talk.request.len() > 3_000_000
@@ -156,7 +156,7 @@ priv fn t_refuse(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails
 }
 
 test "a server may answer before it has read the body" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -180,7 +180,7 @@ test "a server may answer before it has read the body" {
 }
 
 test "a server that does not answer runs into the timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let result = try send(t_request("GET", std.sys.Net.local_port(listener)?, ""), rush.core.Transport { timeout: 50_000_000 })
@@ -196,7 +196,7 @@ priv fn t_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 test "a closed port is a connection error" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let port = t_free_port()?
         let result = try send(t_request("GET", port, ""), rush.core.Transport {})
         assert result is .Err(.Connect { address, .. }) && address == "127.0.0.1:$port"
@@ -219,7 +219,7 @@ priv fn t_reads(port: u16) -> Vec<str> needs { TestNet } fails { rush.core.NetEr
 }
 
 test "an exchange hands out the body as it comes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

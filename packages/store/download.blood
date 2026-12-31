@@ -64,8 +64,10 @@ pub fn begin(url: rush.core.Url, head: rush.core.Head, target: Target, have: u64
             // Nothing is missing.
             expected = .Some(have)
             from = have
-        } else if head.status < 200 || head.status >= 300 {
+        } else if head.status != 200 {
             fail .Resume { path, detail: "the server answered ${head.status}" }
+        } else if expected == Option.Some(0) {
+            fail .Resume { path, detail: "the server answered 200 without a body" }
         }
     }
     let file: Option<std.os.Fd> = match target {
@@ -143,7 +145,7 @@ pub fn abort(move d: Download) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Progress is a courtesy: a closed stderr must not end the download.
 priv fn say(text: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes(text)
+    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(text)
 }
 
 priv fn draw(d: Download, now: u64) needs { std.sys.Stdio } {
@@ -208,6 +210,8 @@ priv fn seconds_text(ns: u64) -> str {
 }
 
 priv fn content_length(head: rush.core.Head) -> Option<u64> {
+    // With a transfer coding the length says nothing, by RFC 9112 section 6.3.
+    if rush.core.header(head.headers, "transfer-encoding").is_some() { return .None }
     let v = rush.core.header(head.headers, "content-length")?
     whole_number(v.trim())
 }

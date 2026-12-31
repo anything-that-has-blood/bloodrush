@@ -29,9 +29,12 @@ fn store_cases() -> Vec<Case> {
         Case { out_not: ["Downloading"], after: [("d2.bin", "=${RANGE}")], files: [("d2.bin", "\u{0}\u{1}\u{2}\u{3}\u{4}")], err: ["Done."], ..keep("--continue asks for the rest", ["-I", "-d", "-c", "-o", "d2.bin", "{http}/range/20"]) },
         Case { after: [("d2.bin", "=${RANGE}")], ..keep("--continue of a complete file", ["-I", "-d", "-c", "-o", "d2.bin", "{http}/range/20"]) },
         Case { code: 4, after: [("d3.bin", "=part")], files: [("d3.bin", "part")], ..keep("an error leaves the partial file alone", ["-I", "-d", "-c", "-o", "d3.bin", "{http}/status/404"]) },
+        Case { code: 1, err: ["can't resume d8.bin: the server answered 204"], after: [("d8.bin", "=part")], files: [("d8.bin", "part")], ..keep("--continue answered with 204 leaves the partial file alone", ["-I", "-d", "-c", "-o", "d8.bin", "{http}/status/204"]) },
+        Case { code: 1, err: ["can't resume d9.bin: the server answered 304"], after: [("d9.bin", "=part")], files: [("d9.bin", "part")], ..keep("--continue answered with 304 leaves the partial file alone", ["-I", "-d", "-c", "-o", "d9.bin", "{http}/status/304"]) },
         Case { code: 1, err: ["Stopped.", "bloodrush: error: "], ..keep("a download that is cut off", ["-I", "-d", "-o", "d4.bin", "{http}/cut"]) },
         Case { out: ["Accept-Encoding: identity"], ..keep("--download asks for no coding", ["-I", "-d", "{http}/raw"]) },
         Case { after: [("d5.bin", "=${RANGE}")], ..keep("--download follows redirects", ["-I", "-d", "-o", "d5.bin", "{http}/redirect-to", "url=={http}/range/20"]) },
+        Case { then: "2>&1 | true", after: [("d7.bin", "=late\n")], ..keep("a download goes on when nobody reads its progress", ["-I", "-d", "-o", "d7.bin", "{http}/delay/300"]) },
         Case { exact: .Some(""), err_not: ["Downloading", "Done"], after: [("d6.bin", "=${RANGE}")], ..keep("-q downloads without a word", ["-I", "-q", "-d", "-o", "d6.bin", "{http}/range/20"]) },
     ]
 }

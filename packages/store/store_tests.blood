@@ -327,7 +327,7 @@ test "a download is written, counted and named without overwriting" {
         assert finish(move f)?.bytes == 10
 
         // Answers that don't continue the file leave it alone.
-        for head in [answer(404, []), answer(206, []), answer(206, [header("Content-Range", "bytes 0-9/10")]), answer(206, [header("Content-Range", "bytes 10-12/99")]), answer(206, [header("Content-Range", "x")]), answer(206, [header("Content-Range", "bytes 10-18446744073709551615/*")]), answer(416, [header("Content-Range", "bytes */12")])] {
+        for head in [answer(404, []), answer(204, []), answer(205, []), answer(304, []), answer(200, [header("Content-Length", "0")]), answer(206, []), answer(206, [header("Content-Range", "bytes 0-9/10")]), answer(206, [header("Content-Range", "bytes 10-12/99")]), answer(206, [header("Content-Range", "x")]), answer(206, [header("Content-Range", "bytes 10-18446744073709551615/*")]), answer(416, [header("Content-Range", "bytes */12")])] {
             let refused = try { let g = begin(u, head, target, 10, .Quiet)?; abort(move g); false } catch { StoreError.Resume { .. } => true, _ => false }
             assert refused
         }
@@ -338,6 +338,11 @@ test "a download is written, counted and named without overwriting" {
         put(mut h, "new")
         let _ = finish(move h)?
         assert std.sys.Fs.read_text(file)? == "new"
+
+        // Chunks say themselves where they end.
+        let i = begin(u, answer(200, [header("Content-Length", "1"), header("Transfer-Encoding", "chunked")]), target, 0, .Quiet)?
+        put(mut i, "all")
+        assert finish(move i)?.bytes == 3
     }
 }
 

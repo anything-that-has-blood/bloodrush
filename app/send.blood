@@ -3,6 +3,8 @@ namespace bloodrush
 
 /// A body that is formatted has to fit into memory; one that passes through has no limit.
 priv const MAX_SHOWN: u64 = 1 << 30
+/// How much of a decoded body is collected before it is printed.
+priv const PRINTED_AT_ONCE: u64 = 65_536
 
 /// Where the output goes, and how.
 priv linear struct Printer {
@@ -18,7 +20,7 @@ priv fn Printer.put(p: Printer, bytes: [u8]) needs { std.sys.Stdio, std.sys.Fs }
     if bytes.len == 0 { return }
     match p.place {
         .Stdout => print(bytes)?,
-        .Stderr => { let _ = try std.sys.Stdio.write_err_bytes(bytes) }
+        .Stderr => { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes) }
         .File { fd, .. } => std.sys.Fs.write_all(fd, bytes) catch { e => fail .Io(e) },
         .Nowhere => {}
     }
@@ -53,7 +55,7 @@ priv fn print_request(mut p: Printer, r: rush.core.Request, plan: rush.core.Send
     p.put(out)?
 }
 
-/// Adds what is not on the command line: the session, `.netrc` and the proxy of the environment.
+/// Adds what is not on the command line: the session and `.netrc`.
 priv fn complete(mut plan: rush.core.Send) -> rush.store.Session needs { std.sys.Host } fails { Failure } {
     let start = plan.request.url.clone()
     // Cookies also live from one redirect to the next when there is no session.
@@ -71,7 +73,6 @@ priv fn complete(mut plan: rush.core.Send) -> rush.store.Session needs { std.sys
             rush.store.authorize(mut plan.request, plan.auth)
         }
     }
-    if plan.transport.proxy.is_none() && plan.transport.unix_socket.is_none() { plan.transport.proxy = proxy_of_environment(start) }
     session
 }
 
@@ -150,11 +151,14 @@ fn fetch(mut plan: rush.core.Send, mut token: Option<Token>, busy: Busy) -> rush
 priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut session: rush.store.Session, mut token: Option<Token>, mut printer: Printer, busy: Busy) -> rush.client.Exchange
     needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure }
 {
+    // The proxy of the environment depends on the address, so a redirect can need another one.
+    let from_environment = plan.transport.proxy.is_none() && plan.transport.unix_socket.is_none()
     let hops = 0u32
     let answered = false
     loop {
         // With a token out of the vault this waits for the answer, because a refused token is not worth a word.
         let early = !(token is .Some(t) && t.renewable)
+        if from_environment { plan.transport.proxy = proxy_of_environment(request.url) }
         if plan.show_all && early { print_request(mut printer, request, plan)? }
         busy.on(.Request)
         let opened = try rush.client.Exchange.open(request, plan.transport)
@@ -255,28 +259,33 @@ priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, 
     // On a line that is only half printed there is no place for the animation.
     let animated = !(live && p.style.tty)
     if animated { busy.on(.Request) }
-    while true {
+    while !binary && failed.is_none() {
         wire.clear()
         let n = 0u64
         try { n = e.read(mut wire)? } catch { x => { failed = .Some(x) } }
         if n == 0 { break }
         busy.got(n)
         if !parts.body { continue }
-        let seen = plain.len()
-        try { decoder.push(wire, mut plain)? } catch { x => { failed = .Some(x) } }
-        if live {
+        let at = 0u64
+        while at < n && !binary && failed.is_none() {
+            // What is not kept is decoded in small pieces, so that a small body cannot fill the memory.
+            let to = if live && !decoder.is_plain() { std.num.min(n, at + rush.client.PIECE) } else { n }
+            let before = plain.len()
+            try { decoder.push(wire.view_range(at, to), mut plain)? } catch { x => { failed = .Some(x) } }
+            at = to
+            if !live {
+                binary = rush.render.is_binary(content_type, plain.view_of()[before..])
+                continue
+            }
+            if at < n && plain.len() < PRINTED_AT_ONCE && failed.is_none() { continue }
             out.clear()
             let more = stream.push(plain, mut out)
             plain.clear()
             if animated { busy.quiet() }
             p.put(out)?
             if animated { busy.on(.Request) }
-            if !more { binary = true; break }
-        } else if rush.render.is_binary(content_type, plain.view_range(seen, plain.len())) {
-            binary = true
-            break
+            if !more { binary = true }
         }
-        if failed.is_some() { break }
     }
     busy.quiet()
     if parts.body {

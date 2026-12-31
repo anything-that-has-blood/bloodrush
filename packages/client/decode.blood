@@ -2,7 +2,7 @@
 namespace rush.client
 
 /// The body behind `head` without its gzip, deflate, br or zstd coding, in the order the header
-/// names them. More than `max` bytes, also between two codings, is an error, so that a small response
+/// names them. A coding that is not known, such as `utf-8`, stays, with those that were applied before it. More than `max` bytes, also between two codings, is an error, so that a small response
 /// cannot fill the memory. An empty body stays empty.
 pub fn decode_body(head: rush.core.Head, body: [u8], max: u64) -> Vec<u8> fails { rush.core.NetError } {
     let d = Decoder.new(head, max)?
@@ -14,6 +14,8 @@ pub fn decode_body(head: rush.core.Head, body: [u8], max: u64) -> Vec<u8> fails 
 
 /// Decodes a body that comes in pieces. gzip and zstd come out as they go in; deflate and br are
 /// kept until `finish`, because their decoders want the whole input.
+///
+/// A few bytes can decode to very many, so a caller that wants to keep its memory small pushes at most `PIECE` at a time.
 pub struct Decoder { priv stages: Vec<Stage>, priv max: u64, priv out: u64 = 0, priv empty: bool = true }
 
 priv enum Stage {
@@ -28,6 +30,10 @@ priv enum Held { Deflate, Brotli }
 /// The most codings that are undone; real responses have one.
 priv const MAX_CODINGS: u64 = 4
 priv const STEP: u64 = 1_048_576
+/// Decodes to 32 MiB at most: four bytes of zstd can stand for a block of 128 KiB.
+pub const PIECE: u64 = 1024
+/// What deflate and br may decode to, because it is in memory as a whole.
+priv const MAX_WHOLE: u64 = 1 << 30
 
 /// `max` bounds the decoded body as a whole.
 pub fn Decoder.new(head: rush.core.Head, max: u64) -> Decoder fails { rush.core.NetError } {
@@ -50,7 +56,7 @@ pub fn Decoder.new(head: rush.core.Head, max: u64) -> Decoder fails { rush.core.
             "zstd" => .Zstd { d: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: max }) },
             "deflate" => .Whole { kind: .Deflate, input: std.bytes.Bytes.new() },
             "br" => .Whole { kind: .Brotli, input: std.bytes.Bytes.new() },
-            _ => fail .Protocol { detail: "the content coding \"${printable(name)}\" is not supported" }
+            _ => break
         })
     }
     Decoder { stages, max }
@@ -108,7 +114,7 @@ priv fn stage_run(mut stage: Stage, bytes: [u8], last: bool, max: u64, mut out: 
         }
         .Whole { kind, input } => {
             input.push_bytes(bytes)
-            if last { whole_run(kind, input.view_of(), max, mut out)? }
+            if last { whole_run(kind, input.view_of(), std.num.min(max, MAX_WHOLE), mut out)? }
             stage = .Whole { kind, input }
         }
     }

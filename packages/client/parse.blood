@@ -99,10 +99,11 @@ priv fn field_line(line: [u8]) -> rush.core.Header fails { rush.core.NetError } 
     let colon: u64 = 0
     while colon < line.len && line[colon] != ':' { colon += 1 }
     if colon == line.len || colon == 0 { fail .Protocol { detail: "a response header has no name" } }
-    for b in line[0..colon] {
-        if !is_token_byte(b) { fail .Protocol { detail: "a response header has an invalid name" } }
-    }
-    rush.core.Header { name: text_of(line[0..colon]), value: text_of(trim(line[colon + 1..line.len])) }
+    // Some servers send `Name : value` or a name with a space. Clients show those, so only what is no text is refused.
+    let name = trim(line[0..colon])
+    if name.len == 0 { fail .Protocol { detail: "a response header has no name" } }
+    for b in name { if b < 0x20 || b == 0x7f { fail .Protocol { detail: "a response header has an invalid name" } } }
+    rush.core.Header { name: text_of(name), value: text_of(trim(line[colon + 1..line.len])) }
 }
 
 priv fn trim(line: [u8]) -> [u8] from { line } {

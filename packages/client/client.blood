@@ -7,7 +7,7 @@ namespace rush.client
 /// Sends `request` and reads the whole response. Redirects are not followed; `redirect` makes the
 /// next request.
 pub fn send(request: rush.core.Request, transport: rush.core.Transport) -> rush.core.Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix, std.sys.Threads }
     fails { rush.core.NetError }
 {
     let e = Exchange.open(request, transport)?
@@ -35,7 +35,7 @@ pub struct Exchange {
 /// `timeout` also covers the body. The name lookup of the system cannot be interrupted, so a slow one
 /// is noticed when it returns.
 pub fn Exchange.open(request: rush.core.Request, transport: rush.core.Transport) -> Exchange
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix, std.sys.Threads }
     fails { rush.core.NetError }
 {
     check_request(request)?

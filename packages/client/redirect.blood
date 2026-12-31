@@ -10,6 +10,8 @@ namespace rush.client
 pub fn redirect(request: rush.core.Request, head: rush.core.Head) -> Option<rush.core.Request> {
     if !(head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308) { return .None }
     let .Some(location) = rush.core.header(head.headers, "location") else { return .None }
+    // An empty one would lead to the same address again and again.
+    if location.trim().is_empty() { return .None }
     let .Some(url) = resolve(request.url, location) else { return .None }
     if request.url.scheme is .Https && url.scheme is .Http { return .None }
 

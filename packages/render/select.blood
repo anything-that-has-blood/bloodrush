@@ -24,7 +24,8 @@ priv const MAX_DEPTH: u64 = 1000
 /// are escaped only where they must be. A wrong path fails before the body is read.
 pub fn select(body: [u8], path: str, raw: bool) -> Vec<str> fails { SelectError } {
     let steps = parse_steps(path)?
-    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: MAX_DEPTH }) catch { _ => fail .NotJson }
+    let text = if std.bytes.starts_with(body, [0xEFu8, 0xBB, 0xBF]) { body[3..] } else { body }
+    let doc = std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { max_depth: MAX_DEPTH }) catch { _ => fail .NotJson }
     let out: Vec<str> = []
     walk(doc.root(), path, steps, raw, mut out)?
     out
