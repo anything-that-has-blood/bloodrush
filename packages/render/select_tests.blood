@@ -50,6 +50,8 @@ test "what leads nowhere is named" {
     }
 }
 
+test "a byte order mark is no part of the JSON" { assert picked("\u{feff}{\"a\":1}", "a", true) == "1" }
+
 test "wrong paths and bodies" {
     assert picked(BODY, "", true) == "invalid path '': it is empty; use . for the whole body"
     assert picked(BODY, "user.", true) == "invalid path 'user.': a name is needed after 'user.'"

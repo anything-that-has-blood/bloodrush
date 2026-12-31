@@ -143,7 +143,7 @@ pub fn abort(move d: Download) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Progress is a courtesy: a closed stderr must not end the download.
 priv fn say(text: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes(text)
+    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(text)
 }
 
 priv fn draw(d: Download, now: u64) needs { std.sys.Stdio } {

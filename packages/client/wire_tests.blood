@@ -63,6 +63,7 @@ test "response heads" {
     assert w_head("HTTP/1.1 200\r\n\r\n") == "200  16 "
     assert w_head("HTTP/1.0 404 Not Found\nA: 1\n\n") == "404 Not Found 29 A=1"
     assert w_head("HTTP/1.1 200 OK\r\nA: 1\r\n  2\r\n\r\n") == "200 OK 30 A=1 2"
+    assert w_head("HTTP/1.1 200 OK\r\nA : 1\r\nB c: 2\r\n\r\n") == "200 OK 34 A=1|B c=2"
     assert w_head("HTTP/1.1 200 OK\r\nA: 1\r\n") == "more"
     assert w_head("") == "more"
     assert w_head("HT") == "more"
@@ -70,7 +71,7 @@ test "response heads" {
 
 test "malformed response heads are refused" {
     for bad in ["<html>", "HTTP/2 200\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 099 x\r\n\r\n", "HTTP/1.1 2000 x\r\n\r\n", "HTTP/1.1 2x0 x\r\n\r\n",
-        "HTTP/1.1 200 OK\r\n: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA : 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA\r\n\r\n", "HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: 1\r2\r\n\r\n"] {
+        "HTTP/1.1 200 OK\r\n: 1\r\n\r\n", "HTTP/1.1 200 OK\r\n : 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA\u{1b}: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA\r\n\r\n", "HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: 1\r2\r\n\r\n"] {
         assert w_head(bad) == "error"
     }
 }

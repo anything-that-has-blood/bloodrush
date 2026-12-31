@@ -48,6 +48,7 @@ fn send_cases() -> Vec<Case> {
         Case { out: ["HTTP/1.1 200"], out_not: ["302"], ..go("--follow", ["-I", "-h", "-F", "{http}/redirect/3"]) },
         Case { out: ["HTTP/1.1 302", "HTTP/1.1 302", "HTTP/1.1 200"], ..go("--all shows what is between", ["-I", "-h", "-F", "--all", "{http}/redirect/2"]) },
         Case { code: 6, err: ["more than 2 redirects", "--max-redirects"], ..go("--max-redirects", ["-I", "-F", "--max-redirects=2", "{http}/redirect/3"]) },
+        Case { out: ["over there"], ..go("an empty Location leads nowhere", ["-I", "-F", "{http}/redirect-to", "url=="]) },
         Case { code: 6, err: ["more than 30 redirects"], ..go("a loop ends", ["-I", "-F", "{http}/loop"]) },
         Case { out: ["\"method\":\"GET\"", "\"bytes\":0"], ..go("303 turns POST into GET", ["-I", "-F", "{http}/redirect-to", "url=={http}/echo", "status==303", "a=1"]) },
         Case { out: ["\"method\":\"POST\"", "\"bytes\":9"], ..go("307 keeps method and body", ["-I", "-F", "{http}/redirect-to", "url=={http}/echo", "status==307", "a=1"]) },
@@ -91,6 +92,8 @@ fn send_cases() -> Vec<Case> {
         Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], ..go("--proxy", ["-I", "--proxy=http:{http}", "http://nowhere.invalid/raw"]) },
         Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], env: ["http_proxy={http}"], ..go("http_proxy", ["-I", "http://nowhere.invalid/raw"]) },
         Case { out: ["GET /raw HTTP/1.1"], env: ["http_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1"], ..go("no_proxy", ["-I", "{http}/raw"]) },
+        Case { out: ["GET /raw HTTP/1.1"], env: ["http_proxy={http}", "no_proxy=127.0.0.1"], ..go("no_proxy also counts after a redirect", ["-I", "-F", "http://nowhere.invalid/redirect-to", "url=={other}/raw"]) },
+        Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], env: ["http_proxy={other}", "no_proxy=127.0.0.1"], ..go("a redirect can lead to the proxy", ["-I", "-F", "{http}/redirect-to", "url==http://nowhere.invalid/raw"]) },
         // The proxy leads every name to the fixture, so a name that does not exist shows who looked it up.
         Case { out: ["GET /raw HTTP/1.1", "Host: nowhere.invalid"], ..go("SOCKS5 with a login, names resolved by the proxy", ["-I", "--proxy=all:socks5h://ada:secret@{socks}", "http://nowhere.invalid/raw"]) },
         Case { out: ["GET /raw HTTP/1.1"], ..go("SOCKS5 to an address", ["-I", "--proxy=http:socks5://ada:secret@{socks}", "http://127.0.0.1:1/raw"]) },

@@ -32,6 +32,7 @@ fn store_cases() -> Vec<Case> {
         Case { code: 1, err: ["Stopped.", "bloodrush: error: "], ..keep("a download that is cut off", ["-I", "-d", "-o", "d4.bin", "{http}/cut"]) },
         Case { out: ["Accept-Encoding: identity"], ..keep("--download asks for no coding", ["-I", "-d", "{http}/raw"]) },
         Case { after: [("d5.bin", "=${RANGE}")], ..keep("--download follows redirects", ["-I", "-d", "-o", "d5.bin", "{http}/redirect-to", "url=={http}/range/20"]) },
+        Case { then: "2>&1 | true", after: [("d7.bin", "=late\n")], ..keep("a download goes on when nobody reads its progress", ["-I", "-d", "-o", "d7.bin", "{http}/delay/300"]) },
         Case { exact: .Some(""), err_not: ["Downloading", "Done"], after: [("d6.bin", "=${RANGE}")], ..keep("-q downloads without a word", ["-I", "-q", "-d", "-o", "d6.bin", "{http}/range/20"]) },
     ]
 }

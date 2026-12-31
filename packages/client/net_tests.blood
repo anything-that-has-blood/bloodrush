@@ -424,3 +424,51 @@ test "a reset HTTP/2 stream is an error" {
         assert t_ok(n_talk2("hello", true)?).contains("reset the HTTP/2 stream")
     }
 }
+
+/// Reads one HTTP/2 upload frame by frame and gives new room for each, as servers do that keep no buffer.
+priv fn n_serve2_narrow(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")?
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 24 { if !n_recv(fd, mut rx) { return "client left" } }
+    rx.consume(24)
+    let got: u64 = 0
+    while true {
+        while rx.len() < 9 || rx.len() < 9 + n_frame_len(rx.view_of()) { if !n_recv(fd, mut rx) { return "client left after $got" } }
+        let size = n_frame_len(rx.view_of())
+        let kind = rx.byte(3)
+        let ends = rx.byte(4) & 1 == 1
+        rx.consume(9 + size)
+        if kind == 4 && !ends { std.sys.Net.send(fd, b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")? }
+        if kind != 0 { continue }
+        got += size
+        if ends { break }
+        for stream in [0u8, 1] {
+            let room = std.bytes.Bytes.new()
+            room.push_bytes(b"\x00\x00\x04\x08\x00\x00\x00\x00")
+            room.push_byte(stream)
+            room.push_bytes([0u8, (size >> 16).to_u8(), (size >> 8 & 255).to_u8(), (size & 255).to_u8()])
+            std.sys.Net.send(fd, room.view_of())?
+        }
+    }
+    // Status 200 and the end of the stream.
+    std.sys.Net.send(fd, b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88")?
+    while n_recv(fd, mut rx) { rx.clear() }
+    "$got"
+}
+
+priv fn n_frame_len(b: [u8]) -> u64 { b[0].to_u64() << 16 | b[1].to_u64() << 8 | b[2].to_u64() }
+
+test "an upload to an HTTP/2 server that gives room in small steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = t_request("POST", std.sys.Net.local_port(listener)?, "0123456789abcdef".repeat(1_250_000))
+        scope {
+            let server = fork { n_serve2_narrow(listener) catch { _ => "the server failed" } }
+            let result = try send(r, rush.core.Transport { http2: true, timeout: 20_000_000_000 })
+            assert t_ok(Talk { result, request: server.join_ok() }) == "200 "
+        }
+    }
+}
