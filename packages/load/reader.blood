@@ -40,10 +40,6 @@ fn Reader.reset(mut r: Reader) {
     if !r.partial.is_empty() { r.partial.clear() }
 }
 
-/// True before the first byte of a response.
-@inline
-fn Reader.untouched(r: Reader) -> bool { r.phase == .Head && r.partial.is_empty() }
-
 /// The peer closed the connection: that is a complete response only when it had no other end.
 fn Reader.closed(mut r: Reader) -> Fed {
     if r.phase == .UntilClose { r.phase = .Done; r.close = true; .Done } else { .Bad }
