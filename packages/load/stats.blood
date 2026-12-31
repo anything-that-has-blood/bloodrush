@@ -1,0 +1,190 @@
+namespace rush.load
+
+/// Why a request got no response. The order is the index into `Stats.errors`.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Refused, ConnectTimeout, Connect, NoPorts, Timeout, Closed, Reset, Protocol, Tls, Io }
+
+pub const ERROR_KINDS: [ErrorKind; 10] = [.Refused, .ConnectTimeout, .Connect, .NoPorts, .Timeout, .Closed, .Reset, .Protocol, .Tls, .Io]
+
+pub fn ErrorKind.index(k: ErrorKind) -> u64 {
+    match k { .Refused => 0, .ConnectTimeout => 1, .Connect => 2, .NoPorts => 3, .Timeout => 4, .Closed => 5, .Reset => 6, .Protocol => 7, .Tls => 8, .Io => 9 }
+}
+
+pub fn ErrorKind.text(k: ErrorKind) -> str {
+    match k {
+        .Refused => "connection refused",
+        .ConnectTimeout => "connect timeout",
+        .Connect => "cannot connect",
+        .NoPorts => "no free local port",
+        .Timeout => "request timeout",
+        .Closed => "connection closed before the response was complete",
+        .Reset => "connection reset",
+        .Protocol => "invalid HTTP response",
+        .Tls => "TLS error",
+        .Io => "network error",
+    }
+}
+
+/// Linear buckets of 1 ns up to 2^SUB_BITS, then 2^SUB_BITS buckets for each power of two.
+priv const SUB_BITS: u64 = 7
+priv const SUB: u64 = 128
+/// Durations up to 2^43 ns, 2.4 hours; anything longer lands in the last bucket.
+priv const TOP_BIT: u64 = 43
+priv const BUCKETS: u64 = 4736
+
+/// Durations in nanoseconds, in a fixed 37 KiB. A value read back is at most 0.4% off; `min`, `max` and
+/// `mean` are exact.
+pub struct Histogram { pub count: u64, pub sum: u64, pub min: u64, pub max: u64, priv buckets: Vec<u64> }
+
+pub fn Histogram.new() -> Histogram { Histogram { count: 0, sum: 0, min: std.u64.MAX, max: 0, buckets: Vec.filled(BUCKETS, 0u64) } }
+
+@inline
+priv fn bucket_of(ns: u64) -> u64 {
+    if ns < SUB { return ns }
+    let top = 63 - ns.leading_zeros()
+    if top >= TOP_BIT { return BUCKETS - 1 }
+    let shift = top - SUB_BITS
+    (shift + 1) * SUB + ((ns >> shift) - SUB)
+}
+
+/// The middle of a bucket.
+priv fn bucket_value(i: u64) -> u64 {
+    if i < SUB { return i }
+    let shift = i / SUB - 1
+    ((i % SUB + SUB) << shift) + ((1u64 << shift) >> 1)
+}
+
+@inline
+pub fn Histogram.record(mut h: Histogram, ns: u64) {
+    h.count += 1
+    h.sum = h.sum.saturating_add(ns)
+    if ns < h.min { h.min = ns }
+    if ns > h.max { h.max = ns }
+    h.buckets[bucket_of(ns)] += 1
+}
+
+pub fn Histogram.merge(mut h: Histogram, other: Histogram) {
+    if other.count == 0 { return }
+    h.count += other.count
+    h.sum = h.sum.saturating_add(other.sum)
+    h.min = std.num.min(h.min, other.min)
+    h.max = std.num.max(h.max, other.max)
+    let from = bucket_of(other.min)
+    let to = bucket_of(other.max)
+    for i in from..=to { h.buckets[i] += other.buckets[i] }
+}
+
+pub fn Histogram.mean(h: Histogram) -> u64 { if h.count == 0 { 0 } else { h.sum / h.count } }
+
+/// The duration that `millionths` of a million values don't exceed: 990_000 is the 99th percentile.
+pub fn Histogram.percentile(h: Histogram, millionths: u64) -> u64 {
+    if h.count == 0 { return 0 }
+    // Rank rounded up, without an overflow for large counts.
+    let part = std.num.min(millionths, 1_000_000u64)
+    let rank = std.num.max(h.count / 1_000_000 * part + (h.count % 1_000_000 * part + 999_999) / 1_000_000, 1)
+    let seen: u64 = 0
+    for i in 0..BUCKETS {
+        seen += h.buckets[i]
+        if seen >= rank { return std.num.clamp(bucket_value(i), h.min, h.max) }
+    }
+    h.max
+}
+
+/// `parts` + 1 rows from the fastest to the slowest value: an upper bound and how many values lie below it
+/// and above the previous row.
+pub fn Histogram.rows(h: Histogram, parts: u64) -> Vec<(u64, u64)> {
+    if h.count == 0 || parts == 0 { return [] }
+    let span = h.max - h.min
+    let rows = [(h.min + span / parts * k + span % parts * k / parts, 0u64) for k in 0..=parts]
+    let row: u64 = 0
+    for i in bucket_of(h.min)..=bucket_of(h.max) {
+        if h.buckets[i] == 0 { continue }
+        let at = std.num.clamp(bucket_value(i), h.min, h.max)
+        while row < parts && rows[row].0 < at { row += 1 }
+        rows[row].1 += h.buckets[i]
+    }
+    rows
+}
+
+/// Count, sum and extremes of a phase that isn't worth a histogram.
+@derive(Copy, Eq, Show)
+pub struct Span { pub count: u64 = 0, pub sum: u64 = 0, pub min: u64 = 0, pub max: u64 = 0 }
+
+pub fn Span.record(mut s: Span, ns: u64) { s.merge(Span { count: 1, sum: ns, min: ns, max: ns }) }
+
+pub fn Span.merge(mut s: Span, o: Span) {
+    if o.count == 0 { return }
+    s = if s.count == 0 { o } else { Span { count: s.count + o.count, sum: s.sum.saturating_add(o.sum), min: std.num.min(s.min, o.min), max: std.num.max(s.max, o.max) } }
+}
+
+pub fn Span.mean(s: Span) -> u64 { if s.count == 0 { 0 } else { s.sum / s.count } }
+
+@derive(Copy, Eq, Show)
+pub struct StatusCount { pub status: u16, pub count: u64 }
+
+/// What a run measured. Every thread fills its own, and `merge` adds them up.
+pub struct Stats {
+    /// Nanoseconds from the first request to the end of the run.
+    pub elapsed: u64,
+    /// Responses received in full, whatever their status.
+    pub completed: u64,
+    /// Requests that were still running when the time was up or the run was stopped. No failures.
+    pub aborted: u64,
+    /// Bytes of the response bodies, as received.
+    pub bytes: u64,
+    /// Bytes of the requests handed to the network, heads and bodies.
+    pub sent: u64,
+    pub statuses: Vec<StatusCount>,
+    /// Failures, by `ErrorKind.index`.
+    pub errors: [u64; 10],
+    pub latency: Histogram,
+    /// The name lookup before the run.
+    pub dns: u64,
+    /// Time to connect, and to connect and shake hands for HTTPS.
+    pub connect: Span,
+    pub first_byte: Span,
+    /// The run was ended by Ctrl-C or a termination signal.
+    pub interrupted: bool,
+}
+
+pub fn Stats.new() -> Stats {
+    Stats { elapsed: 0, completed: 0, aborted: 0, bytes: 0, sent: 0, statuses: Vec.with_capacity<StatusCount>(8), errors: [0u64; 10], latency: Histogram.new(), dns: 0, connect: Span {}, first_byte: Span {}, interrupted: false }
+}
+
+@inline
+pub fn Stats.add_status(mut s: Stats, status: u16, count: u64) {
+    for i in 0..s.statuses.len() {
+        if s.statuses[i].status == status { s.statuses[i].count += count; return }
+    }
+    s.statuses.push(StatusCount { status, count })
+}
+
+pub fn Stats.failed(s: Stats) -> u64 {
+    let n: u64 = 0
+    for e in s.errors { n += e }
+    n
+}
+
+/// Responses with a status from 200 to 399, the ones a caller would call a success.
+pub fn Stats.good(s: Stats) -> u64 {
+    let n: u64 = 0
+    for c in s.statuses { if c.status >= 200 && c.status < 400 { n += c.count } }
+    n
+}
+
+pub fn Stats.rate(s: Stats) -> f64 { if s.elapsed == 0 { 0.0 } else { s.completed.to_f64() * 1e9 / s.elapsed.to_f64() } }
+
+pub fn Stats.merge(mut s: Stats, other: Stats) {
+    s.elapsed = std.num.max(s.elapsed, other.elapsed)
+    s.completed += other.completed
+    s.aborted += other.aborted
+    s.bytes = s.bytes.saturating_add(other.bytes)
+    s.sent = s.sent.saturating_add(other.sent)
+    for c in other.statuses { s.add_status(c.status, c.count) }
+    for i in 0..10 { s.errors[i] += other.errors[i] }
+    s.latency.merge(other.latency)
+    s.dns = std.num.max(s.dns, other.dns)
+    s.connect.merge(other.connect)
+    s.first_byte.merge(other.first_byte)
+    s.interrupted = s.interrupted || other.interrupted
+}

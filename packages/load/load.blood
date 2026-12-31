@@ -1,1 +1,121 @@
+/// `bloodrush load`: sends one request over many connections and measures it.
 namespace rush.load
+
+/// Runs `load` to its end, or until Ctrl-C, and returns what was measured. CSV rows and the live view
+/// are written while it runs; for the other formats see `report`.
+pub fn run(load: rush.core.Load) -> Stats needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads } fails { rush.core.NetError } {
+    let url = load.request.url
+    if load.connections == 0 { fail rush.core.NetError.Protocol { detail: "at least one connection is needed" } }
+    let payload = encode(load)?
+    let looked = std.perf.now_ns()
+    let address = find_server(url.host, url.port, load.transport.connect_timeout)?
+    let dns = std.perf.now_ns() - looked
+    let connections = load.connections.to_u64()
+    let threads = std.num.clamp(if load.threads == 0 { 4u64 } else { load.threads.to_u64() }, 1u64, connections)
+    let watch: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([.Int, .Term])) { .Ok(s) => .Some(move s), .Err(_) => .None }
+    let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
+    let messages = std.sync.Channel.new<Message>(threads * 4)
+    let start = std.perf.now_ns()
+    let handles = Vec.new_linear<std.sys.Thread<()>>()
+    let total = Stats.new()
+    let fatal: Option<rush.core.NetError> = .None
+    for index in 0..threads {
+        let plan = Plan {
+            start,
+            deadline: if load.amount is .Duration(d) { start.saturating_add(d) } else { NEVER },
+            requests: if load.amount is .Requests(n) { n } else { NEVER },
+            rate: load.rate, correct_latency: load.correct_latency, keep_alive: load.keep_alive,
+            timeout: load.transport.timeout, connect_timeout: load.transport.connect_timeout,
+            bodyless: load.request.method == "HEAD", dns, rows: load.report == .Csv, parts: false,
+            index, threads, connections: connections / threads + (if index < connections % threads { 1 } else { 0 }),
+        }
+        let job = Job { plan, address, payload: payload.clone(), control: control.share(), out: messages.sink() }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => work(move j) }) {
+            .Ok(t) => handles.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Job { control: c, out, .. } = move arg
+                c.with({ c => c.stop.store(true, .Relaxed) })
+                std.sync.Shared.release(move c)
+                std.sync.Sink.release(move out)
+                fatal = .Some(.Connect { address: address.text(), detail: "cannot start a thread: $error" })
+            },
+        }
+    }
+    let running = handles.len_linear()
+    while running > 0 {
+        match messages.recv_timeout(100_000_000) {
+            .Ok(m) => match move m {
+                .Part(s) => total.merge(s),
+                .Rows(_r) => (),
+                .End { stats, fatal: f } => {
+                    total.merge(stats)
+                    running -= 1
+                    if f is .Some(_) { control.with({ c => c.stop.store(true, .Relaxed) }); if fatal is .None { fatal = move f } }
+                },
+            },
+            .Err(_) => (),
+        }
+        if watch is .Some(s) && !total.interrupted && (std.sys.Signals.try_recv(s) catch { _ => .None }) is .Some(_) {
+            total.interrupted = true
+            control.with({ c => c.stop.store(true, .Relaxed) })
+        }
+    }
+    handles.drain_with({ move t => std.sys.Thread.join(move t) })
+    std.sync.Channel.release(move messages)
+    std.sync.Shared.release(move control)
+    match move watch { .Some(s) => { let _ = try std.sys.Signals.close(move s) }, .None => () }
+    if fatal is .Some(e) { fail e.clone() }
+    total.dns = dns
+    total
+}
+
+/// The request as it goes over the wire, once for the whole run.
+fn encode(load: rush.core.Load) -> std.bytes.Bytes fails { rush.core.NetError } {
+    let r = load.request
+    let out = std.bytes.Bytes.new()
+    clean(r.method)?
+    clean(r.url.target)?
+    out.push_str(r.method)
+    out.push_byte(' ')
+    out.push_str(if r.url.target.is_empty() { "/" } else { r.url.target })
+    out.push_str(" HTTP/1.1\r\n")
+    let connection = false
+    for h in r.headers {
+        clean(h.name)?
+        clean(h.value)?
+        if h.name.eq_ignore_ascii_case("connection") { connection = true }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !load.keep_alive && !connection { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(r.body)
+    out
+}
+
+/// A line break in a header would start another header.
+priv fn clean(text: str) fails { rush.core.NetError } {
+    for c in std.bytes.of_str(text) {
+        if c == '\r' || c == '\n' || c == 0 { fail rush.core.NetError.Protocol { detail: "a header may not contain a line break" } }
+    }
+}
+
+/// Resolves `host` and returns the first address that accepts a connection, so that a server that isn't
+/// there is an error right away and not a report full of failures.
+priv fn find_server(host: str, port: u16, timeout: u64) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Dns } fails { rush.core.NetError } {
+    let names: Vec<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) { [host.clone()] } else { std.sys.Dns.resolve(host) catch { _ => fail rush.core.NetError.Dns { host: host.clone() } } }
+    let last: rush.core.NetError = .Dns { host: host.clone() }
+    let limit: Option<std.os.Timespec> = if timeout == 0 { Option.None } else { Option.Some(std.os.Timespec { sec: (timeout / 1_000_000_000).to_i64(), nsec: (timeout % 1_000_000_000).to_i64() }) }
+    for name in names {
+        let ip = std.sys.IpAddr.parse(name) catch { _ => continue }
+        let address = std.sys.SocketAddr.from_ip(ip, port)
+        match (try std.sys.Net.connect(address, limit)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); return address },
+            .Err(e) => last = if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: address.text(), detail: e.kind.message() } },
+        }
+    }
+    fail last
+}

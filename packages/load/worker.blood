@@ -1,0 +1,474 @@
+/// One thread of a run: its own poller, connections and statistics. Threads share only the stop flag and,
+/// for a fixed number of requests, a counter that hands them out in blocks.
+namespace rush.load
+
+/// How long a thread sleeps at most, so that it notices `Control.stop`.
+priv const NAP: u64 = 100_000_000
+/// Size of the one receive buffer of a thread. Bodies are counted and dropped in it.
+priv const RX_BYTES: u64 = 65536
+/// Rows are handed to the writer in pieces of about this size.
+priv const ROW_BYTES: u64 = 32768
+priv const NEVER: u64 = std.u64.MAX
+priv const BACKOFF: u64 = 1_000_000
+priv const MAX_BLOCK: u64 = 256
+
+@derive(Copy)
+struct Plan {
+    /// When the run began, on the clock of `std.perf.now_ns`.
+    start: u64,
+    /// When it ends; `NEVER` when it is limited by `requests`.
+    deadline: u64,
+    /// How many requests all threads send together; `NEVER` when it is limited by `deadline`.
+    requests: u64,
+    /// Requests per second over all threads, 0 for no limit.
+    rate: u64,
+    correct_latency: bool,
+    keep_alive: bool,
+    timeout: u64,
+    connect_timeout: u64,
+    bodyless: bool,
+    dns: u64,
+    rows: bool,
+    /// Report every `NAP` instead of only at the end.
+    parts: bool,
+    index: u64,
+    threads: u64,
+    connections: u64,
+}
+
+struct Control { stop: std.sync.Atomic<bool>, claimed: std.sync.CachePadded<std.sync.Atomic<u64>> }
+
+enum Message {
+    /// What was measured since the last message of the same thread.
+    Part(Stats),
+    /// Finished CSV rows.
+    Rows(std.bytes.Bytes),
+    /// The last message of a thread.
+    End { stats: Stats, fatal: Option<rush.core.NetError> },
+}
+
+linear struct Job { plan: Plan, address: std.sys.SocketAddr, payload: std.bytes.Bytes, control: std.sync.Shared<Control>, out: std.sync.Sink<Message> }
+
+@derive(Copy, Eq, Show)
+priv enum Link { Down, Resting, Connecting, Ready, Busy }
+
+priv linear struct Conn {
+    fd: Option<std.os.Fd>,
+    link: Link,
+    /// Tells events of this connection from late ones of an earlier descriptor in the same slot.
+    turn: u32,
+    /// Failed attempts to connect in a row.
+    failures: u32,
+    /// Bytes of the request that are out.
+    sent: u64,
+    /// Where the latency is measured from.
+    started: u64,
+    /// When the request was really begun. `timeout` counts from here.
+    began: u64,
+    connected: u64,
+    first_byte: u64,
+    /// When the current state times out or, while `Resting`, ends.
+    due: u64,
+    reader: Reader,
+}
+
+priv enum Grant { Go { started: u64 }, Wait { until: u64 }, Finished }
+
+priv linear struct Worker {
+    plan: Plan,
+    address: std.sys.SocketAddr,
+    payload: std.bytes.Bytes,
+    control: std.sync.Shared<Control>,
+    out: std.sync.Sink<Message>,
+    poll: std.sys.Poller,
+    conns: Vec<Conn>,
+    /// Connections without a request, first come first served.
+    free: std.VecDeque<u64>,
+    busy: u64,
+    rx: std.bytes.Bytes,
+    rows: std.bytes.Bytes,
+    stats: Stats,
+    /// Requests left of the block claimed from `Control.claimed`.
+    block: u64,
+    /// Requests started by this thread, for the schedule of a limited rate.
+    paced: u64,
+    finished: bool,
+    /// No connection is due before this. It may be too early, never too late.
+    next_due: u64,
+    fatal: Option<rush.core.NetError>,
+}
+
+/// Runs the thread's share of the load and sends `Message.End`.
+fn work(move job: Job) needs { std.sys.Net, std.sys.Poll } {
+    let Job { plan, address, payload, control, out } = move job
+    let poll = std.sys.Poll.open() catch { e => {
+        let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Connect { address: address.text(), detail: "cannot watch connections: $e" }) })
+        std.sync.Shared.release(move control)
+        std.sync.Sink.release(move out)
+        return
+    } }
+    let w = Worker {
+        plan, address, payload: move payload, control: move control, out: move out, poll: move poll,
+        conns: Vec.with_capacity<Conn>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections + 1), busy: 0,
+        rx: std.bytes.Bytes.with_capacity(RX_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
+        block: 0, paced: 0, finished: false, next_due: NEVER, fatal: .None,
+    }
+    for i in 0..plan.connections {
+        w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, failures: 0, sent: 0, started: 0, began: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless) })
+        w.free.push_back(i)
+    }
+    w.run()
+    w.finish()
+}
+
+priv fn Worker.run(mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+    let reported = w.plan.start
+    let now = std.perf.now_ns()
+    while true {
+        if now >= w.plan.deadline || w.fatal is .Some(_) || w.stopped() { return }
+        let wake = w.hand_out(now)
+        if w.finished && w.busy == 0 { return }
+        if w.plan.parts && now - reported >= NAP {
+            w.report(now)
+            reported = now
+        }
+        let until = std.num.min(std.num.min(wake, w.next_due), std.num.min(w.plan.deadline, now + NAP))
+        let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(until.saturating_sub(now))) catch { e => {
+            w.fatal = .Some(.Connect { address: w.address.text(), detail: "cannot watch connections: $e" })
+            return
+        } }
+        now = std.perf.now_ns()
+        for i in 0..events.len() { w.handle(events[i]) }
+        if now >= w.next_due { w.expire(now) }
+        if events.len() > 0 { now = std.perf.now_ns() }
+    }
+}
+
+/// Counts what is still running, closes everything and sends the last message.
+priv fn Worker.finish(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    let now = std.perf.now_ns()
+    w.stats.aborted += w.busy
+    w.stats.elapsed = now - w.plan.start
+    let Worker { poll, conns, control, out, stats, rows, fatal, .. } = move w
+    conns.drain_with({ move c => { let Conn { fd, .. } = move c; close_opt(move fd) } })
+    let _ = try std.sys.Poll.close(mut poll)
+    if !rows.is_empty() { let _ = out.send(Message.Rows(move rows)) }
+    let _ = out.send(Message.End { stats: move stats, fatal: move fatal })
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release(move control)
+}
+
+priv fn close_opt(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+}
+
+priv fn Worker.report(mut w: Worker, now: u64) {
+    if w.stats.latency.count == 0 && w.stats.failed() == 0 { return }
+    w.stats.elapsed = now - w.plan.start
+    let part = std.mem.replace(mut w.stats, Stats.new())
+    let _ = w.out.send(Message.Part(move part))
+}
+
+@inline
+priv fn Worker.stopped(w: Worker) -> bool { w.control.with({ c => c.stop.load(.Relaxed) }) }
+
+/// Starts requests on free connections. Answers when the next one is due.
+priv fn Worker.hand_out(mut w: Worker, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    while !w.free.is_empty() && !w.finished {
+        match w.grant(now) {
+            .Go { started } => if w.free.pop_front() is .Some(i) { w.begin(i, started, now) },
+            .Wait { until } => return until,
+            .Finished => w.finished = true,
+        }
+    }
+    NEVER
+}
+
+/// Asks for one more request.
+priv fn Worker.grant(mut w: Worker, now: u64) -> Grant {
+    if w.plan.rate > 0 {
+        let k = w.plan.index + w.paced * w.plan.threads
+        if k >= w.plan.requests { return .Finished }
+        let at = w.plan.start + k / w.plan.rate * 1_000_000_000 + k % w.plan.rate * 1_000_000_000 / w.plan.rate
+        if at > now { return .Wait { until: at } }
+        w.paced += 1
+        return .Go { started: if w.plan.correct_latency { at } else { now } }
+    }
+    if w.plan.requests == NEVER { return .Go { started: now } }
+    if w.block == 0 {
+        w.block = w.claim()
+        if w.block == 0 { return .Finished }
+    }
+    w.block -= 1
+    .Go { started: now }
+}
+
+/// Takes a block of the requests that are left: large at first, single ones at the end, so that all
+/// threads finish together.
+priv fn Worker.claim(w: Worker) -> u64 {
+    let total = w.plan.requests
+    let threads = w.plan.threads
+    w.control.with({ c =>
+        let left = total.saturating_sub(c.claimed.value.load(.Relaxed))
+        let want = std.num.clamp(left / (threads * 4), 1u64, MAX_BLOCK)
+        let from = c.claimed.value.fetch_add(want, .Relaxed)
+        std.num.min(want, total.saturating_sub(from))
+    })
+}
+
+priv fn Worker.begin(mut w: Worker, i: u64, started: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    w.busy += 1
+    w.conns[i].started = started
+    w.conns[i].began = now
+    w.conns[i].sent = 0
+    w.conns[i].first_byte = 0
+    w.conns[i].connected = 0
+    if w.conns[i].link == .Ready {
+        w.conns[i].link = .Busy
+        w.arm(i, w.plan.timeout, now)
+        w.flush(i)
+    } else {
+        w.dial(i, now)
+    }
+}
+
+/// Sets when connection `i` times out, `after` nanoseconds from `from`.
+@inline
+priv fn Worker.arm(mut w: Worker, i: u64, after: u64, from: u64) {
+    let due = if after == 0 { NEVER } else { from.saturating_add(after) }
+    w.conns[i].due = due
+    if due < w.next_due { w.next_due = due }
+}
+
+priv fn Worker.token(w: Worker, i: u64) -> std.sys.Token { std.sys.Token { raw: i | w.conns[i].turn.to_u64() << 32 } }
+
+priv fn Worker.dial(mut w: Worker, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    // 31 bits, so that no token is one of the poller's own.
+    w.conns[i].turn = (w.conns[i].turn + 1) & 0x7fff_ffff
+    w.conns[i].link = .Connecting
+    let limit = if w.plan.timeout == 0 { w.plan.connect_timeout } else if w.plan.connect_timeout == 0 { w.plan.timeout } else { std.num.min(w.plan.timeout, w.plan.connect_timeout) }
+    w.arm(i, limit, now)
+    let token = w.token(i)
+    match (try std.sys.Net.connect_start(w.address)) {
+        .Ok(started) => match move started {
+            .InProgress { fd } => {
+                let raw = fd.borrow().raw_fd()
+                close_opt(std.mem.replace(mut w.conns[i].fd, .Some(move fd)))
+                std.sys.Poll.register(mut w.poll, raw, token, .of(.Writable)) catch { e => w.fail(i, kind_of(e, .Io)) }
+            },
+            .Connected { fd } => {
+                let raw = fd.borrow().raw_fd()
+                close_opt(std.mem.replace(mut w.conns[i].fd, .Some(move fd)))
+                std.sys.Poll.register(mut w.poll, raw, token, .of(.Readable)) catch { e => { w.fail(i, kind_of(e, .Io)); return } }
+                w.up(i)
+            },
+        },
+        .Err(e) => w.refused(i, e),
+    }
+}
+
+/// A connection could not be made.
+priv fn Worker.refused(mut w: Worker, i: u64, e: std.sys.IoError) needs { std.sys.Net } {
+    if e.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) {
+        w.fatal = .Some(.Connect { address: w.address.text(), detail: "too many open files. Raise the limit of this shell with `ulimit -n 65536`, or use fewer connections" })
+    }
+    w.fail(i, kind_of(e, .Connect))
+}
+
+/// The connection is there: send the request that waited for it.
+priv fn Worker.up(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let now = std.perf.now_ns()
+    let began = w.conns[i].began
+    w.conns[i].failures = 0
+    w.conns[i].connected = now
+    w.stats.connect.record(now - began)
+    w.conns[i].link = .Busy
+    w.conns[i].reader.reset()
+    w.arm(i, w.plan.timeout, began)
+    w.flush(i)
+}
+
+/// Sends what the socket takes, and waits for it to take more when that isn't everything.
+priv fn Worker.flush(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let from = w.conns[i].sent
+    let n = match w.conns[i].fd {
+        .Some(fd) => std.sys.Net.send_from(fd, w.payload, from) catch { e => { if !(e.kind is .WouldBlock) { w.fail(i, kind_of(e, .Io)); return }; 0 } },
+        .None => return,
+    }
+    w.conns[i].sent = from + n
+    w.stats.sent += n
+    let all = from + n == w.payload.len()
+    if all && from == 0 { return }
+    w.watch(i, if all { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) })
+}
+
+priv fn Worker.watch(mut w: Worker, i: u64, interest: std.sys.Interest) needs { std.sys.Net, std.sys.Poll } {
+    let token = w.token(i)
+    let raw = match w.conns[i].fd { .Some(fd) => fd.borrow().raw_fd(), .None => return }
+    std.sys.Poll.modify(mut w.poll, raw, token, interest) catch { e => w.fail(i, kind_of(e, .Io)) }
+}
+
+priv fn Worker.handle(mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let i = ev.token.raw & 0xffff_ffff
+    if i >= w.conns.len_linear() || w.conns[i].turn.to_u64() != ev.token.raw >> 32 { return }
+    match w.conns[i].link {
+        .Connecting => {
+            let done = match w.conns[i].fd { .Some(fd) => try std.sys.Net.connect_finish(fd), .None => return }
+            match done {
+                .Ok(_) => {
+                    let turn = w.conns[i].turn
+                    w.watch(i, .of(.Readable))
+                    if w.conns[i].link == .Connecting && w.conns[i].turn == turn { w.up(i) }
+                },
+                .Err(e) => w.refused(i, e),
+            }
+        },
+        .Busy => {
+            let turn = w.conns[i].turn
+            if ev.readable || ev.hangup || ev.error { w.receive(i) }
+            if ev.writable && w.conns[i].turn == turn && w.conns[i].link == .Busy && w.conns[i].sent < w.payload.len() { w.flush(i) }
+        },
+        // The server closed a connection that waits for its next request, or sent something unasked.
+        .Ready => w.drop_conn(i),
+        .Down | .Resting => (),
+    }
+}
+
+priv fn Worker.receive(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    // A few times for a large body, so that one connection doesn't hold up the others.
+    for _round in 0..8 {
+        w.rx.clear()
+        let n = match w.conns[i].fd {
+            .Some(fd) => std.sys.Net.recv_upto(fd, mut w.rx, RX_BYTES) catch { e => { if !(e.kind is .WouldBlock) { w.fail(i, kind_of(e, .Io)) }; return } },
+            .None => return,
+        }
+        if n == 0 {
+            if w.conns[i].reader.closed() == .Done { w.complete(i, true) } else { w.fail(i, .Closed) }
+            return
+        }
+        let at: u64 = 0
+        match w.conns[i].reader.feed(w.rx.view_of(), mut at) {
+            .Done => { w.complete(i, at < n); return },
+            .Bad => { w.fail(i, .Protocol); return },
+            .More => if w.conns[i].first_byte == 0 { w.conns[i].first_byte = std.perf.now_ns() },
+        }
+        if n < RX_BYTES { return }
+    }
+}
+
+/// A response is complete: count it and start the next request.
+priv fn Worker.complete(mut w: Worker, i: u64, unusable: bool) needs { std.sys.Net, std.sys.Poll } {
+    let now = std.perf.now_ns()
+    let started = w.conns[i].started
+    let first = if w.conns[i].first_byte == 0 { now } else { w.conns[i].first_byte }
+    let body = w.conns[i].reader.body
+    w.stats.completed += 1
+    w.stats.bytes += body
+    w.stats.latency.record(now - started)
+    w.stats.first_byte.record(first - started)
+    w.stats.add_status(w.conns[i].reader.status, 1)
+    if w.plan.rows { w.row(i, first, now, .None) }
+    if unusable || w.conns[i].reader.close || !w.plan.keep_alive || w.conns[i].sent < w.payload.len() {
+        w.drop_conn(i)
+    } else {
+        w.conns[i].link = .Ready
+        w.conns[i].due = NEVER
+        w.conns[i].reader.reset()
+    }
+    w.busy -= 1
+    if w.plan.rate == 0 && now < w.plan.deadline && !w.finished {
+        match w.grant(now) {
+            .Go { started: next } => { w.begin(i, next, now); return },
+            .Wait { .. } => (),
+            .Finished => w.finished = true,
+        }
+    }
+    w.free.push_back(i)
+}
+
+/// The request of connection `i` failed. After a failure to connect it rests, longer each time.
+priv fn Worker.fail(mut w: Worker, i: u64, kind: ErrorKind) needs { std.sys.Net } {
+    let connecting = w.conns[i].link == .Connecting
+    w.stats.errors[kind.index()] += 1
+    w.busy -= 1
+    if w.plan.rows { let now = std.perf.now_ns(); w.row(i, now, now, .Some(kind)) }
+    w.drop_conn(i)
+    if connecting {
+        let rest = BACKOFF << std.num.min(w.conns[i].failures, 7u32).to_u64()
+        w.conns[i].failures = w.conns[i].failures.saturating_add(1)
+        w.conns[i].link = .Resting
+        w.arm(i, rest, std.perf.now_ns())
+    } else {
+        w.free.push_back(i)
+    }
+}
+
+/// Closes connection `i`. Closing takes the descriptor out of the poller, too.
+priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { std.sys.Net } {
+    close_opt(std.mem.replace(mut w.conns[i].fd, .None))
+    w.conns[i].link = .Down
+    w.conns[i].due = NEVER
+    w.conns[i].reader.reset()
+}
+
+/// Ends what is due by `now` and finds out when the next one is.
+priv fn Worker.expire(mut w: Worker, now: u64) needs { std.sys.Net } {
+    w.next_due = NEVER
+    for i in 0..w.conns.len_linear() {
+        let due = w.conns[i].due
+        if due <= now {
+            match w.conns[i].link {
+                .Resting => { w.conns[i].link = .Down; w.conns[i].due = NEVER; w.free.push_back(i) },
+                .Connecting => w.fail(i, .ConnectTimeout),
+                .Busy => w.fail(i, .Timeout),
+                .Down | .Ready => w.conns[i].due = NEVER,
+            }
+        } else if due < w.next_due { w.next_due = due }
+    }
+}
+
+/// Appends a CSV row, with the columns of oha and the error.
+priv fn Worker.row(mut w: Worker, i: u64, first: u64, now: u64, error: Option<ErrorKind>) {
+    let started = w.conns[i].started
+    let connected = w.conns[i].connected
+    push_seconds(mut w.rows, started.saturating_sub(w.plan.start))
+    w.rows.push_byte(',')
+    push_seconds(mut w.rows, if connected == 0 { 0 } else { w.plan.dns })
+    w.rows.push_byte(',')
+    push_seconds(mut w.rows, connected.saturating_sub(w.conns[i].began))
+    w.rows.push_byte(',')
+    push_seconds(mut w.rows, first - started)
+    w.rows.push_byte(',')
+    push_seconds(mut w.rows, now - started)
+    w.rows.push_byte(',')
+    w.rows.push_u64(w.conns[i].reader.body)
+    w.rows.push_byte(',')
+    if error is .Some(kind) { w.rows.push_byte(','); w.rows.push_str(kind.text()) } else { w.rows.push_u64(w.conns[i].reader.status.to_u64()); w.rows.push_byte(',') }
+    w.rows.push_byte('\n')
+    if w.rows.len() >= ROW_BYTES {
+        let full = std.mem.replace(mut w.rows, std.bytes.Bytes.with_capacity(ROW_BYTES + 256))
+        let _ = w.out.send(Message.Rows(move full))
+    }
+}
+
+/// Nanoseconds as seconds with nine decimals.
+fn push_seconds(mut out: std.bytes.Bytes, ns: u64) {
+    out.push_u64(ns / 1_000_000_000)
+    out.push_byte('.')
+    let rest = ns % 1_000_000_000
+    let unit: u64 = 100_000_000
+    while unit > 0 {
+        out.push_byte('0' + (rest / unit % 10).to_u8())
+        unit = unit / 10
+    }
+}
+
+priv fn kind_of(e: std.sys.IoError, other: ErrorKind) -> ErrorKind {
+    match e.kind {
+        .BrokenPipe => .Closed,
+        .TimedOut => .ConnectTimeout,
+        .Other { code } => if code == std.os.ECONNREFUSED { ErrorKind.Refused } else if code == std.os.ECONNRESET { ErrorKind.Reset } else if code == std.os.EADDRNOTAVAIL { ErrorKind.NoPorts } else { other },
+        _ => other,
+    }
+}

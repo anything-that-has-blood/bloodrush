@@ -1,0 +1,5 @@
+/// The server that the benchmarks and tests of `rush.load` run against. Never part of the released tool.
+Package {
+    name: "rush.bench"
+    entry: "rush.bench.main"
+}
