@@ -1,0 +1,265 @@
+namespace rush.render
+
+priv const PLAIN: Style = Style { color: false, format: true, tty: true }
+priv const RAW: Style = Style { color: false, format: false, tty: false }
+priv const ALL: Style = Style { color: true, format: true, tty: true }
+priv const COLORS: Style = Style { color: true, format: false, tty: true }
+priv const TTY: Style = Style { color: false, format: false, tty: true }
+
+priv fn show(content_type: str, bytes: [u8], style: Style) -> str {
+    let out = std.bytes.Bytes.new()
+    body(content_type, bytes, style, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strip(s: str) -> str {
+    let t = s.clone()
+    for c in ["\x1b[0m", "\x1b[1m", "\x1b[90m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[35m", "\x1b[36m"] { t = t.replace(c, "") }
+    t
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "JSON is indented, and numbers and the order of keys stay" {
+    let got = show("application/json", r#"{"b":1.10,"a":[1e400,-0,12345678901234567890123],"e":{},"l":[ ],"n":null}"#, PLAIN)
+    assert got == "{\n    \"b\": 1.10,\n    \"a\": [\n        1e400,\n        -0,\n        12345678901234567890123\n    ],\n    \"e\": {},\n    \"l\": [],\n    \"n\": null\n}"
+}
+
+test "JSON top-level values" {
+    for v in ["1", "true", "\"x\"", "null", "[]"] { assert show("application/json", v, PLAIN) == v }
+}
+
+test "invalid JSON is printed unchanged" {
+    for v in ["{", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "[01]", "[1.]", "[+1]", "[.5]", "[1e]", "[-]", "nul", "[tru]", "\"abc", "\"\\x\"", "\"\\u12g4\"", "\"\\u12", "[1}", "{1:2}", "[1] 2", "]", ",", "{\"a\"", "{\"a\":", "\"a\nb\"", "[\"\\", "\"\\"] {
+        assert show("application/json", v, PLAIN) == v
+        assert show("application/json", v, ALL) == v
+    }
+}
+
+test "colours don't change the text" {
+    let v = "{ \"a\" : [1, true ,\"x\\u00e9\\/\"],\r\n\"b\":{} }\n"
+    assert strip(show("application/json", v, COLORS)) == v
+    assert strip(show("application/json", v, ALL)) == show("application/json", v, PLAIN)
+    assert show("application/json", "[1]", COLORS) == "[\x1b[33m1\x1b[0m]"
+}
+
+test "unicode escapes become characters unless they could do harm" {
+    assert show("application/json", r#""\u00e9\ud83d\ude00\/""#, PLAIN) == "\"é😀/\""
+    for v in [r#""\u001b""#, r#""\u0022""#, r#""\u005c""#, r#""\ud800""#, r#""\ud800\u0041""#, r#""\u202e""#, r#""\u009b""#, r#""\ud800\u""#] {
+        assert show("application/json", v, PLAIN) == v.replace("\\u0041", if v.contains("0041") { "A" } else { "" })
+    }
+}
+
+test "JSON behind a wrong or missing type is found" {
+    for t in ["", "text/plain", "text/html; charset=utf-8", "application/octet-stream"] {
+        assert show(t, " {\"a\":1}", PLAIN) == "{\n    \"a\": 1\n}"
+    }
+    assert show("text/plain", "[draft] note", PLAIN) == "[draft] note"
+    assert show("text/plain", "12", ALL) == "12"
+}
+
+test "a prefix against script inclusion is kept" {
+    assert show("application/json", ")]}',\n[1]", PLAIN) == ")]}',\n[\n    1\n]"
+    assert show("application/json", "while(1);[1]", PLAIN) == "while(1);[\n    1\n]"
+    assert show("text/plain", "see [1]", PLAIN) == "see [1]"
+}
+
+test "a byte order mark is dropped" {
+    assert show("application/json", "\u{feff}[1]", PLAIN) == "[\n    1\n]"
+}
+
+test "deep nesting can't fill the memory" {
+    let deep = "${repeat("[", 20000)}${repeat("]", 20000)}"
+    assert show("application/json", deep, PLAIN) == deep
+    assert strip(show("application/json", deep, COLORS)) == deep
+    let xml = "${repeat("<a>", 20000)}${repeat("</a>", 20000)}"
+    assert show("application/xml", xml, PLAIN) == xml
+    let fine = "${repeat("[", 100)}${repeat("]", 100)}"
+    assert show("application/json", fine, PLAIN).len() > 1000
+}
+
+test "control characters are escaped for a terminal only" {
+    let v = "a\x1b[2J\r\nb\rc\td\x07\u{9b}e\u{202e}f\u{b0}\u{20ac}"
+    assert show("text/plain", v, TTY) == "a\\u001b[2J\r\nb\\u000dc\td\\u0007\\u009be\\u202ef\u{b0}\u{20ac}"
+    assert show("text/plain", v, Style { color: true, format: true, tty: false }) == v
+    assert show("application/json", "\"\u{9b}\x7f\"", ALL) == "\x1b[32m\"\\u009b\\u007f\"\x1b[0m"
+}
+
+test "binary data is replaced by a notice, but passes through to a file" {
+    let bytes: Vec<u8> = [1, 0, 0xFF]
+    assert show("application/octet-stream", bytes, TTY) == BINARY_NOTICE
+    assert show("application/octet-stream", bytes, Style { color: true, format: false, tty: false }) == BINARY_NOTICE
+    assert show("image/png", "x", TTY) == BINARY_NOTICE
+    assert show("image/svg+xml", "<svg/>", TTY) == "<svg/>"
+    let out = std.bytes.Bytes.new()
+    body("application/octet-stream", bytes, RAW, mut out)
+    assert std.bytes.eq(out, bytes)
+    assert show("image/png", "", TTY) == ""
+}
+
+test "charsets" {
+    let e: Vec<u8> = [0xE9, 0x80]
+    assert show("text/plain; charset=ISO-8859-1", e, TTY) == "é€"
+    assert show("text/plain; Charset=\"latin1\"; x=y", e, TTY) == "é€"
+    assert show("text/plain", e, TTY).contains("\u{fffd}")
+    assert show("text/plain; charset=shift_jis", "ok", TTY) == "ok"
+    assert show("text/plain; charset=", "é", TTY) == "é"
+}
+
+test "XML is indented without touching text" {
+    let v = "<?xml version=\"1.0\"?><!-- c --><r a='1>2'><x>  t </x><y/><z><b>1</b> tail</z><e></e></r>"
+    let want = "<?xml version=\"1.0\"?>\n<!-- c -->\n<r a='1>2'>\n  <x>  t </x>\n  <y/>\n  <z><b>1</b> tail</z>\n  <e></e>\n</r>"
+    assert show("application/xml", v, PLAIN) == want
+    assert strip(show("application/xml", v, ALL)) == want
+    assert show("application/xml", want, PLAIN) == want
+    assert strip(show("text/xml", v, COLORS)) == v
+}
+
+test "XML that isn't well formed is printed unchanged" {
+    for v in ["<a>", "<a></b>", "</a>", "text", "<a/>x", "<a", "<a b='>", "<!--", "<a/><b/>", "<", "<a><![CDATA[x</a>"] {
+        assert strip(show("application/xml", v, ALL)) == v
+    }
+    let keep = "<a xml:space=\"preserve\"> <b/> </a>"
+    assert show("application/xml", keep, PLAIN) == keep
+    let doctype = "<!DOCTYPE a [<!ENTITY x \"y\">]><a><b/></a>"
+    assert show("application/xml", doctype, PLAIN) == "<!DOCTYPE a [<!ENTITY x \"y\">]>\n<a>\n  <b/>\n</a>"
+}
+
+test "HTML keeps its layout" {
+    for v in ["<p class=\"a\" hidden>1 < 2 &amp; x</p>", "<script>if (a<b) '</p>'</script><b>", "<style>a", "<p title=it's>x", "<br/ ><a href=x>", "<p =>", "<\"", "<a \"", "<é a>", "< b>", "<a b'x>y' c>", "<a \"x>\"b='>'>"] {
+        assert strip(show("text/html", v, ALL)) == v
+    }
+    assert show("text/html", "<b>x</b>", COLORS) == "\x1b[34m<b\x1b[0m\x1b[34m>\x1b[0mx\x1b[34m</b\x1b[0m\x1b[34m>\x1b[0m"
+}
+
+test "forms" {
+    let t = "application/x-www-form-urlencoded"
+    assert show(t, "a=1&b=x%20y&c", PLAIN) == "a=1&\nb=x%20y&\nc"
+    for v in ["", "&", "&&=", "a", "=", "a=b=c&"] { assert strip(show(t, v, COLORS)) == v }
+}
+
+test "heads" {
+    let out = std.bytes.Bytes.new()
+    let r = rush.core.Request {
+        method: "GET", url: rush.core.Url { scheme: .Http, host: "a.b", port: 80, target: "/x?y=1" }
+        headers: [rush.core.Header { name: "Host", value: "a.b" }, rush.core.Header { name: "X-Empty", value: "" }]
+    }
+    request_head(r, .Http11, RAW, mut out)
+    assert out.to_str()? == "GET /x?y=1 HTTP/1.1\r\nHost: a.b\r\nX-Empty:\r\n\r\n"
+    out.clear()
+    let h = rush.core.Head { version: .Http2, status: 404, reason: "", headers: [rush.core.Header { name: "x", value: "a\x1b]0;t\x07\nb" }] }
+    response_head(h, TTY, mut out)
+    assert out.to_str()? == "HTTP/2 404\nx: a\\u001b]0;t\\u0007\\u000ab\n\n"
+    out.clear()
+    response_head(h, ALL, mut out)
+    assert out.to_str()?.starts_with("HTTP/2 \x1b[33m404\x1b[0m\n\x1b[36mx\x1b[0m: ")
+}
+
+test "timing" {
+    let out = std.bytes.Bytes.new()
+    meta(rush.core.Timing { connect: 1_500_000_000, total: 2_077_538_375 }, PLAIN, mut out)
+    meta(rush.core.Timing { total: 3_000_000_000 }, PLAIN, mut out)
+    meta(rush.core.Timing { total: std.u64.MAX }, PLAIN, mut out)
+    assert out.to_str()?.starts_with("Connect: 1.5s\nElapsed time: 2.077538375s\nElapsed time: 3.0s\nElapsed time: 18446744073.7")
+}
+
+test "style of --pretty" {
+    assert Style.new(.All, true, false) == ALL
+    assert Style.new(.All, true, true) == PLAIN
+    assert Style.new(.None, false, false) == RAW
+}
+
+priv fn stream(content_type: str, chunks: [str], style: Style) -> str {
+    let s = Stream.new(content_type, style)
+    let out = std.bytes.Bytes.new()
+    for c in chunks { if !s.push(c, mut out) { break } }
+    s.finish(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "a stream formats each line when it is complete" {
+    let s = Stream.new("application/x-ndjson", PLAIN)
+    let out = std.bytes.Bytes.new()
+    assert s.push("{\"a\":", mut out)
+    assert out.is_empty()
+    assert s.push("1}\r\n[2]\n[", mut out)
+    assert out.to_str()? == "{\n    \"a\": 1\n}\n[\n    2\n]\n"
+    s.finish(mut out)
+    assert out.to_str()?.ends_with("]\n[")
+}
+
+test "server-sent events" {
+    let v = ": hi\nevent: add\ndata: {\"a\":1}\ndata:text\nretry\n\n"
+    let want = ": hi\nevent: add\ndata: {\n    \"a\": 1\n}\ndata:text\nretry\n\n"
+    assert stream("text/event-stream", [v.clone()], PLAIN) == want
+    assert strip(stream("text/event-stream", [v.clone()], ALL)) == want
+    assert show("text/event-stream", v, PLAIN) == want
+    assert stream("text/event-stream", [v.clone()], TTY) == v
+}
+
+test "streams may be cut anywhere" {
+    let v = "é: \"😀\"\r\nx\rdata\n[1,2]\n\u{9b}"
+    let b: [u8] = v
+    for t in ["text/plain", "application/json", "text/event-stream", "application/octet-stream"] {
+        for style in [PLAIN, ALL, TTY, RAW] {
+            let whole = std.bytes.Bytes.new()
+            let one = Stream.new(t, style)
+            assert one.push(b, mut whole)
+            one.finish(mut whole)
+            for size in 1..6u64 {
+                let out = std.bytes.Bytes.new()
+                let s = Stream.new(t, style)
+                let at: u64 = 0
+                while at < b.len {
+                    let to = std.num.min(at + size, b.len)
+                    assert s.push(b[at..to], mut out)
+                    at = to
+                }
+                s.finish(mut out)
+                assert std.bytes.eq(out, whole)
+            }
+        }
+    }
+}
+
+test "plain text of a stream appears at once" {
+    let s = Stream.new("text/plain", PLAIN)
+    let out = std.bytes.Bytes.new()
+    assert s.push("50%", mut out)
+    assert out.to_str()? == "50%"
+}
+
+test "binary data ends a stream with one notice" {
+    assert stream("text/plain", ["ok\n", "a\0b", "c"], TTY) == "ok\n$BINARY_NOTICE"
+    let s = Stream.new("image/png", TTY)
+    let out = std.bytes.Bytes.new()
+    assert !s.push("x", mut out)
+    assert !s.push("x", mut out)
+    assert out.to_str()? == BINARY_NOTICE
+    assert stream("image/png", ["a\0b"], RAW) == "a\0b"
+}
+
+test "a very long line is not kept in memory" {
+    let long = repeat("0123456789abcdef", 70000)
+    let got = stream("application/json", [long.clone(), long.clone(), "\n[1]\n"], PLAIN)
+    assert got.len() == long.len() * 2 + 1 + "[\n    1\n]\n".len()
+}
+
+test "random bytes never trap" (_seed: u64, mut t: std.Tape) {
+    let set: [u8] = "<>/!-[]{}\":,\\u0dea'= \n\r&?x1.e"
+    let v: Vec<u8> = []
+    for _ in 0..t.pick(60) {
+        let k = t.pick(set.len + 6)
+        v.push(if k < set.len { set[k] } else { [0x1Bu8, 0xC2, 0x9B, 0xE2, 0x80, 0xAE][k - set.len] })
+    }
+    for kind in ["application/json", "text/html", "text/xml", "text/event-stream", "application/x-www-form-urlencoded", "x/jsonl", "a; charset=latin1"] {
+        for style in [ALL, COLORS, PLAIN, TTY] {
+            let got = show(kind, v, style)
+            assert !strip(got).contains("\x1b")
+        }
+    }
+}

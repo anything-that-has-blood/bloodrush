@@ -1,1 +1,231 @@
+/// What `bloodrush` prints. Three switches decide everything:
+/// `color` adds ANSI colours, `format` adds line breaks and indentation, and `tty` says that a terminal reads
+/// the output, so control characters are escaped and binary data is replaced by a notice.
+/// With all three off, bytes pass through unchanged.
+///
+/// Differences from HTTPie: header lines and JSON keys keep the order in which they were sent. Processed text is
+/// always UTF-8, whatever charset the server used.
 namespace rush.render
+
+@derive(Copy, Eq, Show)
+pub struct Style { pub color: bool, pub format: bool, pub tty: bool }
+
+/// Style for `--pretty`. Pass `no_color` when the environment has a non-empty `NO_COLOR`.
+pub fn Style.new(pretty: rush.core.Pretty, tty: bool, no_color: bool) -> Style {
+    let (color, format) = match pretty {
+        .All => (true, true),
+        .Colors => (true, false),
+        .Format => (false, true),
+        .None => (false, false),
+    }
+    Style { color: color && !no_color, format, tty }
+}
+
+/// Nothing to do: bytes pass through.
+priv fn is_raw(s: Style) -> bool { !s.color && !s.format && !s.tty }
+
+/// The meaning of a colour. All of them are among the 16 ANSI colours, which follow the theme of the terminal.
+@derive(Copy, Eq)
+priv enum Tone { Name, Text, Number, Literal, Tag, Quiet, Strong, Good, Moved, Warn, Bad }
+
+priv fn code(t: Tone) -> str {
+    match t {
+        .Name | .Moved => "\x1b[36m",
+        .Text | .Good => "\x1b[32m",
+        .Number | .Warn => "\x1b[33m",
+        .Literal => "\x1b[35m",
+        .Tag => "\x1b[34m",
+        .Quiet => "\x1b[90m",
+        .Strong => "\x1b[1m",
+        .Bad => "\x1b[31m",
+    }
+}
+
+priv const RESET: str = "\x1b[0m"
+
+/// Appends `text` in one colour.
+priv fn paint(mut out: std.bytes.Bytes, text: [u8], tone: Tone, style: Style) {
+    if text.len == 0 { return }
+    if style.color { out.push_str(code(tone)) }
+    push_text(mut out, text, style.tty)
+    if style.color { out.push_str(RESET) }
+}
+
+/// Raw output keeps the line ends of HTTP/1.1, so `--offline` output can be sent as it is.
+priv fn newline(mut out: std.bytes.Bytes, style: Style) {
+    out.push_str(if is_raw(style) { "\r\n" } else { "\n" })
+}
+
+priv fn version_name(v: rush.core.Version) -> str {
+    match v { .Http11 => "HTTP/1.1", .Http2 => "HTTP/2" }
+}
+
+priv fn push_headers(headers: [rush.core.Header], style: Style, mut out: std.bytes.Bytes) {
+    for h in headers {
+        paint(mut out, h.name, .Name, style)
+        out.push_byte(':')
+        if !h.value.is_empty() {
+            out.push_byte(' ')
+            push_line(mut out, h.value, style.tty)
+        }
+        newline(mut out, style)
+    }
+    newline(mut out, style)
+}
+
+/// Request line, headers and the empty line after them.
+pub fn request_head(r: rush.core.Request, version: rush.core.Version, style: Style, mut out: std.bytes.Bytes) {
+    paint(mut out, r.method, .Strong, style)
+    out.push_byte(' ')
+    push_line(mut out, r.url.target, style.tty)
+    out.push_byte(' ')
+    out.push_str(version_name(version))
+    newline(mut out, style)
+    push_headers(r.headers, style, mut out)
+}
+
+/// Status line, headers and the empty line after them.
+pub fn response_head(h: rush.core.Head, style: Style, mut out: std.bytes.Bytes) {
+    out.push_str(version_name(h.version))
+    out.push_byte(' ')
+    let status = "${h.status}"
+    if !h.reason.is_empty() {
+        status.push(" ")
+        status.push(h.reason)
+    }
+    let tone: Tone = if h.status >= 500 { .Bad }
+        else if h.status >= 400 { .Warn }
+        else if h.status >= 300 { .Moved }
+        else if h.status >= 200 { .Good }
+        else { .Strong }
+    paint(mut out, status, tone, style)
+    newline(mut out, style)
+    push_headers(h.headers, style, mut out)
+}
+
+/// One line for each phase that happened, then the total under HTTPie's name for it.
+pub fn meta(t: rush.core.Timing, style: Style, mut out: std.bytes.Bytes) {
+    let rows: [(str, u64); 4] = [("DNS lookup", t.dns), ("Connect", t.connect), ("TLS handshake", t.tls), ("First byte", t.first_byte)]
+    for row in rows {
+        if row.1 > 0 { push_time(mut out, row.0, row.1, style) }
+    }
+    push_time(mut out, "Elapsed time", t.total, style)
+}
+
+priv fn push_time(mut out: std.bytes.Bytes, name: str, ns: u64, style: Style) {
+    paint(mut out, name, .Name, style)
+    out.push_str(": ")
+    out.push_u64(ns / 1_000_000_000)
+    let digits = "${1_000_000_000 + ns % 1_000_000_000}"
+    let end = digits.len()
+    while end > 2 && digits.byte(end - 1) == '0' { end -= 1 }
+    out.push_byte('.')
+    out.push_str(digits[1..end])
+    out.push_byte('s')
+    newline(mut out, style)
+}
+
+/// Printed instead of binary data, in the words of HTTPie.
+pub const BINARY_NOTICE: str = "+-----------------------------------------+\n| NOTE: binary data not shown in terminal |\n+-----------------------------------------+"
+
+/// Whether a body is binary: it has a NUL byte, or its type is a picture, sound, video or font.
+pub fn is_binary(content_type: str, bytes: [u8]) -> bool {
+    let mime = mime_of(content_type)
+    let media = mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime.starts_with("font/")
+    if media && !mime.ends_with("xml") { return bytes.len > 0 }
+    std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len
+}
+
+/// How a body is laid out.
+@derive(Copy, Eq, Show)
+priv enum Kind { Json, JsonLines, Events, Xml, Html, Form, Plain }
+
+/// The media type in lower case, without parameters.
+priv fn mime_of(content_type: str) -> str {
+    let c: [u8] = content_type
+    let end = std.bytes.find_byte(c, 0, c.len, ';')
+    std.text.ascii_lower_str(content_type[0..end].trim())
+}
+
+priv fn kind_of_mime(mime: str) -> Kind {
+    if mime.contains("ndjson") || mime.contains("jsonl") || mime.contains("json-lines") { return .JsonLines }
+    if mime.contains("json") { return .Json }
+    if mime == "text/event-stream" { return .Events }
+    if mime == "text/html" { return .Html }
+    if mime.contains("xml") { return .Xml }
+    if mime == "application/x-www-form-urlencoded" { return .Form }
+    .Plain
+}
+
+/// The declared type, unless the first characters say that it is wrong or missing.
+priv fn kind_of(content_type: str, text: [u8]) -> Kind {
+    let mime = mime_of(content_type)
+    let declared = kind_of_mime(mime)
+    if declared is .JsonLines | .Events { return declared }
+    let start = std.bytes.trim_ascii_start(text)
+    if start.len == 0 { return declared }
+    if start[0] == '{' || start[0] == '[' { return .Json }
+    if declared is .Plain && std.bytes.starts_with(start, "<?xml") { return .Xml }
+    if mime.is_empty() && start.len >= 9 && std.bytes.eq_ignore_ascii_case(start, 0, 9, "<!doctype") { return .Html }
+    declared
+}
+
+/// Appends a complete body, without a line break after it. What can't be parsed is printed as it came.
+pub fn body(content_type: str, bytes: [u8], style: Style, mut out: std.bytes.Bytes) {
+    if is_raw(style) {
+        out.push_bytes(bytes)
+        return
+    }
+    if is_binary(content_type, bytes) {
+        out.push_str(BINARY_NOTICE)
+        return
+    }
+    let charset = charset_of(content_type)
+    if charset is .Utf8 && std.bytes.is_valid_utf8(bytes) {
+        body_text(content_type, bytes, style, mut out)
+    } else {
+        let text = decode(bytes, charset)
+        body_text(content_type, text, style, mut out)
+    }
+}
+
+priv fn body_text(content_type: str, all: [u8], style: Style, mut out: std.bytes.Bytes) {
+    let text: [u8] = if std.bytes.starts_with(all, [0xEFu8, 0xBB, 0xBF]) { all[3..all.len] } else { all }
+    if style.color || style.format {
+        let kind = kind_of(content_type, text)
+        let done = match kind {
+            .Json => push_json_body(text, mime_of(content_type).contains("json"), style, mut out),
+            .JsonLines | .Events => {
+                let s = stream_of(kind, .Utf8, style)
+                let _ = s.push(text, mut out)
+                s.finish(mut out)
+                true
+            }
+            .Xml => push_xml(text, style, mut out),
+            .Html => { push_markup(text, style, mut out); true }
+            .Form => { push_form(text, style, mut out); true }
+            .Plain => false,
+        }
+        if done { return }
+    }
+    push_text(mut out, text, style.tty)
+}
+
+/// `a=1&b=2`, one pair on each line when formatting. Nothing is decoded: without the line breaks it is the original.
+priv fn push_form(text: [u8], style: Style, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '&')
+        let eq = std.bytes.find_byte(text, at, end, '=')
+        paint(mut out, text[at..eq], .Name, style)
+        if eq < end {
+            out.push_byte('=')
+            paint(mut out, text[eq + 1..end], .Text, style)
+        }
+        if end < text.len {
+            out.push_byte('&')
+            if style.format && end + 1 < text.len { out.push_byte('\n') }
+        }
+        at = end + 1
+    }
+}
