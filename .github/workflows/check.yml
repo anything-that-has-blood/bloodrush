@@ -1,0 +1,44 @@
+# Checks every change: types, lint, unit tests, the end-to-end tests against the release build, and the website.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh scripts/install_blood.sh
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Build the program and the end-to-end tests
+        run: |
+          blood build bloodrush.main --release -o "$RUNNER_TEMP/bloodrush"
+          blood build fixture.main -o "$RUNNER_TEMP/fixture"
+          blood build e2e.main -o "$RUNNER_TEMP/e2e"
+          echo "The release build of bloodrush has $(stat -c %s "$RUNNER_TEMP/bloodrush") bytes." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: End-to-end tests
+        run: '"$RUNNER_TEMP/e2e" "$RUNNER_TEMP/bloodrush" "$RUNNER_TEMP/fixture" tests/e2e/httpie.txt'
+      # Fails on broken links and on commands in the documentation that the program refuses.
+      - name: Website
+        run: blood run rush.site.main -- /bloodrush/
+      - name: Installer
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP/bloodrush" "$RUNNER_TEMP/release/bloodrush-linux-x86_64"
+          (cd "$RUNNER_TEMP/release" && sha256sum bloodrush-* > SHA256SUMS)
+          BLOODRUSH_FROM="file://$RUNNER_TEMP/release" BLOODRUSH_BIN="$RUNNER_TEMP/bin" sh scripts/install.sh
+          sh scripts/try.sh "$RUNNER_TEMP/bin/bloodrush"

@@ -20,7 +20,7 @@ test "paths, queries and whole addresses" {
 
 test "every path answers, also with nonsense" {
     for name in ["", "echo", "raw", "status", "delay", "redirect", "redirect-to", "stream", "gzip", "zstd", "br", "digest-auth", "cookies", "range", "bytes", "x"] {
-        for rest in ["", "/", "/99999999999999999999999", "/-1", "/a/b/c", "?", "?status=x&url"] { let _ = answer(get("/$name$rest")) }
+        for rest in ["", "/", "/99999999999999999999999", "/-1", "/a/b/c", "?", "?status=x&url"] { assert answer(get("/$name$rest")).status >= 200 }
     }
 }
 
