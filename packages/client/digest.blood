@@ -18,14 +18,15 @@ priv struct Challenge {
     qop: bool,
 }
 
-/// The value of the Authorization header that answers the 401 in `head`, or `.None` when it has no
-/// Digest challenge that can be answered: MD5 and SHA-256, with their `-sess` forms, and qop `auth`.
-/// Of several challenges the strongest is taken.
-pub fn digest_header(request: rush.core.Request, head: rush.core.Head, user: str, password: str) -> Option<str>
-    needs { std.sys.Random } fails { rush.core.NetError }
-{
+/// Answers one challenge again and again. The server wants to see the count of its nonce go up, so requests that can
+/// overtake each other need a signer each.
+pub struct Signer { priv challenge: Challenge, priv secret: str, priv user: str, priv cnonce: str, priv count: u32 }
+
+/// For the Digest challenges in `headers`, or `.None` when there is none that can be answered: MD5 and SHA-256, with their
+/// `-sess` forms, and qop `auth`. Of several challenges the strongest is taken.
+pub fn signer(headers: [rush.core.Header], user: str, password: str) -> Option<Signer> needs { std.sys.Random } fails { rush.core.NetError } {
     let best: Option<Challenge> = .None
-    for h in head.headers {
+    for h in headers {
         if !h.name.eq_ignore_ascii_case("www-authenticate") { continue }
         for c in move challenges(h.value) {
             let better = match best { .None => true, .Some(b) => b.hash is .Md5 && c.hash is .Sha256 }
@@ -34,22 +35,43 @@ pub fn digest_header(request: rush.core.Request, head: rush.core.Head, user: str
     }
     let .Some(c) = best else { return .None }
     let random = std.sys.Random.bytes(16) catch { _ => fail .Protocol { detail: "the system gives no random numbers" } }
-    .Some(answer(c, request.method, request.url.target, user, password, std.enc.hex_str(random)))
+    .Some(new_signer(c, user, password, std.enc.hex_str(random)))
 }
 
-/// The header for the first use of the server's nonce, so the count is always 1.
-priv fn answer(c: Challenge, method: str, uri: str, user: str, password: str, cnonce: str) -> str {
+priv fn new_signer(c: Challenge, user: str, password: str, cnonce: str) -> Signer {
     let secret = digest(c.hash, "$user:${c.realm}:$password")
     if c.sess { secret = digest(c.hash, "$secret:${c.nonce}:$cnonce") }
+    Signer { challenge: c.clone(), secret, user: user.clone(), cnonce: cnonce.clone(), count: 0 }
+}
+
+/// The value of the Authorization header for the next request.
+pub fn Signer.sign(mut s: Signer, method: str, uri: str) -> str {
+    s.count = s.count.wrapping_add(1)
+    let c = s.challenge
+    let nc = std.enc.hex_str([(s.count >> 24).to_u8(), (s.count >> 16 & 255).to_u8(), (s.count >> 8 & 255).to_u8(), (s.count & 255).to_u8()])
     let asked = digest(c.hash, "$method:$uri")
-    let response = digest(c.hash, if c.qop { "$secret:${c.nonce}:00000001:$cnonce:auth:$asked" } else { "$secret:${c.nonce}:$asked" })
-    let out = "Digest username=${quoted(user)}, realm=${quoted(c.realm)}, nonce=${quoted(c.nonce)}, uri=${quoted(uri)}"
+    let response = digest(c.hash, if c.qop { "${s.secret}:${c.nonce}:$nc:${s.cnonce}:auth:$asked" } else { "${s.secret}:${c.nonce}:$asked" })
+    let out = "Digest username=${quoted(s.user)}, realm=${quoted(c.realm)}, nonce=${quoted(c.nonce)}, uri=${quoted(uri)}"
     if !c.algorithm.is_empty() { out.push(", algorithm=${c.algorithm}") }
     out.push(", response=\"$response\"")
     if c.opaque is .Some(o) { out.push(", opaque=${quoted(o)}") }
-    if c.qop { out.push(", qop=auth, nc=00000001") }
-    if c.qop || c.sess { out.push(", cnonce=\"$cnonce\"") }
+    if c.qop { out.push(", qop=auth, nc=$nc") }
+    if c.qop || c.sess { out.push(", cnonce=\"${s.cnonce}\"") }
     out
+}
+
+/// The value of the Authorization header that answers the 401 in `head`, or `.None` when it can't be answered.
+pub fn digest_header(request: rush.core.Request, head: rush.core.Head, user: str, password: str) -> Option<str>
+    needs { std.sys.Random } fails { rush.core.NetError }
+{
+    let .Some(s) = signer(head.headers, user, password)? else { return .None }
+    .Some(s.sign(request.method, request.url.target))
+}
+
+/// The first answer to a challenge.
+priv fn answer(c: Challenge, method: str, uri: str, user: str, password: str, cnonce: str) -> str {
+    let s = new_signer(c, user, password, cnonce)
+    s.sign(method, uri)
 }
 
 priv fn digest(hash: Hash, text: str) -> str {

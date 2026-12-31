@@ -23,6 +23,9 @@ struct Reader {
     body: u64 = 0,
     /// The method was HEAD: a length is announced but no body follows.
     bodyless: bool = false,
+    /// Keep what is needed to go on after a redirect or a 401: Location and WWW-Authenticate.
+    noting: bool = false,
+    notes: Vec<rush.core.Header> = [],
     /// The start of a head that came in several pieces.
     partial: std.bytes.Bytes,
 }
@@ -37,6 +40,7 @@ fn Reader.reset(mut r: Reader) {
     r.left = 0
     r.line = 0
     r.body = 0
+    if r.notes.len() > 0 { r.notes.clear() }
     if !r.partial.is_empty() { r.partial.clear() }
 }
 
@@ -166,6 +170,7 @@ fn Reader.parse(mut r: Reader, b: [u8], mut at: u64) -> Fed {
     let coded = false
     let close = old
     let line = std.bytes.find_byte(b, i + 12, b.len, '\n') + 1
+    if r.noting { r.notes.clear() }
     while true {
         if line >= b.len { return .More }
         let end = std.bytes.find_byte(b, line, b.len, '\n')
@@ -183,6 +188,8 @@ fn Reader.parse(mut r: Reader, b: [u8], mut at: u64) -> Fed {
                 }
             },
             't' | 'T' => if value_of(b[line..stop], "transfer-encoding") is .Some(v) { coded = true; chunked = has_token(v, "chunked") },
+            'l' | 'L' => if r.noting && status / 100 == 3 && value_of(b[line..stop], "location") is .Some(v) { r.notes.push(rush.core.Header { name: "Location", value: std.text.from_utf8_lossy(v) }) },
+            'w' | 'W' => if r.noting && status == 401 && value_of(b[line..stop], "www-authenticate") is .Some(v) { r.notes.push(rush.core.Header { name: "WWW-Authenticate", value: std.text.from_utf8_lossy(v) }) },
             _ => (),
         }
         line = end + 1

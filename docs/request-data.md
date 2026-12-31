@@ -11,7 +11,7 @@ Bloodrush sends this request:
 ```http
 PUT /users/7?notify=true HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.6.0
+User-Agent: bloodrush/0.7.0
 Accept-Encoding: gzip, deflate
 Accept: application/json, */*;q=0.5
 Connection: keep-alive

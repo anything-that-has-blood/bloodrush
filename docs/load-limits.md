@@ -14,14 +14,12 @@ lead: What a load test with Bloodrush does not do, and what limits its results.
 - `https://` URLs with `--insecure` or `--verify=no`, because the certificate is always verified
 - `--http2` with `--disable-keepalive`
 - `https://` proxies: the proxy itself is reached over plain HTTP or SOCKS5
-- Digest authentication, because each request would need a challenge of its own
-
-A single request supports Digest.
+- `--http2` with `--follow`
 
 ## Requests
 
 - Requests differ only in the URL or the body, [from a file](rate#different-requests) or, for URLs, [at random](rate#random-urls).
 - The URLs of a test must have the same scheme, host and port.
-- Redirects are not followed. They are counted under their status code.
+- Redirects are followed only with [`--follow`](redirects#load-tests), and only on the same server.
 - Sessions are for single requests.
 - Response bodies are counted and discarded, not decoded or checked.

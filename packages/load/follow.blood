@@ -1,0 +1,33 @@
+/// Requests that depend on a response: the answer to a Digest challenge, and where a redirect leads. All others are made
+/// before the run.
+namespace rush.load
+
+struct Follow { load: rush.core.Load }
+
+/// None when every response is the last one of its request.
+fn follow_of(load: rush.core.Load) -> Option<Follow> {
+    if load.auth is .Digest { .. } || load.max_redirects > 0 { .Some(Follow { load: load.clone() }) } else { .None }
+}
+
+fn Follow.request(f: Follow, which: u64) -> rush.core.Request { if which == 0 { f.load.request.clone() } else { f.load.more[which - 1].clone() } }
+
+/// What answers the challenge in `notes`, if there is one that can be answered.
+fn Follow.signer(f: Follow, notes: [rush.core.Header]) -> Option<rush.client.Signer> needs { std.sys.Random } {
+    let .Digest { user, password } = f.load.auth else { return .None }
+    try { rush.client.signer(notes, user, password)? } catch { _ => .None }
+}
+
+/// The request that a redirect asks for. None when it leads to another server: the connections of a run go to one.
+fn Follow.redirect(f: Follow, r: rush.core.Request, status: u16, notes: Vec<rush.core.Header>, hops: u32) -> Option<rush.core.Request> {
+    if hops >= f.load.max_redirects { return .None }
+    let .Some(to) = rush.client.redirect(r, rush.core.Head { version: .Http11, status, reason: "", headers: notes.clone() }) else { return .None }
+    if to.url.scheme != r.url.scheme || to.url.host != r.url.host || to.url.port != r.url.port { return .None }
+    .Some(to)
+}
+
+/// `r` as bytes, with its signature if `sign` is one. None if it can't be sent.
+fn Follow.bytes(f: Follow, r: rush.core.Request, move sign: Option<str>) -> Option<std.bytes.Bytes> {
+    let signed = r.clone()
+    if sign is .Some(value) { signed.headers.push(rush.core.Header { name: "Authorization", value: value.clone() }) }
+    match (try encode(f.load, signed)) { .Ok(w) => { let Wire { payload, .. } = move w; .Some(move payload) }, .Err(_) => .None }
+}

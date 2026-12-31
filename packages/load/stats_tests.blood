@@ -90,3 +90,15 @@ test "merging parts gives the same as recording in one" {
 test "the error table matches the enum" {
     for i in 0..ERROR_KINDS.len() { assert ERROR_KINDS[i].index() == i }
 }
+
+test "successful responses are measured apart, and parts add up" {
+    let a = Stats.new()
+    a.tell_apart(204, 10)
+    a.tell_apart(302, 50)
+    let b = Stats.new()
+    b.merge(a)
+    b.merge(Stats.new())
+    b.merge(a)
+    assert b.apart[0].count == 2 && b.apart[0].max == 10
+    assert b.apart[1].count == 2 && b.apart[1].min == 50
+}

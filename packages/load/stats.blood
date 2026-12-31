@@ -162,6 +162,8 @@ pub struct Stats {
     /// Failures, by `ErrorKind.index`.
     pub errors: [u64; 10],
     pub latency: Histogram,
+    /// Those of statuses from 200 to 299 and all others, if they are measured apart; else empty.
+    pub apart: Vec<Histogram>,
     /// The name lookup before the run.
     pub dns: u64,
     /// Time to connect, and to connect and shake hands for HTTPS.
@@ -172,7 +174,7 @@ pub struct Stats {
 }
 
 pub fn Stats.new() -> Stats {
-    Stats { elapsed: 0, completed: 0, aborted: 0, bytes: 0, sent: 0, statuses: Vec.with_capacity<StatusCount>(8), errors: [0u64; 10], latency: Histogram.new(), dns: 0, connect: Span {}, first_byte: Span {}, interrupted: false }
+    Stats { elapsed: 0, completed: 0, aborted: 0, bytes: 0, sent: 0, statuses: Vec.with_capacity<StatusCount>(8), errors: [0u64; 10], latency: Histogram.new(), apart: [], dns: 0, connect: Span {}, first_byte: Span {}, interrupted: false }
 }
 
 @inline
@@ -181,6 +183,14 @@ pub fn Stats.add_status(mut s: Stats, status: u16, count: u64) {
         if s.statuses[i].status == status { s.statuses[i].count += count; return }
     }
     s.statuses.push(StatusCount { status, count })
+}
+
+priv fn Stats.part(mut s: Stats) { if s.apart.is_empty() { s.apart.push(Histogram.new()); s.apart.push(Histogram.new()) } }
+
+/// Counts one response apart from those of the other kind.
+fn Stats.tell_apart(mut s: Stats, status: u16, ns: u64) {
+    s.part()
+    s.apart[if status / 100 == 2 { 0u64 } else { 1u64 }].record(ns)
 }
 
 pub fn Stats.failed(s: Stats) -> u64 {
@@ -207,6 +217,10 @@ pub fn Stats.merge(mut s: Stats, other: Stats) {
     for c in other.statuses { s.add_status(c.status, c.count) }
     for i in 0..10 { s.errors[i] += other.errors[i] }
     s.latency.merge(other.latency)
+    if other.apart.len() > 0 {
+        s.part()
+        for i in 0u64..2 { s.apart[i].merge(other.apart[i]) }
+    }
     s.dns = std.num.max(s.dns, other.dns)
     s.connect.merge(other.connect)
     s.first_byte.merge(other.first_byte)

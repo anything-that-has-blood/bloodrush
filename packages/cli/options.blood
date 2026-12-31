@@ -14,14 +14,14 @@ priv enum Opt {
     Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline, Curl,
     Select, Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
     Sorted, Unsorted, FormatOptions, ResponseCharset, ResponseMime, MaxHeaders, IgnoreNetrc,
-    Streams, Wait, BurstDelay, BurstRate, UrlsFromFile, RandomUrls, MaxRepeat, DumpUrls, ProxyHeader, BodyLines, ConnectTo, Ipv4, Ipv6, TimeUnit, Fps, NoColor,
+    Streams, Wait, BurstDelay, BurstRate, UrlsFromFile, RandomUrls, MaxRepeat, DumpUrls, ProxyHeader, Breakdown, BodyLines, ConnectTo, Ipv4, Ipv6, TimeUnit, Fps, NoColor,
     Requests, Connections, Duration, Rate, LatencyCorrection, DisableKeepalive, NoTui, OutputFormat, WorkerThreads,
 }
 
 /// `long` or `short` is empty where there is none. `value` says whether the option takes one.
 priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
 
-priv const SPECS: [Spec; 76] = [
+priv const SPECS: [Spec; 79] = [
     Spec { opt: .Help, long: "--help" },
     Spec { opt: .Help, long: "", short: "-h", scope: .Load },
     Spec { opt: .Version, long: "--version" },
@@ -78,6 +78,9 @@ priv const SPECS: [Spec; 76] = [
     Spec { opt: .BurstDelay, long: "--burst-delay", value: true, scope: .Load },
     Spec { opt: .BurstRate, long: "--burst-rate", value: true, scope: .Load },
     Spec { opt: .UrlsFromFile, long: "--urls-from-file", scope: .Load },
+    Spec { opt: .Follow, long: "--follow", scope: .Load },
+    Spec { opt: .MaxRedirects, long: "--max-redirects", value: true, scope: .Load },
+    Spec { opt: .Breakdown, long: "--stats-success-breakdown", scope: .Load },
     Spec { opt: .RandomUrls, long: "--rand-regex-url", scope: .Load },
     Spec { opt: .MaxRepeat, long: "--max-repeat", value: true, scope: .Load },
     Spec { opt: .DumpUrls, long: "--dump-urls", value: true, scope: .Load },
@@ -103,7 +106,7 @@ priv const SPECS: [Spec; 76] = [
 /// An option of HTTPie or oha that Bloodrush doesn't have, and what to do instead.
 priv struct Missing { name: str, instead: str = "", scope: Scope = .Both }
 
-priv const MISSING: [Missing; 33] = [
+priv const MISSING: [Missing; 32] = [
     Missing { name: "--style" }, Missing { name: "-s" },
     Missing { name: "--history-print" }, Missing { name: "-P" },
     Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
@@ -124,10 +127,9 @@ priv const MISSING: [Missing; 33] = [
     Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
     Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
     Missing { name: "--disable-compression", instead: "write Accept-Encoding: after the URL to leave the header out", scope: .Load },
-    Missing { name: "--redirect", scope: .Load }, Missing { name: "-r", scope: .Load },
+    Missing { name: "--redirect", instead: "use --follow and --max-redirects", scope: .Load }, Missing { name: "-r", instead: "use --follow and --max-redirects", scope: .Load },
     Missing { name: "--no-pre-lookup", scope: .Load },
     Missing { name: "--cacert", instead: "use --verify=path", scope: .Load },
-    Missing { name: "--stats-success-breakdown", scope: .Load },
     Missing { name: "--db-url", scope: .Load },
 ]
 
@@ -189,6 +191,7 @@ priv struct Settings {
     urls_from_file: bool = false,
     random_urls: bool = false,
     max_repeat: Option<u32> = .None,
+    breakdown: bool = false,
     dump_urls: u32 = 0,
     proxy_headers: Vec<rush.core.Header> = [],
     body_lines: Option<str> = .None,
@@ -441,6 +444,7 @@ priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } 
         }
         .UrlsFromFile => s.urls_from_file = true,
         .RandomUrls => s.random_urls = true,
+        .Breakdown => s.breakdown = true,
         .MaxRepeat => s.max_repeat = .Some(small_count(name, value, 0)?),
         .DumpUrls => s.dump_urls = small_count(name, value, 1)?,
         .ProxyHeader => {
@@ -539,6 +543,7 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .BurstRate => s.burst_size = 1,
         .UrlsFromFile => s.urls_from_file = false,
         .RandomUrls => s.random_urls = false,
+        .Breakdown => s.breakdown = false,
         .MaxRepeat => s.max_repeat = .None,
         .DumpUrls => s.dump_urls = 0,
         .ProxyHeader => s.proxy_headers.clear(),

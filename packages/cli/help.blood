@@ -146,6 +146,9 @@ Output:
   -u, --time-unit UNIT        ns, us, ms, s, m or h, for the text report
       --output-format FORMAT  text (default), json, csv or quiet
   -o, --output FILE           write the results to FILE
+      --stats-success-breakdown
+                              with json, also the latencies of responses with
+                              a status from 200 to 299 and of all others
 
 Request:
   -j, --json  -f, --form  --multipart  --boundary TEXT  --raw TEXT
@@ -157,7 +160,9 @@ Request:
       --dump-urls N           print N of the random URLs and end
       --urls-from-file        URL is a file with one URL in each line; they take
                               turns and have the same scheme, host and port
-  -a, --auth USER[:PASSWORD]  -A, --auth-type basic|bearer
+  -a, --auth USER[:PASSWORD]  -A, --auth-type basic|digest|bearer
+      --follow                follow redirects on the same server
+      --max-redirects N       at most N for each request; default 30
 
 Network:
   -t, --timeout TIME          for each request; default no limit

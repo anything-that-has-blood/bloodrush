@@ -38,6 +38,8 @@ struct Plan {
     timeout: u64,
     connect_timeout: u64,
     bodyless: bool,
+    /// Measure successful responses apart.
+    split: bool,
     dns: u64,
     rows: bool,
     /// How often to report before the end, 0 for never.
@@ -61,7 +63,7 @@ enum Message {
 enum Address { Tcp(std.sys.SocketAddr), Unix(str) }
 
 /// The requests are in `payloads` for HTTP/1.1, and in `calls` for HTTP/2.
-linear struct Job { plan: Plan, address: Address, tunnel: Option<rush.client.Tunnel>, payloads: Vec<std.bytes.Bytes>, calls: Vec<Call>, control: std.sync.Shared<Control>, out: std.sync.Sink<Message>, client: Option<tls.Client> }
+linear struct Job { plan: Plan, address: Address, tunnel: Option<rush.client.Tunnel>, payloads: Vec<std.bytes.Bytes>, follow: Option<Follow>, calls: Vec<Call>, control: std.sync.Shared<Control>, out: std.sync.Sink<Message>, client: Option<tls.Client> }
 
 @derive(Copy, Eq, Show)
 priv enum Link {
@@ -89,12 +91,24 @@ priv linear struct Conn {
     failures: u32,
     /// Which of the requests it sends.
     which: u64,
+    /// The request when it is none of the prepared ones: signed, or after a redirect. Empty otherwise.
+    own: std.bytes.Bytes,
+    /// Bytes of the request, whichever it is.
+    size: u64,
+    /// Where redirects have led it, if anywhere, after `hops` of them.
+    moved: Option<rush.core.Request>,
+    hops: u32,
+    /// It has answered a challenge.
+    answered: bool,
+    signer: Option<rush.client.Signer>,
     /// Bytes of the request that are out, or sealed for it.
     sent: u64,
     /// Where the latency is measured from.
     started: u64,
     /// When the request was really begun. `timeout` counts from here.
     began: u64,
+    /// When its connection was begun, if it needed a new one.
+    dialed: u64,
     connected: u64,
     first_byte: u64,
     /// When the current state times out or, while `Resting`, ends.
@@ -162,6 +176,7 @@ priv linear struct Worker {
     address: Address,
     tunnel: Option<rush.client.Tunnel>,
     payloads: Vec<std.bytes.Bytes>,
+    follow: Option<Follow>,
     control: std.sync.Shared<Control>,
     out: std.sync.Sink<Message>,
     poll: std.sys.Poller,
@@ -187,7 +202,7 @@ priv linear struct Worker {
 
 /// Runs the thread's share of the load and sends `Message.End`.
 fn work(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let Job { plan, address, tunnel, payloads, control, out, client, .. } = move job
+    let Job { plan, address, tunnel, payloads, follow, control, out, client, .. } = move job
     let poll = std.sys.Poll.open() catch { e => {
         let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
         std.sync.Shared.release(move control)
@@ -197,14 +212,15 @@ fn work(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.
     } }
     let sealed = client is .Some(_)
     let w = Worker {
-        plan, address: move address, tunnel: move tunnel, payloads: move payloads, control: move control, out: move out, poll: move poll,
+        plan, address: move address, tunnel: move tunnel, payloads: move payloads, follow: move follow, control: move control, out: move out, poll: move poll,
         conns: Vec.with_capacity<Conn>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections + 1), busy: 0,
         rx: std.bytes.Bytes.with_capacity(if sealed { RX_BYTES + RECORD_BYTES } else { RX_BYTES }), client: move client,
         plain: if sealed { std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES) } else { std.bytes.Bytes.new() }, rows: std.bytes.Bytes.new(), stats: Stats.new(),
         pace: Pace {}, finished: false, patient: true, next_due: NEVER, fatal: .None,
     }
     for i in 0..plan.connections {
-        w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, stage: .Open, failures: 0, which: 0, sent: 0, started: 0, began: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless), secure: Secure.new() })
+        w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, stage: .Open, failures: 0, which: 0, own: std.bytes.Bytes.new(), size: 0, moved: .None, hops: 0, answered: false, signer: .None, sent: 0, started: 0, began: 0, dialed: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless), secure: Secure.new() })
+        w.conns[i].reader.noting = w.follow is .Some(_)
         w.free.push_back(i)
     }
     w.run()
@@ -307,6 +323,8 @@ priv fn Worker.begin(mut w: Worker, i: u64, started: u64, turn: u64, now: u64) n
     w.conns[i].started = started
     w.conns[i].began = now
     w.conns[i].which = turn % w.payloads.len()
+    if w.follow is .Some(_) { w.sign_first(i) }
+    w.conns[i].size = if w.conns[i].own.is_empty() { w.payloads[w.conns[i].which].len() } else { w.conns[i].own.len() }
     w.conns[i].sent = 0
     w.conns[i].first_byte = 0
     w.conns[i].connected = 0
@@ -317,6 +335,62 @@ priv fn Worker.begin(mut w: Worker, i: u64, started: u64, turn: u64, now: u64) n
     } else {
         w.dial(i, now)
     }
+}
+
+/// Signs a new request if the server has sent a challenge before.
+priv fn Worker.sign_first(mut w: Worker, i: u64) {
+    w.conns[i].moved = .None
+    w.conns[i].hops = 0
+    w.conns[i].answered = false
+    w.conns[i].own.clear()
+    if w.conns[i].signer is .Some(_) { let _ = w.write_own(i) }
+}
+
+/// Puts the request into `own`, signed if there is a challenge to answer. False if it can't be sent.
+priv fn Worker.write_own(mut w: Worker, i: u64) -> bool {
+    let .Some(f) = w.follow else { return false }
+    let r = match w.conns[i].moved { .Some(to) => to.clone(), .None => f.request(w.conns[i].which) }
+    let signer = std.mem.replace(mut w.conns[i].signer, .None)
+    let sign: Option<str> = .None
+    if move signer is .Some(s) {
+        sign = .Some(s.sign(r.method, r.url.target))
+        w.conns[i].signer = .Some(move s)
+    }
+    let .Some(bytes) = f.bytes(r, move sign) else { return false }
+    w.conns[i].own = move bytes
+    w.conns[i].size = w.conns[i].own.len()
+    true
+}
+
+/// Goes on with the same request after a challenge or a redirect. False when the response is the last one.
+priv fn Worker.go_on(mut w: Worker, i: u64, reusable: bool) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let .Some(f) = w.follow else { return false }
+    if w.conns[i].reader.notes.is_empty() { return false }
+    let status = w.conns[i].reader.status
+    if status == 401 {
+        if w.conns[i].answered { return false }
+        let .Some(s) = f.signer(w.conns[i].reader.notes) else { return false }
+        w.conns[i].signer = .Some(s)
+        w.conns[i].answered = true
+    } else {
+        let from = match w.conns[i].moved { .Some(r) => r.clone(), .None => f.request(w.conns[i].which) }
+        let .Some(to) = f.redirect(from, status, w.conns[i].reader.notes, w.conns[i].hops) else { return false }
+        w.conns[i].moved = .Some(to)
+        w.conns[i].hops += 1
+        w.conns[i].answered = false
+    }
+    if !w.write_own(i) { return false }
+    w.stats.bytes += w.conns[i].reader.body
+    w.conns[i].sent = 0
+    w.conns[i].first_byte = 0
+    if reusable {
+        w.conns[i].reader.reset()
+        w.flush(i)
+    } else {
+        w.drop_conn(i)
+        w.dial(i, std.perf.now_ns())
+    }
+    true
 }
 
 /// Sets when connection `i` times out, `after` nanoseconds from `from`.
@@ -333,6 +407,7 @@ priv fn Worker.dial(mut w: Worker, i: u64, now: u64) needs { std.sys.Net, std.sy
     // 31 bits, so that no token is one of the poller's own.
     w.conns[i].turn = (w.conns[i].turn + 1) & 0x7fff_ffff
     w.conns[i].link = .Connecting
+    w.conns[i].dialed = now
     let limit = if w.plan.timeout == 0 { w.plan.connect_timeout } else if w.plan.connect_timeout == 0 { w.plan.timeout } else { std.num.min(w.plan.timeout, w.plan.connect_timeout) }
     w.arm(i, limit, now)
     let token = w.token(i)
@@ -409,7 +484,7 @@ priv fn Worker.push_out(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.
     }
     let all = w.conns[i].secure.gone == w.conns[i].secure.out.len()
     if all { w.conns[i].secure.out.clear(); w.conns[i].secure.gone = 0 }
-    let more = !all || (w.conns[i].link == .Busy && w.conns[i].sent < w.payloads[w.conns[i].which].len())
+    let more = !all || (w.conns[i].link == .Busy && w.conns[i].sent < w.conns[i].size)
     if more != w.conns[i].secure.writes {
         w.conns[i].secure.writes = more
         let turn = w.conns[i].turn
@@ -422,13 +497,17 @@ priv fn Worker.push_out(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.
 /// Seals the next piece of the request once the last one is out, and sends it.
 priv fn Worker.flush_sealed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let from = w.conns[i].sent
-    if w.conns[i].secure.out.is_empty() && from < w.payloads[w.conns[i].which].len() {
-        let to = std.num.min(from + SEAL_BYTES, w.payloads[w.conns[i].which].len())
-        if !w.conns[i].secure.seal(w.payloads[w.conns[i].which].view_of()[from..to]) { w.fail(i, .Tls); return }
+    if w.conns[i].secure.out.is_empty() && from < w.conns[i].size {
+        let to = std.num.min(from + SEAL_BYTES, w.conns[i].size)
+        if !w.conns[i].seal_part(w.payloads[w.conns[i].which], from, to) { w.fail(i, .Tls); return }
         w.conns[i].sent = to
         w.stats.sent += to - from
     }
     let _ = w.push_out(i)
+}
+
+priv fn Conn.seal_part(mut c: Conn, payload: std.bytes.Bytes, from: u64, to: u64) -> bool {
+    if c.own.is_empty() { c.secure.seal(payload.view_of()[from..to]) } else { c.secure.seal(c.own.view_of()[from..to]) }
 }
 
 /// The connection is there: send the request that waited for it.
@@ -437,7 +516,7 @@ priv fn Worker.up(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.
     let began = w.conns[i].began
     w.conns[i].failures = 0
     w.conns[i].connected = now
-    w.stats.connect.record(now - began)
+    w.stats.connect.record(now - w.conns[i].dialed)
     w.conns[i].link = .Busy
     w.conns[i].reader.reset()
     w.arm(i, w.plan.timeout, began)
@@ -448,13 +527,14 @@ priv fn Worker.up(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.
 priv fn Worker.flush(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if w.client is .Some(_) { w.flush_sealed(i); return }
     let from = w.conns[i].sent
-    let n = match w.conns[i].fd {
-        .Some(fd) => std.sys.Net.send_from(fd, w.payloads[w.conns[i].which], from) catch { e => { if !(e.kind is .WouldBlock) { w.fail(i, kind_of(e, .Io)); return }; 0 } },
+    let sent: Result<u64, std.sys.IoError> = match w.conns[i].fd {
+        .Some(fd) => if w.conns[i].own.is_empty() { try std.sys.Net.send_from(fd, w.payloads[w.conns[i].which], from) } else { try std.sys.Net.send_from(fd, w.conns[i].own, from) },
         .None => return,
     }
+    let n = match sent { .Ok(count) => count, .Err(e) => { if !(e.kind is .WouldBlock) { w.fail(i, kind_of(e, .Io)); return }; 0 } }
     w.conns[i].sent = from + n
     w.stats.sent += n
-    let all = from + n == w.payloads[w.conns[i].which].len()
+    let all = from + n == w.conns[i].size
     if all && from == 0 { return }
     w.watch(i, if all { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) })
 }
@@ -489,7 +569,7 @@ priv fn Worker.handle(mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net,
         .Busy => {
             let turn = w.conns[i].turn
             if ev.readable || ev.hangup || ev.error { w.receive(i) }
-            if ev.writable && w.conns[i].turn == turn && w.conns[i].link == .Busy && (w.conns[i].sent < w.payloads[w.conns[i].which].len() || !w.conns[i].secure.out.is_empty()) { w.flush(i) }
+            if ev.writable && w.conns[i].turn == turn && w.conns[i].link == .Busy && (w.conns[i].sent < w.conns[i].size || !w.conns[i].secure.out.is_empty()) { w.flush(i) }
         },
         // The server closed a connection that waits for its next request, or sent something unasked.
         .Ready => if w.client is .Some(_) { w.receive_sealed(i) } else { w.drop_conn(i) },
@@ -595,6 +675,8 @@ priv fn Worker.lost(mut w: Worker, i: u64, kind: ErrorKind) needs { std.sys.Net 
 /// A response is complete: count it and start the next request. `ended` when the server has closed the
 /// connection, `extra` when it sent more than the response.
 priv fn Worker.complete(mut w: Worker, i: u64, ended: bool, extra: bool) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let all_sent = w.conns[i].sent == w.conns[i].size && w.conns[i].secure.out.is_empty()
+    if w.follow is .Some(_) && w.go_on(i, !ended && !extra && all_sent && !w.conns[i].reader.close && w.plan.keep_alive) { return }
     let now = std.perf.now_ns()
     let started = w.conns[i].started
     let first = if w.conns[i].first_byte == 0 { now } else { w.conns[i].first_byte }
@@ -604,8 +686,8 @@ priv fn Worker.complete(mut w: Worker, i: u64, ended: bool, extra: bool) needs {
     w.stats.latency.record(now - started)
     w.stats.first_byte.record(first - started)
     w.stats.add_status(w.conns[i].reader.status, 1)
+    if w.plan.split { w.stats.tell_apart(w.conns[i].reader.status, now - started) }
     if w.plan.rows { w.row(i, first, now, .None) }
-    let all_sent = w.conns[i].sent == w.payloads[w.conns[i].which].len() && w.conns[i].secure.out.is_empty()
     if !ended && !extra && all_sent && w.patient && (w.conns[i].reader.close || !w.plan.keep_alive) {
         w.busy -= 1
         w.conns[i].link = .Closing
@@ -679,7 +761,7 @@ priv fn Worker.expire(mut w: Worker, now: u64) needs { std.sys.Net } {
 }
 
 priv fn Worker.row(mut w: Worker, i: u64, first: u64, now: u64, error: Option<ErrorKind>) {
-    let c = Row { started: w.conns[i].started, began: w.conns[i].began, connected: w.conns[i].connected, first, now, body: w.conns[i].reader.body, status: w.conns[i].reader.status, error }
+    let c = Row { started: w.conns[i].started, began: w.conns[i].dialed, connected: w.conns[i].connected, first, now, body: w.conns[i].reader.body, status: w.conns[i].reader.status, error }
     push_row(mut w.rows, w.plan, c, w.out)
 }
 

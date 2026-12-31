@@ -83,6 +83,15 @@ test "the digests of RFC 7616" {
     assert md5.contains("response=\"8ca523f5e9506fed4657c9700eebdbec\"")
 }
 
+test "each use of a nonce has the next count" {
+    let s = new_signer(challenges("Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")[0], "u", "p", "c")
+    let first = s.sign("GET", "/")
+    let second = s.sign("GET", "/")
+    assert first.contains("nc=00000001,") && second.contains("nc=00000002,") && first != second
+    for _i in 0..299 { let _ = s.sign("GET", "/") }
+    assert s.sign("GET", "/").contains("nc=0000012e,")
+}
+
 test "a digest without qop is the one of RFC 2069" {
     let all = challenges("Basic realm=\"x\", Digest realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\"")
     assert all.len() == 1

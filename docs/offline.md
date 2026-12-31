@@ -8,7 +8,7 @@ bloodrush --offline POST :8080/users name=Ada 'address[city]=Rome'
 ```http
 POST /users HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.6.0
+User-Agent: bloodrush/0.7.0
 Accept-Encoding: gzip, deflate
 Accept: application/json, */*;q=0.5
 Connection: keep-alive

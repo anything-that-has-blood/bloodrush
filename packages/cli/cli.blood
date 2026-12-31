@@ -1,7 +1,7 @@
 /// The command line of Bloodrush: arguments become a complete `rush.core.Plan`, or a `Usage` that says what is wrong.
 namespace rush.cli
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 
 pub struct Input {
     /// Without the name of the program.
@@ -144,6 +144,8 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
             wait: s.wait,
             goal,
             proxy_headers: s.proxy_headers.clone(),
+            max_redirects: if s.follow { s.max_redirects } else { 0 },
+            split: s.breakdown,
             family: s.family,
             unit: s.unit.clone(),
             frames: s.frames,

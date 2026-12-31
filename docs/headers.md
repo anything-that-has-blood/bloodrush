@@ -8,7 +8,7 @@ bloodrush :8080/users Accept-Language:fr X-Request-Id:42
 ```http
 GET /users HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.6.0
+User-Agent: bloodrush/0.7.0
 Accept-Encoding: gzip, deflate
 Accept: */*
 Connection: keep-alive

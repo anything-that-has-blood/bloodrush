@@ -41,7 +41,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
-            rush.core.Header { name: "User-Agent", value: "bloodrush/0.6.0" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.7.0" },
             rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },
@@ -468,7 +468,7 @@ test "options that are not there" {
         assert refused(["load", "-H", "a: b", "example.org"]) == "-H is not supported by Bloodrush; write headers after the URL, as Name:value"
         assert refused(["load", "--urls-from-file", "x"]) == "--urls-from-file cannot read x: No such file or directory"
         assert refused(["-n", "5", "example.org"]) == "-n is an option of `bloodrush load`"
-        assert refused(["load", "--follow", "example.org"]) == "--follow works only for a single request, not with `bloodrush load`"
+        assert refused(["load", "--check-status", "example.org"]) == "--check-status works only for a single request, not with `bloodrush load`"
         assert refused(["example.org", "--print"]) == "--print needs a value"
         assert refused(["--print", "--json", "example.org"]) == "--print needs a value"
         assert refused(["--json=1", "example.org"]) == "--json takes no value"
@@ -554,9 +554,15 @@ test "no message repeats a password" {
     }
 }
 
-test "digest is no option of load" {
+test "load: digest, redirects and the breakdown" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        assert !help_load().contains("digest")
+        let l = load(["load", "-A", "digest", "-a", "u:p", "h/"])?
+        assert l.auth == .Digest { user: "u", password: "p" } && l.max_redirects == 0 && !l.split
+        assert load(["load", "--follow", "--stats-success-breakdown", "h/"])?.max_redirects == 30
+        assert load(["load", "--follow", "--max-redirects=2", "h/"])?.max_redirects == 2
+        assert refused(["load", "-r", "2", "h/"]).contains("--follow")
+        // In oha, -F is a form.
+        assert refused(["load", "-F", "a=b", "h/"]).contains("--multipart")
     }
 }
 

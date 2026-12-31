@@ -40,9 +40,10 @@ test "a proxy gets the whole address" {
 }
 
 test "what load can't do is refused before anything is sent" {
-    let digest = sample(.Text)
-    digest.auth = .Digest { user: "a", password: "b" }
-    assert (try check_plan(digest)) is .Err(_)
+    let moved = sample(.Text)
+    moved.transport.http2 = true
+    moved.max_redirects = 1
+    assert (try check_plan(moved)) is .Err(_)
     let none = sample(.Text)
     none.connections = 0
     assert (try check_plan(none)) is .Err(_)
@@ -61,7 +62,7 @@ test "what load can't do is refused before anything is sent" {
 test "bursts and rates say when a request is due" {
     let p = Plan {
         start: 100, deadline: NEVER, requests: NEVER, rate: 0, burst: .Some(rush.core.Burst { size: 3, delay: 50 }), wait: false, streams: 0, correct_latency: false, keep_alive: true,
-        timeout: 0, connect_timeout: 0, bodyless: false, dns: 0, rows: false, parts: 0, index: 0, threads: 1, connections: 1,
+        timeout: 0, connect_timeout: 0, bodyless: false, split: false, dns: 0, rows: false, parts: 0, index: 0, threads: 1, connections: 1,
     }
     assert [p.due(k) ?? 0 for k in 0u64..7] == [100, 100, 100, 150, 150, 150, 200]
     p.burst = .None

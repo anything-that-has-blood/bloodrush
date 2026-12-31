@@ -38,7 +38,7 @@ fn refuse_old(p: Peer) -> Next needs { std.sys.Net } {
     .Close
 }
 
-fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Next needs { std.sys.Clock, std.sys.Net } {
+fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Next needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let n = match p.fd {
         .Some(fd) => std.sys.Net.recv_upto(fd, mut p.rx, 65536) catch { e => return if e.kind is .WouldBlock { Next.Keep } else { Next.Close } },
         .None => return .Keep,
@@ -79,14 +79,14 @@ fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.
             "/until-close" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close },
             "/cut" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close; notify = false },
             // Asks for new keys twice after the response and closes with the first answer unread, which resets the connection.
+            // That answer also says that the response was read, which the reset would throw away.
             "/rekey" => {
                 seal(mut session, replies.ok.view_of(), mut tx)
-                for _i in 0..2 {
-                    let _ = send_all(p, tx)
-                    std.sys.Clock.sleep(std.time.millis(1))
-                    tx.clear()
-                    let _ = session.update_keys(.Requested, mut tx)
-                }
+                let _ = session.update_keys(.Requested, mut tx)
+                let _ = send_all(p, tx)
+                tx.clear()
+                wait_for_answer(p)
+                let _ = session.update_keys(.Requested, mut tx)
                 next = .Close
                 notify = false
             },
@@ -102,6 +102,17 @@ fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.
 priv fn seal(mut s: tls.Session, bytes: [u8], mut tx: std.bytes.Bytes) {
     tx.reserve(tls.sealed_len(bytes.len))
     let _ = s.seal(bytes, mut tx)
+}
+
+/// Returns once the client has sent something, and leaves it unread.
+priv fn wait_for_answer(p: Peer) needs { std.sys.Poll } {
+    let .Some(fd) = p.fd else { return }
+    let poll = std.sys.Poll.open() catch { _ => return }
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, .of(.Readable))) is .Ok(_) {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000)) ?? 0
+    }
+    std.sys.Poll.close(mut poll) ?? ()
 }
 
 priv fn send_all(p: Peer, tx: std.bytes.Bytes) -> Next needs { std.sys.Net } {

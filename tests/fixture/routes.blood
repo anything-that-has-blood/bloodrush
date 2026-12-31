@@ -350,7 +350,7 @@ priv fn digest(s: Seen, user: str, password: str) -> Reply {
     let a2 = hash(sha, "${s.method}:${s.target}")
     let want = if with_qop { hash(sha, "$a1:$NONCE:${field_of(field, "nc")}:${field_of(field, "cnonce")}:auth:$a2") } else { hash(sha, "$a1:$NONCE:$a2") }
     let right = field_of(field, "username") == user && field_of(field, "uri") == s.target && field_of(field, "opaque") == "5ccc069c" && field_of(field, "response") == want
-    let complete = !with_qop || (field_of(field, "qop") == "auth" && field_of(field, "nc") == "00000001" && !field_of(field, "cnonce").is_empty())
+    let complete = !with_qop || (field_of(field, "qop") == "auth" && field_of(field, "nc").len() == 8 && field_of(field, "nc") != "00000000" && !field_of(field, "cnonce").is_empty())
     if right && complete { json(200, "{\"authenticated\":true}") } else { refused }
 }
 

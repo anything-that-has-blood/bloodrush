@@ -49,6 +49,8 @@ bloodrush -A digest -a ada:secret :8080/account
 
 Bloodrush first sends the request without credentials. The server refuses it with `401` and a random value, and Bloodrush repeats the request with a hash of that value and the password. `-v` shows both requests. MD5 and SHA-256 are supported; `qop=auth-int`, which also signs the body, is not.
 
+In a [load test](first-load-test), each connection asks once and then signs its requests with the same random value. The refused request does not count as a response, and its time is part of the latency.
+
 ## Passwords from .netrc
 
 If a request has no credentials, Bloodrush looks for the host in `~/.netrc`:

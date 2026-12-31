@@ -10,7 +10,7 @@ bloodrush load -z 30s -c 100 -q 500 --latency-correction :8080/users
 - `-n`, `-c`, `-z`, `-q` and `-t`, with the same defaults
 - `--burst-delay`, `--burst-rate`, `-w`, `--urls-from-file` and `-Z`
 - `--rand-regex-url`, `--max-repeat` and `--dump-urls`
-- `--proxy-header`
+- `--proxy-header` and `--stats-success-breakdown`
 - `--http2` with `-p`, `--unix-socket`, `--connect-to`, `--ipv4` and `--ipv6`
 - `--latency-correction`, `--disable-keepalive`, `--connect-timeout` and `--worker-threads`
 - `--output-format` with `text`, `json`, `csv` and `quiet`, and `-o`
@@ -31,6 +31,7 @@ Options that describe the request are replaced by a method, [headers and data](r
 | `-F name=value` | `--multipart` and `name=value` |
 | `--host NAME` | `Host:NAME` |
 | `-x URL` | `--proxy=http:URL` |
+| `-r 5` | `--follow --max-redirects=5` |
 
 These two commands send the same request:
 
@@ -52,6 +53,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 - The URLs of `--urls-from-file` must have the same scheme, host and port. They and the lines of `-Z` are sent in turn; oha picks them at random.
 - `--rand-regex-url` makes up to 10,000 URLs before the test, which take turns. oha makes one for each request.
 - `-w` waits until every running request has ended. `-t` limits how long that takes.
+- Redirects are counted. `--follow` follows them on the same server, and `--max-redirects=N` stands for `--redirect N`. oha follows up to 10 by default.
 - `load` must be the first argument.
 - By default, Bloodrush uses at most 3 threads, or 6 for `https://`. oha uses one for each physical core.
 
@@ -59,8 +61,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 
 - `--insecure`: certificates are always verified. `--verify=PATH` replaces `--cacert`, and trusts only that file.
 - TLS 1.2, HTTP/3 and client certificates
-- `--redirect`: redirects are counted, not followed
 - `--proxy-http2`: HTTP/2 to the proxy itself. HTTP/2 to the server works through a proxy.
-- AWS signatures, `--db-url`, `--stats-success-breakdown` and `--no-pre-lookup`
+- AWS signatures, `--db-url` and `--no-pre-lookup`
 
 An option that is not available is refused with a message, never ignored.

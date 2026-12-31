@@ -24,6 +24,19 @@ bloodrush load --output-format json -n 1000 :8080/users
 
 The parts `responseTimeHistogram`, `latencyPercentiles`, `details`, `statusCodeDistribution` and `errorDistribution` follow. The names of the fields and their structure follow those of oha, so that scripts for its JSON output can be used. Times are in seconds and sizes in bytes. A value that does not exist, such as a latency without any response, is `null`.
 
+## Successful responses
+
+A server often refuses a request faster than it answers one, which makes the latencies look better than they are. `--stats-success-breakdown` adds them separately:
+
+```sh
+bloodrush load --output-format json --stats-success-breakdown -n 1000 :8080/users
+```
+
+| Field | Responses |
+|---|---|
+| `responseTimeHistogramSuccessful`, `latencyPercentilesSuccessful` | Status `200` to `299` |
+| `responseTimeHistogramNotSuccessful`, `latencyPercentilesNotSuccessful` | Every other status |
+
 ## Check a threshold
 
 This fails if one request in a hundred takes longer than 100 ms:

@@ -10,7 +10,7 @@ priv const REFUSED_STREAM: u32 = 7
 
 /// A request that runs. `id` is its stream, or 0 while it waits for one.
 @derive(Copy)
-priv struct Flight { id: u32 = 0, which: u64, started: u64, began: u64, first_byte: u64 = 0, status: u16 = 0, body: u64 = 0, moves: u32 = 0 }
+priv struct Flight { id: u32 = 0, which: u64, started: u64, began: u64, first_byte: u64 = 0, status: u16 = 0, body: u64 = 0, moves: u32 = 0, answered: bool = false, again: bool = false }
 
 priv linear struct Pipe {
     fd: Option<std.os.Fd>,
@@ -33,6 +33,7 @@ priv linear struct Pipe {
     gone: u64,
     writes: bool,
     flights: Vec<Flight>,
+    signer: Option<rush.client.Signer>,
     /// It is in `Mux.dirty`.
     dirty: bool,
 }
@@ -42,6 +43,7 @@ priv linear struct Mux {
     address: Address,
     tunnel: Option<rush.client.Tunnel>,
     calls: Vec<Call>,
+    follow: Option<Follow>,
     config: http.H2Config,
     control: std.sync.Shared<Control>,
     out: std.sync.Sink<Message>,
@@ -65,7 +67,7 @@ priv linear struct Mux {
 
 /// Runs the thread's share of the load and sends `Message.End`.
 fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let Job { plan, address, tunnel, calls, control, out, client, .. } = move job
+    let Job { plan, address, tunnel, calls, follow, control, out, client, .. } = move job
     let poll = std.sys.Poll.open() catch { e => {
         let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
         std.sync.Shared.release(move control)
@@ -84,7 +86,7 @@ fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.s
         connection_window: WINDOW_BYTES,
     }
     let m = Mux {
-        plan, address: move address, tunnel: move tunnel, calls: move calls, config, control: move control, out: move out, poll: move poll,
+        plan, address: move address, tunnel: move tunnel, calls: move calls, follow: move follow, config, control: move control, out: move out, poll: move poll,
         pipes: Vec.with_capacity<Pipe>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections * plan.streams + 1), busy: 0, dirty: [],
         rx: std.bytes.Bytes.with_capacity(if client is .Some(_) { RX_BYTES + RECORD_BYTES } else { 0 }), client: move client,
         plain: std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
@@ -93,7 +95,7 @@ fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.s
     for _i in 0..plan.connections {
         m.pipes.push_linear(Pipe {
             fd: .None, link: .Down, turn: 0, stage: .Open, failures: 0, dialed: 0, connected: 0, due: NEVER, secure: Secure.new(), conn: [],
-            rest: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), gone: 0, writes: false, flights: [], dirty: false,
+            rest: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), gone: 0, writes: false, flights: [], signer: .None, dirty: false,
         })
     }
     for _k in 0..plan.streams { for i in 0..plan.connections { m.free.push_back(i) } }
@@ -204,7 +206,13 @@ priv fn Mux.open_waiting(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
 
 /// The new stream, or 0 when there can't be one now.
 priv fn Pipe.open(mut p: Pipe, call: Call) -> u32 {
-    let id = p.conn[0].open_stream(call.fields.clone(), call.body.is_empty(), mut p.tx) catch { _ => return 0 }
+    let fields = call.fields.clone()
+    let signer = std.mem.replace(mut p.signer, .None)
+    if move signer is .Some(s) {
+        fields.push(http.H2Field { name: std.bytes.of_str("authorization"), value: std.bytes.of_str(s.sign(call.method, call.target)) })
+        p.signer = .Some(move s)
+    }
+    let id = p.conn[0].open_stream(move fields, call.body.is_empty(), mut p.tx) catch { _ => return 0 }
     if call.body.len() > 0 { p.conn[0].send_data(id, call.body, true, mut p.tx) catch { _ => { p.conn[0].cancel(id, mut p.tx); return 0 } } }
     id
 }
@@ -407,7 +415,7 @@ priv fn Mux.receive(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.s
 }
 
 /// Runs the state machine over `plain`. False when the connection failed.
-priv fn Mux.take_frames(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
+priv fn Mux.take_frames(mut m: Mux, i: u64) -> bool needs { std.sys.Net, std.sys.Random } {
     let at: u64 = 0
     m.mark(i)
     while at < m.plain.len() {
@@ -420,6 +428,10 @@ priv fn Mux.take_frames(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
                 for h in headers { if h.named(":status") { for d in h.value { if d >= '0' && d <= '9' && status < 1000 { status = status * 10 + (d - '0').to_u16() } } } }
                 m.pipes[i].flights[k].status = status
                 m.pipes[i].flights[k].first_byte = std.perf.now_ns()
+                if status == 401 && !m.pipes[i].flights[k].answered && m.follow is .Some(f) {
+                    let notes = [rush.core.Header { name: "WWW-Authenticate", value: std.text.from_utf8_lossy(h.value) } for h in headers if h.named("www-authenticate")]
+                    if f.signer(notes) is .Some(s) { m.pipes[i].signer = .Some(s); m.pipes[i].flights[k].again = true }
+                }
                 if status < 100 || status > 999 { m.give_up(i, k, .Protocol) } else if end_stream { m.complete(i, k) }
             },
             .Some(.Data { stream, bytes, end_stream }) => {
@@ -465,6 +477,14 @@ priv fn Mux.take(mut m: Mux, i: u64, k: u64) -> Flight {
 
 /// A response is complete: count it and start the next request.
 priv fn Mux.complete(mut m: Mux, i: u64, k: u64) {
+    if m.pipes[i].flights[k].again {
+        // The same request once more, now with the answer to the challenge.
+        m.stats.bytes += m.pipes[i].flights[k].body
+        let f = m.pipes[i].flights[k]
+        m.pipes[i].flights[k] = Flight { which: f.which, started: f.started, began: f.began, answered: true }
+        m.mark(i)
+        return
+    }
     let f = m.take(i, k)
     let now = std.perf.now_ns()
     m.stats.completed += 1
@@ -472,6 +492,7 @@ priv fn Mux.complete(mut m: Mux, i: u64, k: u64) {
     m.stats.latency.record(now - f.started)
     m.stats.first_byte.record(f.first_byte - f.started)
     m.stats.add_status(f.status, 1)
+    if m.plan.split { m.stats.tell_apart(f.status, now - f.started) }
     if m.plan.rows { m.row(i, f, f.first_byte, now, .None) }
     if !m.plan.is_paced() && now < m.plan.deadline && !m.finished {
         match m.pace.grant(m.plan, m.control, now) {

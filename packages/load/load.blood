@@ -16,6 +16,7 @@ pub fn run(load: rush.core.Load) -> Stats
     let trust: Option<Trust> = if load.request.url.scheme == .Https { .Some(load_trust(load)?) } else { .None }
     defer { if move trust is .Some(t) { t.free() } }
     let address = find_server(load, names, port, tunnel, trust)?
+    let follow = follow_of(load)
     let connections = load.connections.to_u64()
     let threads = std.num.clamp(if load.threads == 0 { usual_threads(connections * load.streams.to_u64(), trust is .Some(_) || load.transport.http2) } else { load.threads.to_u64() }, 1u64, connections)
     let rows: Option<std.os.Fd> = if load.report == .Csv { open_rows(load.file)? } else { .None }
@@ -35,14 +36,14 @@ pub fn run(load: rush.core.Load) -> Stats
         requests: if load.amount is .Requests(n) { n } else { NEVER },
         rate: load.rate, burst: load.burst, wait: load.wait, streams: if load.transport.http2 { load.streams.to_u64() } else { 0 }, correct_latency: load.correct_latency, keep_alive: load.keep_alive,
         timeout: load.transport.timeout, connect_timeout: load.transport.connect_timeout,
-        bodyless: load.request.method == "HEAD", dns, rows: load.report == .Csv, parts: if show { parts } else { 0 },
+        bodyless: load.request.method == "HEAD", split: load.split, dns, rows: load.report == .Csv, parts: if show { parts } else { 0 },
         index: 0, threads, connections: 0,
     }
     let trouble: Option<rush.core.NetError> = .None
     let handles = Vec.new_linear<std.sys.Thread<()>>()
     for index in 0..threads {
         let share = Plan { index, connections: connections / threads + (if index < connections % threads { 1 } else { 0 }), ..plan }
-        let job = Job { plan: share, address: address.clone(), tunnel: tunnel.clone(), payloads: payloads.clone(), calls: calls.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
+        let job = Job { plan: share, address: address.clone(), tunnel: tunnel.clone(), payloads: payloads.clone(), follow: follow.clone(), calls: calls.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
         match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => run_thread(move j) }) {
             .Ok(t) => handles.push_linear(move t),
             .Err(e) => {

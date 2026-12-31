@@ -104,3 +104,26 @@ test "random bytes and random splits never trap" (seed: u64, mut t: std.Tape) {
         let _ = read(text, t.pick(9) + 1)
     }
 }
+
+test "what a redirect or a challenge needs is kept, whatever the pieces" {
+    let head = "HTTP/1.1 401 No\r\nLocation: /x\r\nwww-authenticate: Basic\r\nWWW-Authenticate: Digest a\r\nContent-Length: 0\r\n\r\n"
+    for step in [1u64, 5, 1_000] {
+        for (text, want) in [(head.clone(), "Basic|Digest a|"), (head.replace("401 No", "302 Go"), "/x|"), (head.replace("401 No", "200 OK"), "")] {
+            let r = Reader.new(false)
+            r.noting = true
+            let input = std.bytes.of_str(text)
+            let from: u64 = 0
+            while from < input.len() {
+                let to = std.num.min(from + step, input.len())
+                let at: u64 = 0
+                let _ = r.feed(input.view_of()[from..to], mut at)
+                from = to
+            }
+            let got = ""
+            for n in r.notes { got.push("${n.value}|") }
+            assert got == want
+            r.reset()
+            assert r.notes.is_empty()
+        }
+    }
+}
