@@ -231,14 +231,14 @@ priv fn answer(code: u8, stdout: str, stderr: str) -> std.sys.Output {
 
 test "keychain commands" {
     let hex = std.enc.hex_str([0xABu8; 32])
-    let find = find_command(true)
+    let find = find_command("ac", true)
     assert find.program == "/usr/bin/security"
-    assert find.args == ["find-generic-password", "-a", "vault", "-s", "bloodrush", "-w"]
-    assert store_command(true).args == ["-i"]
-    assert store_input(hex, true) == "add-generic-password -a vault -s bloodrush -w $hex\n"
-    assert find_command(false).args == ["lookup", "service", "bloodrush", "account", "vault"]
-    assert store_command(false).args == ["store", "--label=Bloodrush vault", "service", "bloodrush", "account", "vault"]
-    assert store_input(hex, false) == hex
+    assert find.args == ["find-generic-password", "-a", "ac", "-s", "bloodrush", "-w"]
+    assert store_command("ac", true).args == ["-i"]
+    assert store_input("ac", hex, true) == "add-generic-password -a ac -s bloodrush -w $hex\n"
+    assert find_command("ac", false).args == ["lookup", "service", "bloodrush", "account", "ac"]
+    assert store_command("ac", false).args == ["store", "--label=Bloodrush vault", "service", "bloodrush", "account", "ac"]
+    assert store_input("ac", hex, false) == hex
 }
 
 test "keychain answers" {
@@ -248,12 +248,49 @@ test "keychain answers" {
     assert read_answer(answer(0, hex, ""), false)? == Option.Some(key)
     assert read_answer(answer(44, "", "The specified item could not be found in the keychain."), true)? is .None
     assert read_answer(answer(1, "", ""), false)? is .None
-    assert read_answer(answer(1, "", "Cannot autolaunch D-Bus without X11"), false)? is .None
+    // Everything else is a failure, never "no key": a new key would be made for it.
+    for (code, stderr, macos) in [(1u8, "Cannot autolaunch D-Bus without X11", false), (2, "", false), (44, "", false), (1, "", true), (0, "", true), (0, "", false)] {
+        assert try { let _ = read_answer(answer(code, "", stderr), macos)?; false } catch { VaultError.Key { .. } => true, _ => false }
+    }
+    let killed = std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "" }
+    assert try { let _ = read_answer(killed, false)?; false } catch { VaultError.Key { .. } => true, _ => false }
     let refused = try { let _ = read_answer(answer(36, "", "security: User interaction is not allowed.\n"), true)?; "" } catch { e => message(e) }
     assert refused.starts_with("the key of the vault: the keychain refused: security: User interaction is not allowed. ")
     let wrong = try { let _ = read_answer(answer(0, "my password\n", ""), true)?; "" } catch { e => message(e) }
     assert wrong.contains("does not hold a key") && !wrong.contains("my password")
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODRUSH_VAULT_KEY", "keychain")])?) } {
-        assert try { let _ = wants_file()?; false } catch { VaultError.Key { .. } => true, _ => false }
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODRUSH_VAULT_KEY", "keychain")])?) } {
+        assert try { let _ = uses_file()?; false } catch { VaultError.Key { .. } => true, _ => false }
+    }
+}
+
+test "each configuration directory has its own entry in the keychain" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let names = ["a", "b", "with space", "quote\"s'", "back\\slash", "é"]
+        let seen: Vec<str> = []
+        for name in names {
+            let dir = t.join(name)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let id = account(dir)?
+            assert id.len() == 64 && std.enc.hex_decode_vec(id)?.len() == 32
+            assert !seen.contains(id)
+            seen.push(id)
+        }
+        // Other ways to write the same directory.
+        std.sys.Fs.symlink(t.join("a")?, t.join("link")?)?
+        assert account(t.join("link")?)? == seen[0]
+        assert account("${t.path()}/b/../a/")? == seen[0]
+    }
+}
+
+test "a relative directory is refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(vars("some/config")?) } {
+            let s = in_project("/a", .None)
+            assert trouble(s) == "some/config: BLOODRUSH_CONFIG_DIR must be an absolute path to use the vault"
+            assert try { set(s, "password", "one")?; false } catch { VaultError.Io { .. } => true, _ => false }
+            assert !std.sys.Fs.exists("some")?
+        }
     }
 }
