@@ -10,11 +10,13 @@ bloodrush --proxy=http:http://localhost:3128 http://example.com
 bloodrush --proxy=https:http://localhost:3128 https://example.com
 ```
 
+`all:` in front of the address, or the address alone, is for both. The proxy itself is reached over plain HTTP.
+
 For HTTPS, Bloodrush opens a tunnel with `CONNECT`, so the proxy sees the host name and not the content.
 
 ## Unix sockets
 
-`--unix-socket` connects to a socket file. The URL still supplies the path and the `Host` header.
+`--unix-socket` connects to a socket file. The URL still supplies the path and the `Host` header. It cannot be combined with `--proxy`.
 
 ```sh
 bloodrush --unix-socket=/var/run/docker.sock \

@@ -10,7 +10,7 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 | Option | Meaning |
 |---|---|
 | `-n N` | Number of requests. Defaults to `200`. Accepts `k` and `m`, such as `10k`. |
-| `-z TIME` | Runs for a time instead of a number of requests |
+| `-z TIME` | Runs for a time. Cannot be combined with `-n`. |
 | `-c N` | Number of connections. Defaults to `50`. |
 | `-q N` | Requests per second for the whole test. No limit by default. |
 | `--latency-correction` | Measures from the time a request was due. Needs `-q`. |
@@ -31,7 +31,7 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 |---|---|
 | `--timeout=TIME`, `-t` | Limits each request. No limit by default. |
 | `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
-| `--proxy=SCHEME:URL` | Uses a proxy for `http` or `https` URLs |
+| `--proxy=SCHEME:URL` | Uses a proxy for `http`, `https` or `all` URLs |
 | `--unix-socket=PATH` | Connects to a unix socket |
 | `--http2` | Uses HTTP/2 |
 | `--verify=VALUE` | `yes`, `no` or the path of a CA file |
@@ -48,7 +48,7 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 | `--multipart` | Sends fields as `multipart/form-data` |
 | `--boundary=TEXT` | Sets the multipart boundary |
 | `--raw=TEXT` | Sends the text as the body |
-| `--compress`, `-x` | Compresses the body with deflate |
+| `--compress`, `-x` | Compresses the body with deflate; twice to do so even if it gets larger |
 | `--chunked` | Sends the body with chunked transfer encoding |
 | `--auth=USER:PASSWORD`, `-a` | The credentials, or the token with `bearer` |
 | `--auth-type=TYPE`, `-A` | `basic` or `bearer` |

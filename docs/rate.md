@@ -11,7 +11,7 @@ bloodrush load -n 5000 :8080/users
 
 ## Duration
 
-`-z` takes a number with a unit, such as `500ms`, `30s` or `5m`, and replaces `-n`. Requests that are still running at the end are aborted and counted separately.
+`-z` takes a number with a unit, such as `500ms`, `30s` or `5m`, and cannot be combined with `-n`. Requests that are still running at the end are aborted and counted separately.
 
 ```sh
 bloodrush load -z 2m :8080/users

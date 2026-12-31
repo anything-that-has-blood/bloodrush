@@ -89,13 +89,13 @@ bloodrush POST :8080/items 'a\[b\]=1' 'years[\2024]=yes'
 }
 ```
 
-## Errors in a path
+## Errors and limits
 
-A path that is not valid, or that uses an array as an object, is reported with its position, and no request is sent.
+A path that is not valid, or that uses an array as an object, is reported with its position, and no request is sent. The highest index of an array is 999,999, and paths can be nested 100 levels deep.
 
 ## Raw bodies
 
-Three ways send a body as it is, without items. `Content-Type` is still `application/json` unless you set another one.
+A body can also come from `--raw`, a file or standard input. `Content-Type` is `application/json` unless you set another one, and for a file it follows the extension.
 
 ```sh
 bloodrush POST :8080/users --raw '{"name": "Ada"}'

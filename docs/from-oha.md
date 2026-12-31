@@ -42,6 +42,11 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 
 > `-A` and `-x` exist in both tools with different meanings. In Bloodrush, `-A` is the authentication type and `-x` compresses the body.
 
+## Different
+
+- `-n` and `-z` cannot be combined. In oha, `-z` overrides `-n`.
+- `load` must be the first argument.
+
 ## Not available
 
 - `-p`, several requests at a time on one HTTP/2 connection

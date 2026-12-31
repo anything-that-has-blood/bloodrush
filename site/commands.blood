@@ -23,6 +23,24 @@ pub fn commands(page: str) -> Vec<Vec<str>> {
     out
 }
 
+/// What the parser of Bloodrush says against a command, or nothing. The files that it names count as there.
+pub fn refusal(args: Vec<str>) -> Option<str> {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Every file that a command can name in the documentation is valid JSON, which is also valid text.
+        for arg in args {
+            let at = arg.find("@") ?? continue
+            let path = std.text.split_once("${arg[at + 1..]};", ";") ?? continue
+            if path.before.contains("/") || path.before.is_empty() { continue }
+            std.sys.write_text(path.before, "{}") catch { std.sys.IoError { kind, .. } => return .Some("${path.before}: ${kind.message()}") }
+        }
+        let read = try { let _ = rush.cli.parse(rush.cli.Input { args: args.clone() })? }
+        match read {
+            .Ok(_) => .None
+            .Err(e) => .Some(rush.cli.describe(e))
+        }
+    }
+}
+
 /// `NAME=value` before a command sets a variable of its environment.
 priv fn is_assignment(word: str) -> bool {
     let pair = std.text.split_once(word, "=") ?? return false
@@ -100,4 +118,10 @@ test "words, quotes and pipes" {
 test "commands come from sh blocks only" {
     let page = "`bloodrush no`\n\n```sh\n# bloodrush no\nbloodrush :/a \\\n  b=1\nTOKEN=x bloodrush :/c 'x=1\n2'\nif bloodrush --check-status :/d; then echo ok; fi\ncurl x\n```\n\n```text\nbloodrush no\n```\n"
     assert commands(page) == [[":/a", "b=1"].to_vec(), [":/c", "x=1\n2"].to_vec(), ["--check-status", ":/d"].to_vec()]
+}
+
+test "commands go through the real parser" {
+    assert refusal(["POST", ":/x", "a=@notes.txt", "b:=@b.json"]) is .None
+    assert refusal(["load", "-n", "10", ":/x"]) is .None
+    assert refusal(["--nope", ":/x"]) == .Some("unknown option --nope")
 }

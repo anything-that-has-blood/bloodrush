@@ -5,7 +5,7 @@ lead: `--download` saves the response body to a file and shows the progress on s
 bloodrush --download https://example.com/archive.tar.gz
 ```
 
-`-d` is the short form.
+`-d` is the short form. A download follows redirects, and fails with the [exit status](scripting) of an error response.
 
 ## File name
 

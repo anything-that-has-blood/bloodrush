@@ -21,7 +21,7 @@ fi
 
 ## Standard input
 
-If standard input is not a terminal, Bloodrush reads it as the body of the request. In a cron job, a container or a loop, nothing may ever arrive there. Add `--ignore-stdin` in scripts, so that the program does not wait for it.
+If standard input is not a terminal, Bloodrush reads it as the body of the request. In a cron job, a container or a loop, nothing may ever arrive there. Add `--ignore-stdin` in scripts, so that the program does not wait for it. Empty input counts as no body.
 
 ```sh
 bloodrush --ignore-stdin POST :8080/jobs name=cleanup

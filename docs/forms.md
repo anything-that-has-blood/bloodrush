@@ -9,7 +9,7 @@ lead: `--form` sends fields as an HTML form does, and uploads files with `multip
 bloodrush --form POST :8080/login user=ada password=secret
 ```
 
-`:=` accepts strings, numbers and booleans in a form. Objects and arrays have no form encoding and are refused.
+`:=` accepts strings, numbers and booleans in a form, and also with `--multipart`. `null`, objects and arrays have no form encoding and are refused.
 
 ## Upload files
 
@@ -42,7 +42,7 @@ bloodrush --multipart --boundary=part POST :8080/messages subject=Hello
 
 ## Compress the body
 
-`--compress`, or `-x`, compresses the body with deflate and sets `Content-Encoding`. It is skipped if the result would be larger; give the option twice to compress anyway.
+`--compress`, or `-x`, compresses the body with deflate and sets `Content-Encoding`. It is skipped if the result would be larger; give the option twice to compress anyway. It cannot be combined with file uploads, `--multipart` or `--chunked`.
 
 ```sh
 bloodrush --compress POST :8080/import @export.json

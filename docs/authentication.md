@@ -9,10 +9,10 @@ bloodrush --auth ada:secret :8080/account
 
 ## Basic
 
-Basic is the default. If you leave out the password, Bloodrush asks for it on the terminal without showing it, so that it does not end up in the history of your shell.
+Basic is the default. The first colon separates the user name from the password. A user name without a colon is an error, and `ada:` sends an empty password.
 
 ```sh
-bloodrush -a ada :8080/account
+bloodrush --auth=ada: :8080/account
 ```
 
 ## Digest
@@ -39,4 +39,4 @@ A user name and password in the URL are sent as Basic credentials. `--auth` take
 bloodrush http://ada:secret@localhost:8080/account
 ```
 
-> Arguments are visible to other processes of the same machine while the program runs. In shared environments, let Bloodrush ask for the password.
+> Bloodrush does not ask for a password. Arguments are visible to other processes of the same machine and stay in the history of the shell, so take a password from an environment variable instead of typing it.

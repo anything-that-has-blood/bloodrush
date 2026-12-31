@@ -35,7 +35,7 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--headers`, `-h` | Prints only the response headers |
 | `--body`, `-b` | Prints only the response body |
 | `--meta`, `-m` | Prints only the metadata of the response |
-| `--verbose`, `-v` | Prints the request and the response; twice for the metadata too |
+| `--verbose`, `-v` | Same as `--all --print=HBhb`; twice for the metadata too |
 | `--all` | Prints every response of a redirect chain |
 | `--pretty=WHAT` | `all`, `colors`, `format` or `none` |
 | `--stream`, `-S` | Prints the body while it arrives |
@@ -50,7 +50,7 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 |---|---|
 | `--timeout=TIME` | Limits the request. No limit by default. |
 | `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
-| `--proxy=SCHEME:URL` | Uses a proxy for `http` or `https` URLs |
+| `--proxy=SCHEME:URL` | Uses a proxy for `http`, `https` or `all` URLs |
 | `--unix-socket=PATH` | Connects to a unix socket |
 | `--http2` | Uses HTTP/2 |
 | `--verify=VALUE` | `yes`, `no` or the path of a CA file |

@@ -22,6 +22,9 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 | `--style` selects a color theme | Uses the 16 colors of your terminal |
 | Reads `.netrc` | Never reads it |
 | `--timeout` in seconds | Seconds, or a unit such as `500ms` |
+| `--auth ada` asks for the password | `--auth ada` is an error; write `ada:PASSWORD` |
+| Empty standard input is a body, so the method is `POST` | Empty standard input is no body |
+| `--multipart` leaves out `:=` items | Sends them as text |
 | TLS 1.2 and 1.3 | TLS 1.3 only |
 | Configuration in `~/.config/httpie` | Configuration in `~/.config/bloodrush` |
 
