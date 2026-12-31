@@ -4,14 +4,15 @@ namespace bloodrush
 /// `line` is the status or the rate, and the time.
 priv struct Outcome { line: str = "", wrong: Vec<str> = [], interrupted: bool = false }
 
-fn test_saved(names: [str], env: Option<str>, with_load: bool, refresh: bool) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn test_saved(names: [str], env: Option<str>, vars: [(str, str)], with_load: bool, refresh: bool) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let work = open_work(env, refresh)?
     let chosen = choose(work.project.list(), names, with_load)?
     // A wrong name is a mistake of the command line and no failed test.
     for name in names {
         if (try work.project.secrets(name, work.env)) is .Err(e) && e is .Unknown { .. } { fail .Project(e.clone()) }
     }
-    if chosen.is_empty() { fail refuse("nothing to test: ${work.project.path} has no request with [request.NAME.expect]${if with_load { "" } else { "; load tests need --load" }}") }
+    if chosen.is_empty() { fail refuse("nothing to test: ${work.project.path} has no request with [request.NAME.expect] or [request.NAME.capture]${if with_load { "" } else { "; load tests need --load" }}") }
+    work.project.give(vars, chosen) catch { e => fail .Project(e) }
     let width = 0u64
     for name in chosen { width = std.num.max(width, name.len()) }
     let color = std.sys.Stdio.is_tty(1) && !is_no_color()
@@ -20,7 +21,10 @@ fn test_saved(names: [str], env: Option<str>, with_load: bool, refresh: bool) ->
         let known: Vec<str> = []
         let outcome = try_test(mut work, name, mut known) catch { f => Outcome { wrong: [failure_text(f)] } }
         if outcome.interrupted { return 130 }
-        if !outcome.wrong.is_empty() { failed += 1 }
+        if !outcome.wrong.is_empty() {
+            failed += 1
+            work.project.capture_nothing(name) catch { e => fail .Project(e) }
+        }
         outcome.wrong = [rush.project.redact(reason, known) for reason in outcome.wrong]
         print(report_line(name, width, outcome, color))?
     }
@@ -30,9 +34,9 @@ fn test_saved(names: [str], env: Option<str>, with_load: bool, refresh: bool) ->
 
 /// The names in the order of the command line, else of the file.
 fn choose(listed: [rush.project.Listed], names: [str], with_load: bool) -> Vec<str> fails { Failure } {
-    if names.is_empty() { return [l.name.clone() for l in listed if l.has_expect && (with_load || l.kind == .Request)] }
+    if names.is_empty() { return [l.name.clone() for l in listed if l.is_test && (with_load || l.kind == .Request)] }
     for l in listed {
-        if !l.has_expect && names.any({ n => n == l.name }) {
+        if !l.is_test && names.any({ n => n == l.name }) {
             fail refuse("${l.name} expects nothing; add [${if l.kind == .Load { "load" } else { "request" }}.${l.name}.expect]")
         }
     }
@@ -56,27 +60,65 @@ fn report_line(name: str, width: u64, o: Outcome, color: bool) -> str {
 /// A server that never answers must not stop a job for ever. `--timeout` in the request wins.
 priv const TIME_LIMIT: u64 = 30_000_000_000
 
-/// Nothing is printed, and stdin is never read.
+/// Between two attempts of a request with `within`.
+priv const PAUSE: u64 = 250_000_000
+
+/// Runs it once, or with `within` until it is as expected or the time is over.
 priv fn try_test(mut work: Work, name: str, mut known: Vec<str>) -> Outcome needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+    let tty = std.sys.Stdio.is_tty(2)
     let ready = work.ready(name)?
     known = ready.known.clone()
+    let .Some(limit) = ready.expect.within else {
+        let busy = Busy.start("Running $name", tty)
+        defer Busy.end(move busy)
+        return attempt(mut work, name, ready, std.u64.MAX, busy, mut known)?
+    }
+    let waiting = Busy.start("Waiting for $name to be as expected", tty)
+    defer Busy.end(move waiting)
+    waiting.on(.Request)
+    // Each attempt would start the animation again.
+    let silent = Busy.start("Running $name", false)
+    defer Busy.end(move silent)
+    let from = std.sys.Clock.now()
+    let outcome = Outcome { wrong: ["no complete response"] }
+    loop {
+        try { outcome = attempt(mut work, name, ready, from + limit, silent, mut known)? } catch {
+            // An attempt that was cut off at the end says less than the one before.
+            Failure.Net(e) => if !(e is .Timeout { .. } && std.sys.Clock.now() - from >= limit) { outcome = Outcome { wrong: [explain(e)] } },
+            _ => ?
+        }
+        if outcome.wrong.is_empty() { return outcome }
+        let tried = std.sys.Clock.now() - from
+        if tried + PAUSE >= limit {
+            outcome.wrong.push("tried for ${time_text(tried)}")
+            return outcome
+        }
+        std.sys.Clock.sleep(std.time.millis((PAUSE / 1_000_000).to_i64()))
+        // The token may be another one now.
+        ready = work.ready(name)?
+    }
+}
+
+/// Nothing is printed, and stdin is never read.
+priv fn attempt(mut work: Work, name: str, ready: Ready, until: u64, busy: Busy, mut known: Vec<str>) -> Outcome needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let plan = parse(ready.words, .Never)?
-    let busy = Busy.start("Running $name", std.sys.Stdio.is_tty(2))
-    defer Busy.end(move busy)
     match move plan {
         .Send(s) => {
             let own = move s
-            if own.offline { fail refuse("the request has --offline, so there is no response") }
+            if own.offline { fail refuse("the request has ${if own.curl.is_some() { "--curl" } else { "--offline" }}, so there is no response") }
             own.output = rush.core.Output { parts: rush.core.Parts {}, pretty: .None, quiet: 2 }
             own.show_all = false
             if own.transport.timeout == 0 { own.transport.timeout = TIME_LIMIT }
-            let got = fetch(mut own, mut ready.token, busy)?
+            let token = ready.token.clone()
+            let got = fetch(mut own, mut token, until, busy)?
             // It may be another one now, and the next tests use it as well.
-            if ready.token is .Some(t) {
+            if token is .Some(t) {
                 known.push(t.value.clone())
                 for old in mut work.tokens { if old.source.name == t.source.name { old = t.clone() } }
             }
-            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong: rush.project.check(ready.expect, got.head, got.body, got.timing.total, known) }
+            let wrong = rush.project.check(ready.expect, got.head, got.body, got.timing.total, known)
+            if wrong.is_empty() { wrong = work.project.capture(name, got.body) catch { e => fail .Project(e) } }
+            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong }
         }
         .Load(l) => {
             busy.on(.Request)

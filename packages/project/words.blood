@@ -109,6 +109,8 @@ priv fn is_name(name: str) -> bool {
     b.len > 0 && b[0] != '-'
 }
 
+priv fn is_variable(name: str) -> bool { is_name(name) && !name.starts_with("secret.") }
+
 /// The name in `names` that `name` probably stands for.
 priv fn closest(name: str, names: [str]) -> Option<str> {
     let best: Option<str> = .None

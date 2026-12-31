@@ -37,6 +37,12 @@ test "percentiles of 1..=100000 microseconds" {
     assert h.min == 1000 && h.max == 100_000_000
 }
 
+test "a percentile that is the slowest value of all is exactly that" {
+    let h = Histogram.new()
+    for ns in [15_400u64, 461_800, 462_400] { h.record(ns) }
+    assert h.percentile(990_000) == h.max
+}
+
 test "an empty histogram has no rows and percentile 0" {
     let h = Histogram.new()
     assert h.percentile(500_000) == 0

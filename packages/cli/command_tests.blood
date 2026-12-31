@@ -6,7 +6,7 @@ priv fn read(args: Vec<str>) -> str {
 }
 
 priv fn is_run(args: Vec<str>, name: Option<str>, env: Option<str>, refresh: bool, rest: Vec<str>) -> bool fails { Usage } {
-    project_command(args)? == .Some(.Run { name: name.clone(), env: env.clone(), refresh, rest: rest.clone() })
+    project_command(args)? == .Some(.Run { name: name.clone(), env: env.clone(), vars: [], refresh, rest: rest.clone() })
 }
 
 test "other first words are no project command" {
@@ -38,14 +38,22 @@ test "what is wrong with run" {
 }
 
 test "test takes names and options in any order" {
-    assert project_command(["test"])? == .Some(.Test { names: [], env: .None, load: false, refresh: false })
-    assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { names: ["a", "b"], env: .Some("x"), load: true, refresh: true })
-    assert project_command(["test", "--", "--load"])? == .Some(.Test { names: ["--load"], env: .None, load: false, refresh: false })
+    assert project_command(["test"])? == .Some(.Test { names: [], env: .None, vars: [], load: false, refresh: false })
+    assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { names: ["a", "b"], env: .Some("x"), vars: [], load: true, refresh: true })
+    assert project_command(["test", "--", "--load"])? == .Some(.Test { names: ["--load"], env: .None, vars: [], load: false, refresh: false })
     assert read(["test", "--laod"]) == "unknown option --laod; did you mean --load?"
     assert read(["test", "-x9"]).starts_with("-x9 is an option of a request")
     assert read(["test", "-v", "a"]).contains("bloodrush run NAME")
     assert read(["test", "--timeout=3"]).starts_with("--timeout is an option of a request")
     assert read(["test", "-é"]) == "unknown option -é"
+}
+
+test "--var gives a variable, also after the name, and the last one counts" {
+    assert project_command(["run", "--var", "id=", "x", "id=99", "--var=to=a=b", "--var", "id=2"])?
+        == .Some(.Run { name: .Some("x"), env: .None, vars: [("to", "a=b"), ("id", "2")], refresh: false, rest: ["id=99"] })
+    assert project_command(["test", "--var", "id=1", "a"])? == .Some(.Test { names: ["a"], env: .None, vars: [("id", "1")], load: false, refresh: false })
+    for word in ["id", "=1"] { assert read(["run", "x", "--var", word.clone()]) == "invalid value '$word' for --var; expected NAME=VALUE" }
+    assert read(["test", "--var"]) == "--var needs a value"
 }
 
 test "vault" {
@@ -75,6 +83,7 @@ test "help is a command too" {
     assert project_command(["help"])? == .Some(.Help(help()))
     assert project_command(["help", "load"])? == .Some(.Help(help_load()))
     assert project_command(["help", "vault"])? == .Some(.Help(help_vault()))
+    assert project_command(["help", "curl"])? == .Some(.Help(help_curl()))
     assert read(["help", "a=b"]) == "none"
     assert read(["help/x"]) == "none"
 }

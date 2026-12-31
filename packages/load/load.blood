@@ -49,7 +49,7 @@ pub fn run(load: rush.core.Load) -> Stats
                 close_client(move client)
                 std.sync.Shared.release(move c)
                 std.sync.Sink.release(move out)
-                trouble = .Some(.Connect { address: address.text(), detail: "cannot start a thread: $error" })
+                trouble = .Some(.Protocol { detail: "cannot start a thread: $error" })
             },
         }
     }
@@ -165,7 +165,9 @@ priv fn find_server(names: [str], port: u16, timeout: u64, trust: Option<Trust>,
                 std.sys.Net.close_quiet(move fd)
                 match secured { .Ok(_) => return address, .Err(e) => fail e.clone() }
             },
-            .Err(e) => last = if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: address.text(), detail: e.kind.message() } },
+            // A run without keep-alive just before this one can leave the system without ports.
+            .Err(e) => last = if kind_of(e, .Connect) == .NoPorts { .Protocol { detail: "no free local port to connect from: closed connections still hold them. Wait a minute, and use fewer requests with --disable-keepalive" } }
+                else if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: address.text(), detail: e.kind.message() } },
         }
     }
     fail last

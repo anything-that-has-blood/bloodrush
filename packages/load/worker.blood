@@ -6,11 +6,11 @@ namespace rush.load
 priv const NAP: u64 = 100_000_000
 /// Size of the one receive buffer of a thread. Bodies are counted and dropped in it.
 priv const RX_BYTES: u64 = 65536
-/// Rows are handed to the writer in pieces of about this size.
 /// The most that one TLS record takes, with its header.
 priv const RECORD_BYTES: u64 = 16_645
 /// Bodies are sealed in pieces of this size, so that a large one isn't in memory for every connection.
 priv const SEAL_BYTES: u64 = 65_536
+/// Rows are handed to the writer in pieces of about this size.
 priv const ROW_BYTES: u64 = 32768
 priv const NEVER: u64 = std.u64.MAX
 priv const BACKOFF: u64 = 1_000_000
@@ -125,7 +125,7 @@ priv linear struct Worker {
 fn work(move job: Job) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let Job { plan, address, payload, control, out, client } = move job
     let poll = std.sys.Poll.open() catch { e => {
-        let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Connect { address: address.text(), detail: "cannot watch connections: $e" }) })
+        let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
         std.sync.Shared.release(move control)
         std.sync.Sink.release(move out)
         close_client(move client)
@@ -159,9 +159,12 @@ priv fn Worker.run(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Ran
             w.report(now)
             reported = now
         }
-        let until = std.num.min(std.num.min(wake, w.next_due), std.num.min(w.plan.deadline, now + NAP))
+        // The system ends a wait late, by up to a quarter of its length on macOS. So the start of a request is
+        // approached in shorter and shorter waits.
+        let early = wake - (wake - now) / 4
+        let until = std.num.min(std.num.min(early, w.next_due), std.num.min(w.plan.deadline, now + NAP))
         let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(until.saturating_sub(now))) catch { e => {
-            w.fatal = .Some(.Connect { address: w.address.text(), detail: "cannot watch connections: $e" })
+            w.fatal = .Some(.Protocol { detail: "cannot watch connections: $e" })
             return
         } }
         now = std.perf.now_ns()
@@ -203,10 +206,15 @@ priv fn Worker.report(mut w: Worker, now: u64) {
 priv fn Worker.stopped(w: Worker) -> bool { w.control.with({ c => c.stop.load(.Relaxed) }) }
 
 /// Starts requests on free connections. Answers when the next one is due.
-priv fn Worker.hand_out(mut w: Worker, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn Worker.hand_out(mut w: Worker, from: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let now = from
     while !w.free.is_empty() && !w.finished {
         match w.grant(now) {
-            .Go { started } => if w.free.pop_front() is .Some(i) { w.begin(i, started, now) },
+            .Go { started } => if w.free.pop_front() is .Some(i) {
+                w.begin(i, started, now)
+                // Starting hundreds of connections takes milliseconds, which are not the latency of the last one.
+                now = std.perf.now_ns()
+            },
             .Wait { until } => return until,
             .Finished => w.finished = true,
         }
@@ -300,7 +308,7 @@ priv fn Worker.dial(mut w: Worker, i: u64, now: u64) needs { std.sys.Net, std.sy
 /// A connection could not be made.
 priv fn Worker.refused(mut w: Worker, i: u64, e: std.sys.IoError) needs { std.sys.Net } {
     if e.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) {
-        w.fatal = .Some(.Connect { address: w.address.text(), detail: "too many open files. Raise the limit of this shell with `ulimit -n 65536`, or use fewer connections" })
+        w.fatal = .Some(.Protocol { detail: "too many open files. Raise the limit of this shell with `ulimit -n 65536`, or use fewer connections" })
     }
     w.fail(i, kind_of(e, .Connect))
 }
@@ -322,7 +330,7 @@ priv fn Worker.push_out(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.
         let sent = match w.conns[i].fd { .Some(fd) => try std.sys.Net.send_from(fd, w.conns[i].secure.out, from), .None => return false }
         match sent {
             .Ok(n) => w.conns[i].secure.gone = from + n,
-            .Err(e) => if !(e.kind is .WouldBlock) { w.fail(i, kind_of(e, .Io)); return false },
+            .Err(e) => if !(e.kind is .WouldBlock) { w.lost(i, kind_of(e, .Io)); return false },
         }
     }
     let all = w.conns[i].secure.gone == w.conns[i].secure.out.len()

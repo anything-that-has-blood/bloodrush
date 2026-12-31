@@ -109,7 +109,7 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
     let body = std.mem.take(mut plan.request.body)
     let request = plan.request.clone()
     request.body = move body
-    let e = answer(mut request, mut plan, mut session, mut token, mut printer, busy)?
+    let e = answer(mut request, mut plan, mut session, mut token, mut printer, std.u64.MAX, busy)?
     errdefer rush.client.Exchange.close(move e)
     let head = e.head().clone()
     if plan.follow && head.status >= 300 && head.status < 400 && request.url.scheme is .Https {
@@ -138,12 +138,13 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
 }
 
 /// The response to the plan, for `bloodrush test`. Nothing is printed or saved, and the body is decoded.
-fn fetch(mut plan: rush.core.Send, mut token: Option<Token>, busy: Busy) -> rush.core.Response needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+/// With all redirects it ends at `until`, a time of the clock.
+fn fetch(mut plan: rush.core.Send, mut token: Option<Token>, until: u64, busy: Busy) -> rush.core.Response needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let session = complete(mut plan)?
     let nowhere = Printer { place: .Nowhere, style: rush.render.Style.new(.None, false, true), apart: false }
     defer Printer.close(move nowhere)
     let request = plan.request.clone()
-    let e = answer(mut request, mut plan, mut session, mut token, mut nowhere, busy)?
+    let e = answer(mut request, mut plan, mut session, mut token, mut nowhere, until, busy)?
     errdefer rush.client.Exchange.close(move e)
     let body = read_body(mut e, busy)?
     let timing = e.timing()
@@ -152,7 +153,7 @@ fn fetch(mut plan: rush.core.Send, mut token: Option<Token>, busy: Busy) -> rush
 
 /// Sends `request`, and what redirects, a Digest challenge or a refused token make of it, until the last response.
 /// The caller closes that one.
-priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut session: rush.store.Session, mut token: Option<Token>, mut printer: Printer, busy: Busy) -> rush.client.Exchange
+priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut session: rush.store.Session, mut token: Option<Token>, mut printer: Printer, until: u64, busy: Busy) -> rush.client.Exchange
     needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure }
 {
     // The proxy of the environment depends on the address, so a redirect can need another one.
@@ -164,6 +165,10 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
         let early = !(token is .Some(t) && t.renewable)
         if from_environment { plan.transport.proxy = proxy_of_environment(request.url) }
         if plan.show_all && early { print_request(mut printer, request, plan)? }
+        if until < std.u64.MAX {
+            let left = std.num.max(until.saturating_sub(std.sys.Clock.now()), 1)
+            plan.transport.timeout = if plan.transport.timeout == 0 { left } else { std.num.min(plan.transport.timeout, left) }
+        }
         busy.on(.Request)
         let opened = try rush.client.Exchange.open(request, plan.transport)
         busy.quiet()

@@ -67,7 +67,7 @@ priv fn why_not(p: Project, name: str, env: Option<str>, secrets: [(str, str)]) 
 }
 
 test "everything is listed in the order of the file" {
-    let rows = ["${l.name} ${l.kind == .Load} ${l.has_expect} ${l.send}" for l in sample(EXAMPLE)?.list()]
+    let rows = ["${l.name} ${l.kind == .Load} ${l.is_test} ${l.send}" for l in sample(EXAMPLE)?.list()]
     assert rows == [
         "login false false POST {{host}}/login user=ada password={{secret.password}} again={{secret.password}}",
         "create-user-load true true -n 2000 -c 50 POST {{host}}/users 'name=Ada Lovelace'",
@@ -161,6 +161,10 @@ test "a damaged file names the line" {
         ("[request.a]\nsend = \"x\"\nexpect.time = 5", "3: time must be a time such as \"500ms\" or \"2m\""),
         ("[request.a]\nsend = \"x\"\nexpect.status = \"200\"", "3: status must be a number such as 200, or a list such as [200, 204]"),
         ("[request.a]\nsend = \"x\"\nexpect.body.n = nan", "3: the value of \"n\" does not exist in JSON"),
+        ("[request.a]\nsend = \"x\"\ncapture.id = \"a[\"", "3: invalid path 'a[': brackets are [0], [-1] from the end, [] for each element or [\"name\"]"),
+        ("[request.a]\nsend = \"x\"\ncapture.id = 1", "3: \"id\" in [request.a.capture] must be a path such as \"user.id\""),
+        ("[request.a]\nsend = \"x\"\ncapture.\"secret.a\" = \"a\"", "3: \"secret.a\" can't be the name of a variable"),
+        ("[request.a]\nsend = \"x\"\nexpect.within = 30", "3: within must be a time such as \"500ms\" or \"2m\""),
         ("[vars]\na = \"{{b}}\"", "2: a variable can't use another one, {{b}}; only {{secret.NAME}} and {{$$NAME}}"),
         ("[vars]\na = 1.5", "2: \"a\" in [vars] must be a string, a whole number, true or false"),
         ("[env]\nstaging = 1", "2: staging must be a table, [env.staging]"),
@@ -220,6 +224,35 @@ test "a status can be one of several" {
         assert sample("[request.a]\nsend = \"x\"\nexpect.status = [200, 204]")?.expand("a", .None, [])?.expect.status == [200u16, 204].to_vec()
     }
     for bad in ["[]", "[200, \"204\"]", "[20]", "200.0"] { assert wrong("[request.a]\nsend = \"x\"\nexpect.status = $bad").contains(":3: status must be") }
+}
+
+priv const FLOW: str = r#"[vars]
+id = "of the file"
+[request.create]
+send = "POST x"
+[request.create.capture]
+id = "user.id"
+tag = "tags[]"
+[request.read]
+send = "x/{{id}}/{{tag}}"
+"#
+
+test "a captured value wins over the file, and one of the command line over both" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        let p = sample(FLOW)?
+        assert ["${l.is_test}" for l in p.list()] == ["true", "false"]
+        assert why_not(p, "read", .None, []) == "{{tag}} is captured by `create`, which did not run before; set it with --var tag=VALUE"
+        assert p.capture("create", "{\"user\":{\"id\":7},\"tags\":[\"@a b\"]}")?.is_empty()
+        assert plain_args(p.expand("read", .None, [])?) == ["x/7/@a b"]
+        // All or nothing.
+        assert p.capture("create", "{\"user\":{},\"tags\":[1,2]}")? == ["cannot capture id: the response has no 'user.id'", "cannot capture tag: 'tags[]' gives 2 values, not one"]
+        assert plain_args(p.expand("read", .None, [])?) == ["x/7/@a b"]
+        p.capture_nothing("create")?
+        assert why_not(p, "read", .None, []) == "{{id}} is captured by `create`, which failed"
+        p.give([("id", "{{tag}}"), ("tag", "")], ["read"])?
+        assert plain_args(p.expand("read", .None, [])?) == ["x/{{tag}}/"]
+        assert (try { p.give([("tga", "1")], ["create", "read"])?; "" } catch { e => message(e) }) == "--var: no request here uses {{tga}}; did you mean \"tag\"?"
+    }
 }
 
 test "a colon from a secret can't move a part of the user into the password" {

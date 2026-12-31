@@ -150,6 +150,17 @@ test "corrected latency counts the wait behind slow responses" {
     }
 }
 
+test "requests with a rate start when they are due" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(60, 4, 1)
+        l.rate = 100
+        l.correct_latency = true
+        let (s, _served, _accepted) = against("/", l)?
+        // Corrected latency has the delay of the start in it. A system may end a wait of 10 ms some 2 ms late.
+        assert s.latency.percentile(250_000) < 1_000_000
+    }
+}
+
 test "nobody listening is an error at once" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let l = of(1000, 10, 2)
