@@ -110,6 +110,7 @@ fn project_cases() -> Vec<Case> {
         Case { out: ["POST /raw", "\r\n\r\nfrom a pipe"], stdin: .Text("from a pipe"), ..cmd("run: @- is stdin", ["run", "who", "@-"]) },
         Case { code: 1, exact: .Some(""), err: ["bloodrush run NAME --env staging"], ..cmd("run: --env in front of it", ["--env", "staging", "run", "who"]) },
         Case { out: ["bloodrush: an HTTP client", "@- "], ..cmd("help: without dashes", ["help"]) },
+        Case { out: ["# Bloodrush for coding agents", "[request.create-user.capture]"], ..cmd("help: for agents", ["help", "agents"]) },
         Case { exact: .Some("a  example.org\n"), cd: "mark", files: [("mark/bloodrush.toml", "\u{feff}[request.a]\r\nsend = \"example.org\"\r\n")], ..cmd("file: from an editor on Windows", ["run"]) },
 
         Case { out: ["X-Who: Ada\r\n"], ..cmd("run: without an environment", ["run", "who"]) },
@@ -551,6 +552,8 @@ fn test_cases() -> Vec<Case> {
     [
         Case { files: [("bloodrush.toml", TESTS)], out: ["good", "201"], out_not: ["FAIL", "bad-"], ..cmd("test: passes", ["test", "good"]) },
         Case { code: 1, out: ["FAIL", "bad-status", "404", "201"], ..cmd("test: a wrong status", ["test", "bad-status"]) },
+        Case { code: 1, out: ["\"passed\": 1,", "\"failed\": 1,", "{\"name\": \"good\", \"kind\": \"request\", \"passed\": true, \"status\": 20", "\"passed\": false, \"status\": 404", "\"problems\": [\"status"], out_not: ["FAIL"], ..cmd("test: as JSON", ["test", "good", "bad-status", "--output-format", "json"]) },
+        Case { out: ["[\n  {\"name\": \"", "\"kind\": \"load\"", "\"test\": true}"], ..cmd("run: the list as JSON", ["run", "--output-format=json"]) },
         Case { out: ["either", "404"], ..cmd("test: one of several statuses", ["test", "either"]) },
         Case { code: 1, out: ["FAIL", "body t is \"***\""], out_not: ["s3cr3t"], env: ["BLOODRUSH_SECRET_LONG=s3cr3t\"/${"x".repeat(300)}"], ..cmd("test: a long secret in a response is hidden", ["test", "leak"]) },
         Case { code: 1, stdin: .Open, at_most_ms: 3000, out: ["FAIL", "standard input"], ..cmd("test: never reads stdin", ["test", "piped"]) },

@@ -1,0 +1,135 @@
+namespace rush.cli
+
+/// The text of `bloodrush help agents`.
+priv fn help_agents() -> str { "# Bloodrush for coding agents\n\n${guide_agents()}" }
+
+/// What an agent has to know to use this version, in Markdown. The website makes a page of it and checks its commands.
+pub fn guide_agents() -> str {
+    r#"## Rules
+
+- Add `--check-status` when the result matters. Without it, a `404` or `500` also exits with 0.
+- Add `--timeout=30`. By default only connecting has a limit, of 5 seconds.
+- Add `-I` to a single request unless you pipe a body in. Otherwise it can wait for standard input that never ends. `run` and `test` do not need it.
+- In a pipe, only the body is printed, without colors. Add `--print=hb` for the status and headers too. Errors and warnings go to standard error.
+- `--offline` prints a request without sending it. Use it to check what you wrote.
+- Do not run `bloodrush vault get`, because it prints a secret. Write `{{secret.NAME}}` in `bloodrush.toml` instead, and ask the user to run `bloodrush vault set NAME`.
+- Load only servers that the user may load.
+
+## Send a request
+
+```sh
+bloodrush -I --check-status --timeout=30 :8080/users page==2
+bloodrush --check-status --timeout=30 POST :8080/users name=Ada age:=36 X-Token:abc
+bloodrush -I --select 'items[].id' :8080/users
+bloodrush --offline PUT :8080/users/1 name=Ada
+```
+
+`:8080/users` is short for `http://localhost:8080/users`. With data and without a method, the request is a `POST`.
+
+| After the URL | Meaning |
+|---|---|
+| `Name:value` | Request header |
+| `name==value` | URL parameter |
+| `name=value` | JSON string, or form field with `--form` |
+| `name:=json` | Number, `true`, list or object |
+| `address[city]=Rome` | Nested JSON |
+| `name=@file`, `name:=@file` | Value from a file, as text or JSON |
+| `name@file` | Upload, with `--form` |
+| `@file` | The file is the body |
+
+`--raw '{"a":1}'` sends a body as it is. `bloodrush curl` followed by the arguments of a curl command converts it, and `--curl` does the opposite.
+
+## Exit status
+
+| Status | Meaning |
+|---|---|
+| `0` | A response arrived, or all tests passed |
+| `1` | The request failed, an argument is not valid, or a test failed |
+| `2` | The request timed out |
+| `3`, `4`, `5` | `3xx`, `4xx` or `5xx` response, with `--check-status` |
+| `6` | Too many redirects |
+
+## Save requests and test them
+
+Put requests that will be used again into `bloodrush.toml`, in the root of the project. Bloodrush also finds it from the folders below. `send` is what you would type after `bloodrush`.
+
+```toml
+[vars]
+host = "http://localhost:8080"
+
+[env.staging]
+host = "https://staging.example.com"
+
+[auth.api]
+command = "bloodrush run login --select access_token"
+
+[request.login]
+send = "POST {{host}}/login user=ada password={{secret.password}}"
+
+[request.create-user]
+send = "POST {{host}}/users name=Ada"
+auth = "api"
+
+[request.create-user.expect]
+status = 201
+time = "500ms"
+headers.content-type = "application/json"
+body.name = "Ada"
+
+[request.create-user.capture]
+id = "id"
+
+[request.delete-user]
+send = "DELETE {{host}}/users/{{id}}"
+auth = "api"
+
+[request.delete-user.expect]
+status = [200, 204]
+
+[load.create-user-load]
+request = "create-user"
+options = "-n 2000 -c 50"
+
+[load.create-user-load.expect]
+success = 100
+p99 = "50ms"
+```
+
+```sh
+bloodrush run --output-format json
+bloodrush run create-user name=Grace --env staging
+bloodrush run delete-user --var id=7
+bloodrush test --output-format json
+bloodrush test create-user delete-user
+```
+
+`run` without a name lists what is saved. `test` sends every request that has `expect` or `capture`, in the order of the file, and a value from `capture` can be used by the requests after it. Load tests run only with `--load` or by name. `within = "30s"` in `expect` repeats a request until the response is as expected, so a `POST` may be sent several times.
+
+`bloodrush test --output-format json` prints:
+
+```json
+{
+  "passed": 1,
+  "failed": 1,
+  "tests": [
+    {"name": "create-user", "kind": "request", "passed": true, "status": 201, "seconds": 0.0123, "problems": []},
+    {"name": "delete-user", "kind": "request", "passed": false, "status": 404, "seconds": 0.0041, "problems": ["status is 404, expected 200 or 204"]}
+  ]
+}
+```
+
+`status` and `seconds` are `null` if no response arrived. A load test has `requestsPerSec` instead of `status`.
+
+## Measure a server
+
+```sh
+bloodrush load --no-tui --output-format json -z 10s -c 50 :8080/users
+```
+
+`-n` sets a number of requests instead of a time, and `-q` limits the requests per second. Without one of `-n` and `-z`, it sends 200 requests. Error responses do not change the exit status: read `statusCodeDistribution` and `errorDistribution`, or use `expect` in a load test.
+
+## More
+
+`bloodrush --help` shows all options of a request. `load`, `run`, `test`, `vault` and `curl` have a `--help` of their own.
+"#
+}

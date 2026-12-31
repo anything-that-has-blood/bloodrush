@@ -71,8 +71,8 @@ test "load tests run only when they are asked for" {
 }
 
 test "a line for each test, with the reasons below" {
-    assert report_line("create", 8, Outcome { line: "201  12 ms" }, false) == "ok    create    201  12 ms\n"
-    assert report_line("get", 3, Outcome { line: "500  3 ms", wrong: ["status 500", "a\x1bb\nc"] }, false) == "FAIL  get  500  3 ms\n      status 500\n      a?b\n      c\n"
+    assert report_line("create", 8, Outcome { status: .Some(201), time: .Some(12_000_000) }, false) == "ok    create    201  12 ms\n"
+    assert report_line("get", 3, Outcome { status: .Some(500), time: .Some(3_000_000), wrong: ["status 500", "a\x1bb\nc"] }, false) == "FAIL  get  500  3.0 ms\n      status 500\n      a?b\n      c\n"
     assert report_line("get", 3, Outcome { wrong: ["x"] }, true) == "\x1b[31mFAIL\x1b[0m  get\n      x\n"
 }
 
@@ -80,4 +80,11 @@ test "times" {
     assert time_text(440_000) == "0.4 ms"
     assert time_text(12_400_000) == "12 ms"
     assert time_text(1_250_000_000) == "1.25 s"
+}
+
+test "a test as JSON" {
+    assert report_json("a", false, Outcome { status: .Some(500), time: .Some(3_000_000), wrong: ["x \"y\"\nz"] })
+        == "{\"name\": \"a\", \"kind\": \"request\", \"passed\": false, \"status\": 500, \"seconds\": 0.003000, \"problems\": [\"x \\\"y\\\"\\nz\"]}"
+    assert report_json("l", true, Outcome { rate: .Some(12.5), time: .Some(1_000_000_000) }).contains("\"kind\": \"load\", \"passed\": true, \"requestsPerSec\": 12.500000, \"seconds\": 1.000000")
+    assert report_json("a", false, Outcome { wrong: ["x"] }).contains("\"status\": null, \"seconds\": null")
 }

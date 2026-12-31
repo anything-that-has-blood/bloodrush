@@ -39,8 +39,8 @@ priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std
     let command = rush.cli.project_command(args) catch { u => fail .Usage(u) }
     let .Some(c) = command else { return act(parse(args, .Any)?, .None)? }
     match c {
-        .Run { name, env, vars, refresh, rest } => run_saved(name, env, vars, refresh, rest)?,
-        .Test { names, env, vars, load, refresh } => test_saved(names, env, vars, load, refresh)?,
+        .Run { json, name, env, vars, refresh, rest } => run_saved(json, name, env, vars, refresh, rest)?,
+        .Test { json, names, env, vars, load, refresh } => test_saved(json, names, env, vars, load, refresh)?,
         .VaultSet { name, env } => vault_set(name, env)?,
         .VaultGet { name, env } => vault_get(name, env)?,
         .VaultRemove { name, env } => vault_remove(name, env)?,
