@@ -42,7 +42,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
             rush.core.Header { name: "User-Agent", value: "bloodrush/0.2.0" },
-            rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate, br" },
+            rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },
         ]
@@ -118,7 +118,7 @@ test "headers are replaced, left out, sent empty and repeated" {
         let s = send(["example.org", "user-agent:me", "Accept:", "X-Empty;", "X-Many:1", "X-Many: 2 ", "X-Gone:1", "X-Gone:", "Host:other"])?
         let text = ""
         for h in s.request.headers { text.push("${h.name}=${h.value} ") }
-        assert text == "Host=other user-agent=me Accept-Encoding=gzip, deflate, br Connection=keep-alive X-Empty= X-Many=1 X-Many=2 "
+        assert text == "Host=other user-agent=me Accept-Encoding=gzip, deflate Connection=keep-alive X-Empty= X-Many=1 X-Many=2 "
         assert refused(["example.org", "X;y"]).contains("to send an empty header use Name;")
         assert refused(["example.org", "a b:c"]).contains("not a header name")
         assert refused(["example.org", "X:a\r\nY: b"]).contains("line breaks")

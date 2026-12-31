@@ -33,11 +33,10 @@ fn send_cases() -> Vec<Case> {
         Case { out_not: ["\u{1f}"], exact: .Some(SAMPLE), ..go("gzip is decoded", ["-I", "{http}/gzip"]) },
         go_exact("deflate is decoded", ["-I", "{http}/deflate"], SAMPLE),
         go_exact("raw deflate is decoded", ["-I", "{http}/raw-deflate"], SAMPLE),
-        go_exact("br is decoded", ["-I", "{http}/br"], SAMPLE),
+        go_exact("br is decoded", ["-I", "{http}/br", "Accept-Encoding:br"], SAMPLE),
         go_exact("zstd is decoded", ["-I", "{http}/zstd", "Accept-Encoding:zstd"], SAMPLE),
         Case { code: 1, err: ["bloodrush: error: "], ..go("damaged gzip is an error", ["-I", "{http}/bad-gzip"]) },
-        Case { out: ["Accept-Encoding: gzip, deflate, br\r\n"], ..go("Accept-Encoding as documented", ["-I", "{http}/raw"]) },
-        Case { out: ["Accept-Encoding: gzip, deflate\r\n"], ..go("--stream does not ask for br, which only decodes as a whole", ["-I", "--stream", "{http}/raw"]) },
+        Case { out: ["Accept-Encoding: gzip, deflate\r\n"], ..go("Accept-Encoding as documented", ["-I", "{http}/raw"]) },
         // Status.
         go("404 ends with 0", ["-I", "{http}/status/404"]),
         Case { code: 3, err: ["HTTP 302"], ..go("--check-status 3xx", ["-I", "--check-status", "{http}/redirect/1"]) },
