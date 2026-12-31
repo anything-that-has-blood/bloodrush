@@ -39,7 +39,8 @@ bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 |---|---|
 | `--timeout=TIME`, `-t` | Limits each request. No limit by default. |
 | `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
-| `--proxy=SCHEME:URL` | Uses an `http://` proxy. Not for `https://` URLs. |
+| `--proxy=SCHEME:URL` | Uses an `http://`, `socks5://` or `socks5h://` [proxy](proxies) for `http`, `https` or `all` URLs |
+| `--proxy-header=NAME:VALUE` | Sends a header to an `http://` proxy. Can be repeated. |
 | `--unix-socket=PATH` | Connects to a unix socket |
 | `--connect-to=HOST:PORT:TO_HOST:TO_PORT` | Connects to another address than that of the URL. The `Host` header and the certificate check stay those of the URL. An empty `HOST` or `PORT` matches any. |
 | `--ipv4`, `--ipv6` | Uses only addresses of this kind |
@@ -60,6 +61,9 @@ bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 | `--raw=TEXT` | Sends the text as the body |
 | `-Z PATH` | Sends each line of a file as a body, [in turn](rate#different-requests) |
 | `--urls-from-file` | The URL argument is a file with one URL per line |
+| `--rand-regex-url` | The URL argument is a regular expression for [random URLs](rate#random-urls) |
+| `--max-repeat=N` | The most repeats for `*`, `+` and `{n,}` in it. Defaults to `4`. |
+| `--dump-urls=N` | Prints N of the random URLs and sends nothing |
 | `--compress`, `-x` | Compresses the body with deflate; twice to do so even if it gets larger |
 | `--chunked` | Sends the body with chunked transfer encoding |
 | `--auth=USER[:PASSWORD]`, `-a` | The credentials, or the token with `bearer`. Asks for a missing password in a terminal. |

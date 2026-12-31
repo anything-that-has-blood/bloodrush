@@ -14,9 +14,8 @@ fn check_plan(load: rush.core.Load) fails { rush.core.NetError } {
     let proxied = load.transport.proxy is .Some(_)
     if proxied && load.transport.unix_socket is .Some(_) { fail refuse("--unix-socket and --proxy cannot be combined") }
     if proxied && load.goal is .Some(_) { fail refuse("--connect-to and --proxy cannot be combined with load") }
-    if proxied && load.transport.http2 { fail refuse("--http2 through a proxy is not available with load") }
     if load.transport.http2 && !load.keep_alive { fail refuse("--http2 and --disable-keepalive cannot be combined") }
-    if load.request.url.scheme == .Https && load.transport.proxy is .Some(_) { fail refuse("https through a proxy is not available with load") }
+    if load.proxy_headers.len() > 0 && load.transport.proxy is .Some(p) && !(rush.client.parse_proxy(p)?.kind is .Http) { fail refuse("--proxy-header needs an http:// proxy: SOCKS5 has no headers") }
 }
 
 priv fn refuse(text: str) -> rush.core.NetError { rush.core.NetError.Protocol { detail: text.clone() } }
@@ -44,12 +43,19 @@ fn encode(load: rush.core.Load, r: rush.core.Request) -> Wire fails { rush.core.
     let target = if r.url.target.is_empty() { "/" } else { r.url.target.clone() }
     let extra = ""
     if load.transport.proxy is .Some(p) {
-        let proxy = parse_proxy(p)?
-        let name = if host.contains(":") { "[$host]" } else { host.clone() }
-        target = if port == 80 { "http://$name$target" } else { "http://$name:$port$target" }
+        let proxy = rush.client.parse_proxy(p)?
+        if !needs_tunnel(load, proxy) {
+            let name = if host.contains(":") { "[$host]" } else { host.clone() }
+            target = if port == 80 { "http://$name$target" } else { "http://$name:$port$target" }
+            if proxy.login() is .Some(value) { extra = "Proxy-Authorization: $value\r\n" }
+            for h in load.proxy_headers {
+                clean(h.name)?
+                clean(h.value)?
+                extra.push("${h.name}: ${h.value}\r\n")
+            }
+        }
         host = proxy.host.clone()
         port = proxy.port
-        if !proxy.login.is_empty() { extra = "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(proxy.login), .Standard)}\r\n" }
     }
     clean(r.method)?
     clean(target)?
@@ -79,23 +85,6 @@ fn encode(load: rush.core.Load, r: rush.core.Request) -> Wire fails { rush.core.
         out.push_bytes(r.body)
     }
     Wire { host, port, payload: move out }
-}
-
-priv struct Proxy { host: str, port: u16, login: str }
-
-/// `[http://][user:password@]host[:port]`.
-priv fn parse_proxy(text: str) -> Proxy fails { rush.core.NetError } {
-    let full = if text.contains("://") { text.clone() } else { "http://$text" }
-    let url = std.url.parse(full) catch { _ => fail refuse("the proxy address is not valid") }
-    if url.scheme != "http" { fail refuse("only http:// proxies are available with load") }
-    let login = ""
-    if url.username().len() > 0 || url.password().len() > 0 {
-        std.url.decode_component(url.username(), mut login) catch { _ => fail refuse("the user of the proxy is not valid") }
-        login.push(":")
-        std.url.decode_component(url.password(), mut login) catch { _ => fail refuse("the password of the proxy is not valid") }
-    }
-    let host = url.host.replace("[", "").replace("]", "")
-    Proxy { host, port: url.port ?? 80, login }
 }
 
 /// A line break in a header would start another header.

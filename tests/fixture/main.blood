@@ -85,7 +85,7 @@ priv fn work(move w: Worker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, s
             .Ok(fd) => {
                 std.sync.Shared.with_mutex(state, { mut c => c.connections += 1; c.open += 1; c.most_open = std.num.max(c.most_open, c.open) })
                 let _ = match kind {
-                    .Plain | .Tls => try plain(fd, state),
+                    .Plain | .Tls => try plain(fd, state, http),
                     .Old => try old(fd),
                     .Socks => try socks(fd, http),
                 }
@@ -182,7 +182,7 @@ priv fn old(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 /// RFC 1928 with the login of RFC 1929. One request and its answer at a time.
-priv fn socks(fd: std.os.Fd, http: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn socks(fd: std.os.Fd, http: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_upto(fd, mut rx, 300)?
     if !lossy(rx).contains("\u{2}") { return std.sys.Net.send(fd, [5, 0xff])? }
@@ -194,29 +194,40 @@ priv fn socks(fd: std.os.Fd, http: u16) needs { std.sys.Net } fails { std.sys.Io
     if !known { return }
     rx.clear()
     let _ = std.sys.Net.recv_upto(fd, mut rx, 600)?
-    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(http), .None)?
+    let asked = rx.view_of()
+    let port = asked[asked.len - 2].to_u16() * 256 + asked[asked.len - 1].to_u16()
+    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(lead(port, http)), .None)?
     defer std.sys.Net.close_quiet(move to)
     std.sys.Net.send(fd, [5, 0, 0, 1, 127, 0, 0, 1, 0, 0])?
-    while true {
-        rx.clear()
-        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
-        std.sys.Net.send(to, rx)?
-        rx.clear()
-        while !is_whole(lossy(rx)) {
-            let from = rx.len()
-            if std.sys.Net.recv_upto(to, mut rx, 65_536)? == 0 { return }
-            std.sys.Net.send(fd, rx.view_of()[from..])?
-        }
-    }
+    relay(fd, to)?
 }
 
-/// Whether an answer with Content-Length is complete.
-priv fn is_whole(text: str) -> bool {
-    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
-    for line in text[0..end].clone().split("\r\n") {
-        if line.starts_with("Content-Length: ") { return text.len() - end - 4 >= (std.num.parse_u64(line[16..].clone()) ?? 0) }
+/// Where a proxy leads: to a port of this machine from 1024 on, and else to `http`, whatever the name.
+priv fn lead(port: u16, http: u16) -> u16 { if port >= 1024 { port } else { http } }
+
+/// Moves bytes both ways until one side ends.
+priv fn relay(a: std.os.Fd, b: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let result = try relay_on(a, b, mut poll)
+    std.sys.Poll.close(mut poll) ?? ()
+    result?
+}
+
+priv fn relay_on(a: std.os.Fd, b: std.os.Fd, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, a.borrow().raw_fd(), std.sys.Token { raw: 1 }, .of(.Readable))?
+    std.sys.Poll.register(mut poll, b.borrow().raw_fd(), std.sys.Token { raw: 2 }, .of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        for e in events {
+            // The sockets block, so each event is one read; the rest comes with the next event.
+            rx.clear()
+            let n = if e.token.raw == 1 { std.sys.Net.recv_upto(a, mut rx, 1_000_000)? } else { std.sys.Net.recv_upto(b, mut rx, 1_000_000)? }
+            if n == 0 { return }
+            if e.token.raw == 1 { std.sys.Net.send(b, rx)? } else { std.sys.Net.send(a, rx)? }
+        }
     }
-    true
 }
 
 /// Whether the request has the valid token of /login.
@@ -256,7 +267,7 @@ priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Repl
     }
 }
 
-priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>, web: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let limits = http.ConnLimits { max_head: 64 * 1024, max_headers: 200 }
     while true {
@@ -306,6 +317,15 @@ priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) nee
         let seen = Seen {
             method, target: http.target(rx, head), version: "HTTP/1.${head.minor}"
             headers: fields(rx.view_of()[0..end]), body: move body, raw: move raw
+        }
+        if seen.method == "CONNECT" {
+            // `X-Refuse` stands for a proxy that does not let the client through.
+            if seen.header("X-Refuse") is .Some(_) { return std.sys.Net.send(fd, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")? }
+            let port = std.num.parse_u16(seen.target[(seen.target.rfind(":") ?? 0) + 1..].clone()) ?? 0
+            let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(lead(port, web)), .None)?
+            defer std.sys.Net.close_quiet(move to)
+            std.sys.Net.send(fd, "HTTP/1.1 200 Connection established\r\n\r\n")?
+            return relay(fd, to)?
         }
         if seen.path() == "/late" { return late(fd)? }
         let rest = rx.view_of()[used..rx.len()].to_vec()

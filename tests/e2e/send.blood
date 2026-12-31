@@ -79,7 +79,7 @@ fn send_cases() -> Vec<Case> {
         Case { code: 1, err: ["bloodrush: error: "], ..go("chunks that are cut off", ["-I", "{http}/cut-chunked"]) },
         Case { code: 1, err: ["bloodrush: error: unknown option --folow; did you mean --follow?"], ..go("a misspelled option", ["--folow", "{http}/"]) },
         Case { code: 1, err: ["a URL is needed"], ..go("no URL", ["-I"]) },
-        Case { exact: .Some("bloodrush 0.5.0\n"), ..go("--version", ["--version"]) },
+        Case { exact: .Some("bloodrush 0.6.0\n"), ..go("--version", ["--version"]) },
         Case { out: ["Usage:", "bloodrush load"], ..go("--help", ["--help"]) },
         // Framing.
         Case { exact: .Some("until the end\n"), ..go("a body until the connection closes", ["-I", "{http}/until-close"]) },

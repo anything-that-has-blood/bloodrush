@@ -1,0 +1,70 @@
+/// The tunnel through a proxy, for connections that don't block. `rush.client.Tunnel` knows what is said, this moves it.
+namespace rush.load
+
+/// The tunnel of the run, and how long it took to look up the server for it. None without a proxy, and for plain HTTP/1.1
+/// through an HTTP proxy, which gets each request with the whole address instead.
+fn tunnel_of(load: rush.core.Load) -> (Option<rush.client.Tunnel>, u64) needs { std.sys.Dns } fails { rush.core.NetError } {
+    let .Some(text) = load.transport.proxy else { return (.None, 0) }
+    let proxy = rush.client.parse_proxy(text)?
+    if !needs_tunnel(load, proxy) { return (.None, 0) }
+    let url = load.request.url
+    let (address, took): (Option<std.sys.SocketAddr>, u64) = match proxy.kind {
+        .Socks { remote_dns: false } => {
+            let (names, took) = look_up(url.host, load.family)?
+            (.Some(std.sys.SocketAddr.parse_ip(names[0], url.port) catch { _ => fail rush.core.NetError.Dns { host: url.host.clone() } }), took)
+        },
+        _ => match (try std.sys.SocketAddr.parse_ip(url.host, url.port)) { .Ok(a) => (.Some(a), 0), .Err(_) => (.None, 0) },
+    }
+    (.Some(rush.client.Tunnel.new(proxy, url, address, load.proxy_headers)?), took)
+}
+
+fn needs_tunnel(load: rush.core.Load, proxy: rush.client.Proxy) -> bool {
+    !(proxy.kind is .Http) || load.request.url.scheme == .Https || load.transport.http2
+}
+
+/// Sends the first message. It is far smaller than a socket buffer, so it goes out at once.
+fn enter(t: rush.client.Tunnel, fd: std.os.Fd) -> rush.client.TunnelStage needs { std.sys.Net } fails { rush.core.NetError } {
+    let out = std.bytes.Bytes.new()
+    let stage = t.start(mut out)
+    say(t, fd, out)?
+    stage
+}
+
+/// Takes what has arrived and answers it. `rest` holds the start of an answer, and what the server said behind the last one.
+fn advance(t: rush.client.Tunnel, fd: std.os.Fd, from: rush.client.TunnelStage, mut rest: std.bytes.Bytes) -> rush.client.TunnelStage needs { std.sys.Net } fails { rush.core.NetError } {
+    let stage = from
+    let n = std.sys.Net.recv_upto(fd, mut rest, RX_BYTES) catch { e => { if e.kind is .WouldBlock { return stage }; fail t.refused(e.kind.message()) } }
+    if n == 0 { fail t.refused("the proxy closed the connection") }
+    let out = std.bytes.Bytes.new()
+    t.step(mut stage, mut rest, mut out)?
+    if !out.is_empty() { say(t, fd, out)? }
+    stage
+}
+
+priv fn say(t: rush.client.Tunnel, fd: std.os.Fd, out: std.bytes.Bytes) needs { std.sys.Net } fails { rush.core.NetError } {
+    let n = std.sys.Net.send_from(fd, out, 0) catch { e => fail t.refused(e.kind.message()) }
+    if n < out.len() { fail t.refused("the proxy does not take the request for a tunnel") }
+}
+
+/// One tunnel over `fd` before the run, so that a proxy that refuses is one clear error.
+fn try_tunnel(fd: std.os.Fd, t: rush.client.Tunnel, limit: u64) needs { std.sys.Net, std.sys.Poll } fails { rush.core.NetError } {
+    let poll = std.sys.Poll.open() catch { _ => fail .Protocol { detail: "the system gives no event queue for the socket" } }
+    let result = try tunnel_on(fd, mut poll, t, limit)
+    let _ = try std.sys.Poll.close(mut poll)
+    result?
+}
+
+priv fn tunnel_on(fd: std.os.Fd, mut poll: std.sys.Poller, t: rush.client.Tunnel, limit: u64) needs { std.sys.Net, std.sys.Poll } fails { rush.core.NetError } {
+    let until = if limit == 0 { NEVER } else { std.perf.now_ns().saturating_add(limit) }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail t.refused(e.kind.message()) }
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, .of(.Readable)) catch { e => fail t.refused(e.kind.message()) }
+    let rest = std.bytes.Bytes.new()
+    let stage = enter(t, fd)?
+    while stage != .Open {
+        let now = std.perf.now_ns()
+        if now >= until { fail .Timeout { phase: "the tunnel through the proxy" } }
+        let _ = std.sys.Poll.wait(mut poll, mut events, if until == NEVER { .None } else { .Some(until - now) }) catch { e => fail t.refused(e.kind.message()) }
+        if !events.is_empty() { stage = advance(t, fd, stage, mut rest)? }
+    }
+}

@@ -14,14 +14,14 @@ priv enum Opt {
     Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline, Curl,
     Select, Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
     Sorted, Unsorted, FormatOptions, ResponseCharset, ResponseMime, MaxHeaders, IgnoreNetrc,
-    Streams, Wait, BurstDelay, BurstRate, UrlsFromFile, BodyLines, ConnectTo, Ipv4, Ipv6, TimeUnit, Fps, NoColor,
+    Streams, Wait, BurstDelay, BurstRate, UrlsFromFile, RandomUrls, MaxRepeat, DumpUrls, ProxyHeader, BodyLines, ConnectTo, Ipv4, Ipv6, TimeUnit, Fps, NoColor,
     Requests, Connections, Duration, Rate, LatencyCorrection, DisableKeepalive, NoTui, OutputFormat, WorkerThreads,
 }
 
 /// `long` or `short` is empty where there is none. `value` says whether the option takes one.
 priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
 
-priv const SPECS: [Spec; 72] = [
+priv const SPECS: [Spec; 76] = [
     Spec { opt: .Help, long: "--help" },
     Spec { opt: .Help, long: "", short: "-h", scope: .Load },
     Spec { opt: .Version, long: "--version" },
@@ -78,6 +78,10 @@ priv const SPECS: [Spec; 72] = [
     Spec { opt: .BurstDelay, long: "--burst-delay", value: true, scope: .Load },
     Spec { opt: .BurstRate, long: "--burst-rate", value: true, scope: .Load },
     Spec { opt: .UrlsFromFile, long: "--urls-from-file", scope: .Load },
+    Spec { opt: .RandomUrls, long: "--rand-regex-url", scope: .Load },
+    Spec { opt: .MaxRepeat, long: "--max-repeat", value: true, scope: .Load },
+    Spec { opt: .DumpUrls, long: "--dump-urls", value: true, scope: .Load },
+    Spec { opt: .ProxyHeader, long: "--proxy-header", value: true, scope: .Load },
     Spec { opt: .BodyLines, long: "", short: "-Z", value: true, scope: .Load },
     Spec { opt: .ConnectTo, long: "--connect-to", value: true, scope: .Load },
     Spec { opt: .Ipv4, long: "--ipv4", scope: .Load },
@@ -99,7 +103,7 @@ priv const SPECS: [Spec; 72] = [
 /// An option of HTTPie or oha that Bloodrush doesn't have, and what to do instead.
 priv struct Missing { name: str, instead: str = "", scope: Scope = .Both }
 
-priv const MISSING: [Missing; 37] = [
+priv const MISSING: [Missing; 33] = [
     Missing { name: "--style" }, Missing { name: "-s" },
     Missing { name: "--history-print" }, Missing { name: "-P" },
     Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
@@ -108,8 +112,6 @@ priv const MISSING: [Missing; 37] = [
     Missing { name: "--traceback" },
     Missing { name: "--manual", instead: "use --help" },
     Missing { name: "--debug", instead: "use --offline to see the request without sending it" },
-    Missing { name: "--rand-regex-url", instead: "use --urls-from-file", scope: .Load },
-    Missing { name: "--max-repeat", scope: .Load }, Missing { name: "--dump-urls", scope: .Load },
     Missing { name: "--method", instead: "write the method before the URL", scope: .Load },
     Missing { name: "-m", instead: "write the method before the URL", scope: .Load },
     Missing { name: "-H", instead: "write headers after the URL, as Name:value", scope: .Load },
@@ -118,7 +120,6 @@ priv const MISSING: [Missing; 37] = [
     Missing { name: "-d", instead: "use --raw", scope: .Load },
     Missing { name: "-D", instead: "write @path after the URL", scope: .Load },
     Missing { name: "-F", instead: "use --multipart with name=value and name@path", scope: .Load },
-    Missing { name: "--proxy-header", scope: .Load },
     Missing { name: "--proxy-http-version", scope: .Load }, Missing { name: "--proxy-http2", scope: .Load },
     Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
     Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
@@ -186,6 +187,10 @@ priv struct Settings {
     burst_delay: u64 = 0,
     burst_size: u64 = 1,
     urls_from_file: bool = false,
+    random_urls: bool = false,
+    max_repeat: Option<u32> = .None,
+    dump_urls: u32 = 0,
+    proxy_headers: Vec<rush.core.Header> = [],
     body_lines: Option<str> = .None,
     connect_to: Vec<Detour> = [],
     family: Option<rush.core.Family> = .None,
@@ -435,6 +440,15 @@ priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } 
             if s.burst_size == 0 { fail invalid(name, value, "a number of requests from 1") }
         }
         .UrlsFromFile => s.urls_from_file = true,
+        .RandomUrls => s.random_urls = true,
+        .MaxRepeat => s.max_repeat = .Some(small_count(name, value, 0)?),
+        .DumpUrls => s.dump_urls = small_count(name, value, 1)?,
+        .ProxyHeader => {
+            let colon = value.find(":") ?? 0
+            let text = value[std.num.min(colon + 1, value.len())..].trim().clone()
+            if !is_token(value[0..colon].clone()) || !is_header_value(text) { fail invalid(name, value, "a header such as X-Team:core") }
+            s.proxy_headers.push(rush.core.Header { name: value[0..colon].clone(), value: text })
+        }
         .BodyLines => {
             if value.is_empty() { fail invalid(name, value, "the path of a file") }
             s.body_lines = .Some(value.clone())
@@ -524,6 +538,10 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .BurstDelay => s.burst_delay = 0,
         .BurstRate => s.burst_size = 1,
         .UrlsFromFile => s.urls_from_file = false,
+        .RandomUrls => s.random_urls = false,
+        .MaxRepeat => s.max_repeat = .None,
+        .DumpUrls => s.dump_urls = 0,
+        .ProxyHeader => s.proxy_headers.clear(),
         .BodyLines => s.body_lines = .None,
         .ConnectTo => s.connect_to.clear(),
         .Ipv4 | .Ipv6 => s.family = .None,

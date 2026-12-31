@@ -197,7 +197,7 @@ fn allocations(port: u16, requests: u64, move client: Option<tls.Client>) -> (u6
         start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, burst: .None, wait: false, streams: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
         bodyless: false, dns: 0, rows: false, parts: 0, index: 0, threads: 1, connections: 20,
     }
-    let job = Job { plan, address: .Tcp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)), payloads: [move payload], calls: [], control: control.share(), out: messages.sink(), client: move client }
+    let job = Job { plan, address: .Tcp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)), tunnel: .None, payloads: [move payload], calls: [], control: control.share(), out: messages.sink(), client: move client }
     let before = std.perf.heap_allocs()
     work(move job)
     let after = std.perf.heap_allocs()

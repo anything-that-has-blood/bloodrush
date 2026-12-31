@@ -41,7 +41,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
-            rush.core.Header { name: "User-Agent", value: "bloodrush/0.5.0" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.6.0" },
             rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },
@@ -618,5 +618,28 @@ test "a user without a password is asked for it" {
         let others: Vec<Vec<str>> = [["-a", "ada:x", "h"], ["-a", "ada:", "h"], ["-A", "bearer", "-a", "ada", "h"], ["h", "x=1"], ["--nonsense", "-a", "ada"]]
         for args in others { assert wants_password(args, []) is .None }
         if parse(Input { args: ["-a", "ada", "h"], password: .Some("p:w") })? is .Send(s) { assert s.auth == rush.core.Auth.Basic { user: "ada", password: "p:w" } } else { assert false }
+    }
+}
+
+test "load: random URLs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let l = load(["load", "-n", "50", "--rand-regex-url", "http://127\\.0\\.0\\.1:81/[a-z]{8}", "q==1"])?
+        assert l.request.url.host == "127.0.0.1" && l.more.len() == 49
+        assert l.more[0].url.target.len() == 13 && l.more[0].url.target.ends_with("?q=1") && l.more[0].url.target != l.more[1].url.target
+        assert load(["load", "-z", "1s", "--rand-regex-url", "h/\\d"])?.more.len() == 9_999
+        assert refused(["load", "--rand-regex-url", "http://127.0.0.1/"]).contains("a dot in the host is written \\.")
+        assert refused(["load", "--max-repeat", "2", "h/"]).contains("need --rand-regex-url")
+        assert refused(["load", "--rand-regex-url", "-Z", "x", "h/"]).contains("cannot be combined")
+        assert run(["load", "--rand-regex-url", "--max-repeat", "1", "--dump-urls", "3", "h/a{2,}"])? is .Help(text) && text == "h/aa\nh/aa\nh/aa\n"
+    }
+}
+
+test "load: headers for the proxy" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let l = load(["load", "--proxy=p:1", "--proxy-header", "X-Team: core", "--proxy-header=X-B:", "h/"])?
+        assert l.proxy_headers == [rush.core.Header { name: "X-Team", value: "core" }, rush.core.Header { name: "X-B", value: "" }]
+        assert refused(["load", "--proxy-header", "X-A:1", "h/"]).contains("needs --proxy")
+        for bad in ["X-A", ":1", "X A:1", "X-A:1\n2"] { assert refused(["load", "--proxy=p:1", "--proxy-header", bad.clone(), "h/"]).starts_with("invalid value") }
+        assert refused(["--proxy-header", "X-A:1", "h/"]).contains("load")
     }
 }

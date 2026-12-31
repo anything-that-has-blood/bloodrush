@@ -22,6 +22,14 @@ Write `socks5://`, or `socks5h://` if the proxy should look up the host name. A 
 bloodrush --proxy=all:socks5h://ada:secret@localhost:1080 https://example.com
 ```
 
+## Load tests
+
+`bloodrush load` takes the same proxies. For `https://` URLs, for `--http2` and for SOCKS5, each connection has a tunnel of its own, and the time to open it counts as time to connect. `--proxy-header` sends a header to an HTTP proxy:
+
+```sh
+bloodrush load -z 10s --proxy=https:http://localhost:3128 --proxy-header X-Team:core https://example.com
+```
+
 ## Proxies from the environment
 
 Without `--proxy`, Bloodrush uses the proxy in `http_proxy` or `https_proxy`, depending on the URL, or else the one in `all_proxy`. `no_proxy` is a list of exceptions separated by commas: a host also stands for its subdomains, an entry can have a port, and `*` turns proxies off. The names work in upper case too. With `--follow`, the proxy is chosen again for the address of each redirect.

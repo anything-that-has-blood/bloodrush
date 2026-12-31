@@ -1,0 +1,46 @@
+namespace rush.cli
+
+/// Whether `count` texts of the expression all fit, and how many different ones there are.
+priv fn made(text: str, fits: fn(str) -> bool) -> u64 needs { std.sys.Random } fails { Usage } {
+    let seen: Vec<str> = []
+    for t in random_urls(text, 4, 300)? {
+        assert fits(t)
+        if !seen.contains(t) { seen.push(t.clone()) }
+    }
+    seen.len()
+}
+
+priv fn why(text: str) -> str needs { std.sys.Random } { match try random_urls(text, 4, 1) { .Ok(_) => "ok", .Err(e) => describe(e) } }
+
+test "random texts match their expression" {
+    provide { std.sys.Random.Fixed } {
+        assert made("http://h/a\\.b", { t => t == "http://h/a.b" })? == 1
+        assert made("^x(a|bc|)$", { t => t == "xa" || t == "xbc" || t == "x" })? == 3
+        assert made("[0-3]", { t => t == "0" || t == "1" || t == "2" || t == "3" })? == 4
+        assert made("(?:ab){2}", { t => t == "abab" })? == 1
+        assert made("a*", { t => t.len() <= 4 && t.replace("a", "").is_empty() })? == 5
+        assert made("a+?", { t => t.len() >= 1 && t.len() <= 4 })? == 4
+        assert made("a{6,}", { t => t.len() == 6 })? == 1
+        assert made("a{1,3}b?", { t => t.len() >= 1 && t.len() <= 4 })? == 6
+        assert made("\\d\\w\\W", { t => t.len() == 3 && t.ends_with("-") })? > 100
+        assert made("[^a-zA-Z0-9]", { t => t == "-" || t == "_" })? == 2
+        assert made("[]\\]a-]", { t => t == "]" || t == "a" || t == "-" })? == 3
+        assert made("é+", { t => t.replace("é", "").is_empty() })? == 4
+        // Nothing that would need an escape in a URL.
+        assert made("...", { t => t.len() == 3 && !t.contains("/") && !t.contains("%") && !t.contains(" ") })? > 250
+    }
+}
+
+test "expressions that cannot be read are refused with the place" {
+    provide { std.sys.Random.Fixed } {
+        for (text, reason) in [("a(b", "a ( without a ), at character 2"), ("a)b", "a ) without a ("), ("[a", "a [ without a ]"), ("*a", "nothing to repeat"), ("a**", "nothing to repeat"),
+            ("a{2,1}", "a { } that is not valid"), ("a{x}", "a { } without a number"), ("a{2", "a { } that is not valid"), ("a\\", "a \\ at its end"), ("a\\1", "an escape that is not supported"),
+            ("(?=a)", "a kind of group"), ("[z-a]", "a range"), ("a^b", "an anchor"), ("[^\\w-]", "nothing matches")] {
+            assert why(text).contains(reason)
+        }
+        assert why("((a{99}){99}){99}").contains("more than 8192 bytes")
+        let deep = ""
+        for _i in 0..60 { deep.push("(") }
+        assert why(deep).contains("too many groups")
+    }
+}

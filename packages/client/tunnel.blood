@@ -1,0 +1,158 @@
+/// The way through a proxy, as a conversation of bytes in memory: whoever holds the socket moves them. Single requests wait
+/// for each answer, the connections of a load test go on when one arrives.
+namespace rush.client
+
+@derive(Copy)
+pub enum ProxyKind { Http, Socks { remote_dns: bool } }
+
+pub struct Proxy { pub kind: ProxyKind, pub host: str, pub port: u16, pub user: str, pub password: str }
+
+/// `http://`, `socks5://` and `socks5h://`, with user and password if need be. Without a scheme it is
+/// an HTTP proxy.
+pub fn parse_proxy(text: str) -> Proxy fails { rush.core.NetError } {
+    let full = if text.contains("://") { text.clone() } else { "http://$text" }
+    let url = std.url.parse(full) catch { _ => fail .Protocol { detail: "the proxy address is not a valid URL" } }
+    let kind: ProxyKind = match std.text.ascii_lower_str(url.scheme) {
+        "http" => .Http,
+        // As in curl: with socks5h the proxy looks the name up.
+        "socks5" => .Socks { remote_dns: false },
+        "socks5h" => .Socks { remote_dns: true },
+        _ => fail .Protocol { detail: "a proxy must be an http://, socks5:// or socks5h:// address" }
+    }
+    let host = bare_host(url.host)
+    if host.is_empty() { fail .Protocol { detail: "the proxy address has no host" } }
+    let port = url.port ?? (if kind is .Http { 80 } else { 1080 })
+    Proxy { kind, host, port, user: decoded(url.username().to_owned()), password: decoded(url.password().to_owned()) }
+}
+
+/// The value of `Proxy-Authorization`, if the address of the proxy has a user.
+pub fn Proxy.login(p: Proxy) -> Option<str> {
+    if p.user.is_empty() && p.password.is_empty() { return .None }
+    let pair = "${p.user}:${p.password}"
+    .Some("Basic ${std.enc.base64_str(pair, .Standard)}")
+}
+
+/// What is said to the proxy, the same for every connection. `to` is the server, for messages.
+pub struct Tunnel { pub to: str, priv first: std.bytes.Bytes, priv login: std.bytes.Bytes, priv ask: std.bytes.Bytes, priv begin: TunnelStage }
+
+/// The answer that comes next.
+@derive(Copy, Eq, Show)
+pub enum TunnelStage { Method, Login, Socks, Head, Open }
+
+/// A tunnel through `proxy` to the server of `url`. SOCKS5 gets `address` in place of the name, if there is one. `headers`
+/// go to an HTTP proxy.
+pub fn Tunnel.new(proxy: Proxy, url: rush.core.Url, address: Option<std.sys.SocketAddr>, headers: [rush.core.Header]) -> Tunnel fails { rush.core.NetError } {
+    let to = "${url_host(url.host)}:${url.port}"
+    let first = std.bytes.Bytes.new()
+    let login = std.bytes.Bytes.new()
+    let ask = std.bytes.Bytes.new()
+    if proxy.kind is .Http {
+        first.push_str("CONNECT ")
+        push_target(to, mut first)
+        first.push_str(" HTTP/1.1\r\n")
+        push_field("Host", to, mut first)
+        if proxy.login() is .Some(value) { push_field("Proxy-Authorization", value, mut first) }
+        for h in headers { push_field(h.name, h.value, mut first) }
+        first.push_str("\r\n")
+        return Tunnel { to, first, login, ask, begin: .Head }
+    }
+    if proxy.user.len() > 255 || proxy.password.len() > 255 { fail .Protocol { detail: "the user or password for the proxy is too long" } }
+    if proxy.user.is_empty() { first.push_bytes(b"\x05\x01\x00") } else {
+        first.push_bytes(b"\x05\x02\x00\x02")
+        login.push_byte(1)
+        login.push_byte(proxy.user.len().to_u8())
+        login.push_str(proxy.user)
+        login.push_byte(proxy.password.len().to_u8())
+        login.push_str(proxy.password)
+    }
+    ask.push_bytes(b"\x05\x01\x00")
+    match address {
+        .Some(a) => match a.ip() {
+            .V4(v4) => {
+                ask.push_byte(1)
+                ask.push_bytes(v4.octets())
+            }
+            .V6(v6) => {
+                ask.push_byte(4)
+                ask.push_bytes(v6.octets())
+            }
+        }
+        .None => {
+            if url.host.len() > 255 { fail .Protocol { detail: "the host name is too long for SOCKS5" } }
+            ask.push_byte(3)
+            ask.push_byte(url.host.len().to_u8())
+            ask.push_str(url.host)
+        }
+    }
+    ask.push_u16_be(url.port)
+    Tunnel { to, first, login, ask, begin: .Method }
+}
+
+/// Puts the first message into `out`.
+pub fn Tunnel.start(t: Tunnel, mut out: std.bytes.Bytes) -> TunnelStage {
+    out.push_bytes(t.first.view_of())
+    t.begin
+}
+
+/// Takes the answers that are complete out of `inbox`, and puts what comes next into `out`. Once the stage is `Open`, `inbox`
+/// holds only what the server itself has said.
+pub fn Tunnel.step(t: Tunnel, mut stage: TunnelStage, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { rush.core.NetError } {
+    while true {
+        match stage {
+            .Open => return,
+            .Method => {
+                if inbox.len() < 2 { return }
+                if inbox.byte(0) != 5 { fail t.refused("the proxy does not speak SOCKS5") }
+                match inbox.byte(1) {
+                    0 => { out.push_bytes(t.ask.view_of()); stage = .Socks }
+                    2 if !t.login.is_empty() => { out.push_bytes(t.login.view_of()); stage = .Login }
+                    _ => fail t.refused("the proxy asks for a login that was not given")
+                }
+                inbox.consume(2)
+            }
+            .Login => {
+                if inbox.len() < 2 { return }
+                if inbox.byte(1) != 0 { fail t.refused("the proxy refused the user or password") }
+                inbox.consume(2)
+                out.push_bytes(t.ask.view_of())
+                stage = .Socks
+            }
+            .Socks => {
+                if inbox.len() < 2 { return }
+                if inbox.byte(0) != 5 { fail t.refused("the proxy does not speak SOCKS5") }
+                if inbox.byte(1) != 0 { fail t.refused(socks_text(inbox.byte(1))) }
+                if inbox.len() < 5 { return }
+                // The address that the proxy uses, which is of no interest here, and its port.
+                let size: u64 = match inbox.byte(3) {
+                    1 => 10,
+                    4 => 22,
+                    3 => 7 + inbox.byte(4).to_u64(),
+                    _ => fail t.refused("the proxy does not speak SOCKS5")
+                }
+                if inbox.len() < size { return }
+                inbox.consume(size)
+                stage = .Open
+            }
+            .Head => {
+                let .Some((head, size)) = parse_head_from(inbox.view_of(), 0)? else { return }
+                inbox.consume(size)
+                if head.status < 200 && head.status != 101 { continue }
+                if head.status < 200 || head.status > 299 { fail t.refused("the proxy answered ${head.status} ${printable(head.reason)}") }
+                stage = .Open
+            }
+        }
+    }
+}
+
+pub fn Tunnel.refused(t: Tunnel, detail: str) -> rush.core.NetError { .Connect { address: t.to.clone(), detail: detail.clone() } }
+
+priv fn socks_text(code: u8) -> str {
+    match code {
+        2 => "the proxy does not allow this connection",
+        3 => "the proxy cannot reach the network",
+        4 => "the proxy cannot reach the host",
+        5 => "the server refused the connection of the proxy",
+        6 => "the connection of the proxy took too long",
+        _ => "the proxy could not connect (SOCKS5 error $code)",
+    }
+}

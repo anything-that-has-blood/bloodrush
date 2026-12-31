@@ -1,0 +1,53 @@
+namespace rush.client
+
+priv fn u_url(host: str) -> rush.core.Url { rush.core.Url { scheme: .Https, host: host.clone(), port: 443, target: "/" } }
+
+/// Lets the proxy say `answers` one byte at a time, and returns everything that it was told and what was left over.
+priv fn u_talk(proxy: str, host: str, address: Option<std.sys.SocketAddr>, headers: [rush.core.Header], answers: [u8]) -> (str, str, TunnelStage) fails { rush.core.NetError } {
+    let t = Tunnel.new(parse_proxy(proxy)?, u_url(host), address, headers)?
+    let out = std.bytes.Bytes.new()
+    let stage = t.start(mut out)
+    let inbox = std.bytes.Bytes.new()
+    for b in answers {
+        inbox.push_byte(b)
+        t.step(mut stage, mut inbox, mut out)?
+    }
+    (std.enc.hex_str(out.view_of()), text_of(inbox.view_of()), stage)
+}
+
+priv fn u_why(proxy: str, answers: [u8]) -> str { match (try u_talk(proxy, "h", .None, [], answers)) { .Err(.Connect { address, detail }) => "$address: $detail", .Err(e) => "$e", .Ok(_) => "ok" } }
+
+test "a tunnel through an HTTP proxy" {
+    let team = rush.core.Header { name: "X-Team", value: "core" }
+    let (told, left, stage) = u_talk("http://a:b@p", "::1", .None, [team], "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nVia: x\r\n\r\nhi")?
+    assert told == std.enc.hex_str("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\nProxy-Authorization: Basic YTpi\r\nX-Team: core\r\n\r\n")
+    assert left == "hi" && stage == .Open
+    assert u_why("http://p", "HTTP/1.1 403 No\r\n\r\n") == "h:443: the proxy answered 403 No"
+    assert u_why("http://p", "SSH-2.0\r\n").contains("HTTP/1.1")
+}
+
+test "a tunnel through a SOCKS5 proxy" {
+    // The name goes to the proxy; its own address comes back as a name, an IPv4 or an IPv6 one.
+    let bounds: [[u8]; 3] = [b"\x05\x00\x00\x03\x02ab\x00\x50", b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50", b"\x05\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x50"]
+    for bound in bounds {
+        let answers = b"\x05\x00".to_vec()
+        for b in bound { answers.push(b) }
+        answers.push('x')
+        let (told, left, stage) = u_talk("socks5h://p", "h", .None, [], answers)?
+        assert told == "05010005010003016801bb"
+        assert left == "x" && stage == .Open
+    }
+    let v4 = std.sys.SocketAddr.parse_ip("10.0.0.1", 443)?
+    let (told, _, stage) = u_talk("socks5://u:p@p", "h", .Some(v4), [], b"\x05\x02\x01\x00")?
+    assert told == "050200020101750170050100010a00000101bb" && stage == .Socks
+}
+
+test "what a SOCKS5 proxy can refuse" {
+    assert u_why("socks5h://p", b"\x05\x02").contains("a login that was not given")
+    assert u_why("socks5h://u:p@p", b"\x05\xff").contains("a login that was not given")
+    assert u_why("socks5h://u:p@p", b"\x05\x02\x01\x01").contains("refused the user or password")
+    assert u_why("socks5h://p", b"\x05\x00\x05\x05") == "h:443: the server refused the connection of the proxy"
+    assert u_why("socks5h://p", b"\x05\x00\x05\x09").contains("SOCKS5 error 9")
+    assert u_why("socks5h://p", b"\x04\x00").contains("does not speak SOCKS5")
+    assert u_why("socks5h://p", b"\x05\x00\x05\x00\x00\x09\x00").contains("does not speak SOCKS5")
+}

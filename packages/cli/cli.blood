@@ -1,7 +1,7 @@
 /// The command line of Bloodrush: arguments become a complete `rush.core.Plan`, or a `Usage` that says what is wrong.
 namespace rush.cli
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 pub struct Input {
     /// Without the name of the program.
@@ -63,7 +63,14 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
 
     let line = read_words(words, command)?
     let kind = s.kind
-    let urls: Vec<str> = if s.urls_from_file { file_lines("--urls-from-file", line.url, input.home)? } else { [line.url.clone()] }
+    if s.dump_urls > 0 {
+        let text = ""
+        for u in random_urls(line.url, (s.max_repeat ?? 4).to_u64(), s.dump_urls.to_u64())? { text.push(u); text.push("\n") }
+        return .Help(text)
+    }
+    let urls: Vec<str> = if s.random_urls {
+        random_urls(line.url, (s.max_repeat ?? 4).to_u64(), std.num.min(RANDOM_URLS, if s.duration is .Some(_) { RANDOM_URLS } else { std.num.max(s.requests ?? 200, 1u64) }))?
+    } else if s.urls_from_file { file_lines("--urls-from-file", line.url, input.home)? } else { [line.url.clone()] }
     let address = parse_address(urls[0], s.default_scheme, s.path_as_is)?
     if input.password is .Some(password) && s.auth is .Some(user) { s.auth = .Some("$user:$password") }
     let items = read_items(line.items, kind, input.home, input.stdin)?
@@ -110,7 +117,8 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         for i in 1..urls.len() {
             let other = parse_address(urls[i], s.default_scheme, s.path_as_is)?.url
             if other.host != request.url.host || other.port != request.url.port || other.scheme != request.url.scheme {
-                fail .Conflict { message: "the URLs of a load test must have the same scheme, host and port, but ${line.url} has '${urls[0]}' and '${urls[i]}'" }
+                let hint = if s.random_urls { ". In a regular expression, a dot in the host is written \\." } else { "" }
+                fail .Conflict { message: "the URLs of a load test must have the same scheme, host and port, but ${line.url} has '${urls[0]}' and '${urls[i]}'$hint" }
             }
             add_query(mut other, items.query)
             more.push(rush.core.Request { url: move other, ..request.clone() })
@@ -135,6 +143,7 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
             burst: if s.burst_delay > 0 { .Some(rush.core.Burst { size: s.burst_size, delay: s.burst_delay }) } else { .None },
             wait: s.wait,
             goal,
+            proxy_headers: s.proxy_headers.clone(),
             family: s.family,
             unit: s.unit.clone(),
             frames: s.frames,
@@ -201,6 +210,9 @@ priv fn check_options(s: Settings) fails { Usage } {
     if s.requests.is_some() && s.duration.is_some() { fail .Conflict { message: "-n and -z cannot be combined: the run ends after a number of requests or after a time" } }
     if s.streams > 1 && !s.http2 { fail .Conflict { message: "-p needs --http2: only HTTP/2 has several requests at a time on one connection" } }
     if s.urls_from_file && s.body_lines.is_some() { fail .Conflict { message: "--urls-from-file and -Z cannot be combined" } }
+    if s.random_urls && (s.urls_from_file || s.body_lines.is_some()) { fail .Conflict { message: "--rand-regex-url cannot be combined with --urls-from-file or -Z" } }
+    if !s.random_urls && (s.max_repeat.is_some() || s.dump_urls > 0) { fail .Conflict { message: "--max-repeat and --dump-urls need --rand-regex-url" } }
+    if s.proxy_headers.len() > 0 && s.proxies.is_empty() { fail .Conflict { message: "--proxy-header needs --proxy" } }
     if s.burst_size > 1 && s.burst_delay == 0 { fail .Conflict { message: "--burst-rate needs --burst-delay" } }
     if s.burst_delay > 0 && s.rate > 0 { fail .Conflict { message: "--burst-delay and -q cannot be combined" } }
     if s.connect_to.len() > 0 && s.unix_socket.is_some() { fail .Conflict { message: "--connect-to and --unix-socket cannot be combined" } }

@@ -23,6 +23,13 @@ test "a chunked body is framed once" {
     assert wire_of(l)?.ends_with("\r\n\r\n1a\r\naaaaaaaaaaaaaaaaaaaaaaaaaa\r\n0\r\n\r\n")
 }
 
+test "an HTTP proxy gets its headers with each request" {
+    let l = sample(.Text)
+    l.transport.proxy = .Some("http://p")
+    l.proxy_headers = [header("X-Team", "core")]
+    assert wire_of(l)?.contains("\r\nX-Team: core\r\n")
+}
+
 test "a proxy gets the whole address" {
     let l = sample(.Text)
     l.request.url.port = 8080
@@ -39,9 +46,12 @@ test "what load can't do is refused before anything is sent" {
     let none = sample(.Text)
     none.connections = 0
     assert (try check_plan(none)) is .Err(_)
+    // Through a tunnel the server gets the request as if there were no proxy.
     let socks = sample(.Text)
     socks.transport.proxy = .Some("socks5://localhost:1080")
-    assert (try encode(socks, socks.request)) is .Err(_)
+    assert wire_of(socks)?.starts_with("GET / HTTP/1.1") && encode(socks, socks.request)?.port == 1080
+    socks.proxy_headers = [header("X-Team", "core")]
+    assert (try check_plan(socks)) is .Err(_)
     let broken = sample(.Text)
     broken.request.headers.push(header("X", "a\r\nY: b"))
     assert (try encode(broken, broken.request)) is .Err(_)

@@ -17,6 +17,7 @@ priv linear struct Pipe {
     link: Link,
     /// Tells events of this connection from late ones of an earlier descriptor in the same slot.
     turn: u32,
+    stage: rush.client.TunnelStage,
     failures: u32,
     dialed: u64,
     connected: u64,
@@ -39,6 +40,7 @@ priv linear struct Pipe {
 priv linear struct Mux {
     plan: Plan,
     address: Address,
+    tunnel: Option<rush.client.Tunnel>,
     calls: Vec<Call>,
     config: http.H2Config,
     control: std.sync.Shared<Control>,
@@ -63,7 +65,7 @@ priv linear struct Mux {
 
 /// Runs the thread's share of the load and sends `Message.End`.
 fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let Job { plan, address, calls, control, out, client, .. } = move job
+    let Job { plan, address, tunnel, calls, control, out, client, .. } = move job
     let poll = std.sys.Poll.open() catch { e => {
         let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
         std.sync.Shared.release(move control)
@@ -82,7 +84,7 @@ fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.s
         connection_window: WINDOW_BYTES,
     }
     let m = Mux {
-        plan, address: move address, calls: move calls, config, control: move control, out: move out, poll: move poll,
+        plan, address: move address, tunnel: move tunnel, calls: move calls, config, control: move control, out: move out, poll: move poll,
         pipes: Vec.with_capacity<Pipe>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections * plan.streams + 1), busy: 0, dirty: [],
         rx: std.bytes.Bytes.with_capacity(if client is .Some(_) { RX_BYTES + RECORD_BYTES } else { 0 }), client: move client,
         plain: std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
@@ -90,7 +92,7 @@ fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.s
     }
     for _i in 0..plan.connections {
         m.pipes.push_linear(Pipe {
-            fd: .None, link: .Down, turn: 0, failures: 0, dialed: 0, connected: 0, due: NEVER, secure: Secure.new(), conn: [],
+            fd: .None, link: .Down, turn: 0, stage: .Open, failures: 0, dialed: 0, connected: 0, due: NEVER, secure: Secure.new(), conn: [],
             rest: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), gone: 0, writes: false, flights: [], dirty: false,
         })
     }
@@ -238,8 +240,32 @@ priv fn Mux.refused(mut m: Mux, i: u64, e: std.sys.IoError) needs { std.sys.Net 
     m.lost(i, kind_of(e, .Connect))
 }
 
-/// The server has accepted: go on with TLS, or with the requests.
+/// The server or its proxy has accepted.
 priv fn Mux.reached(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let entered = match m.tunnel { .None => { m.through(i); return }, .Some(t) => match m.pipes[i].fd { .Some(fd) => try enter(t, fd), .None => return } }
+    m.pipes[i].link = .Tunneling
+    match entered { .Ok(stage) => m.pipes[i].stage = stage, .Err(_) => m.lost(i, .Connect) }
+}
+
+/// The proxy has answered. The server may already have sent its settings behind that, which stay in `rest`.
+priv fn Mux.tunnel_on(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let rest = std.mem.take(mut m.pipes[i].rest)
+    let from = m.pipes[i].stage
+    let moved = match m.tunnel { .Some(t) => match m.pipes[i].fd { .Some(fd) => try advance(t, fd, from, mut rest), .None => return }, .None => return }
+    match moved {
+        .Err(_) => m.lost(i, .Connect),
+        .Ok(stage) => {
+            m.pipes[i].stage = stage
+            let early = !rest.is_empty()
+            m.pipes[i].rest = move rest
+            if stage != .Open { return }
+            if early && m.client is .Some(_) { m.lost(i, .Protocol) } else { m.through(i) }
+        },
+    }
+}
+
+/// The way to the server is open: go on with TLS, or with the requests.
+priv fn Mux.through(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if m.client is .None { m.up(i); return }
     let .Some(seed) = fresh_seed() else { m.lost(i, .Tls); return }
     m.pipes[i].link = .Securing
@@ -324,6 +350,7 @@ priv fn Mux.handle(mut m: Mux, ev: std.sys.PollEvent) needs { std.sys.Net, std.s
             std.sys.Poll.modify(mut m.poll, raw, token, .of(.Readable)) catch { e => { m.lost(i, kind_of(e, .Io)); return } }
             m.reached(i)
         },
+        .Tunneling => m.tunnel_on(i),
         .Securing | .Ready => {
             if ev.writable && !m.flush(i) { return }
             if ev.readable || ev.hangup || ev.error { m.receive(i) }
@@ -488,7 +515,7 @@ priv fn Mux.row(mut m: Mux, i: u64, f: Flight, first: u64, now: u64, error: Opti
 /// The connection ended. Requests that ran on it have failed, those that wait get another one. After a
 /// failure to connect it rests, longer each time.
 priv fn Mux.lost(mut m: Mux, i: u64, kind: ErrorKind) needs { std.sys.Net } {
-    let connecting = m.pipes[i].link == .Connecting || m.pipes[i].link == .Securing
+    let connecting = m.pipes[i].link == .Connecting || m.pipes[i].link == .Tunneling || m.pipes[i].link == .Securing
     let k = m.pipes[i].flights.len()
     while k > 0 {
         k -= 1

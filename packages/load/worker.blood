@@ -61,13 +61,15 @@ enum Message {
 enum Address { Tcp(std.sys.SocketAddr), Unix(str) }
 
 /// The requests are in `payloads` for HTTP/1.1, and in `calls` for HTTP/2.
-linear struct Job { plan: Plan, address: Address, payloads: Vec<std.bytes.Bytes>, calls: Vec<Call>, control: std.sync.Shared<Control>, out: std.sync.Sink<Message>, client: Option<tls.Client> }
+linear struct Job { plan: Plan, address: Address, tunnel: Option<rush.client.Tunnel>, payloads: Vec<std.bytes.Bytes>, calls: Vec<Call>, control: std.sync.Shared<Control>, out: std.sync.Sink<Message>, client: Option<tls.Client> }
 
 @derive(Copy, Eq, Show)
 priv enum Link {
     Down,
     Resting,
     Connecting,
+    /// The proxy connects to the server.
+    Tunneling,
     /// The TLS handshake.
     Securing,
     Ready,
@@ -81,6 +83,8 @@ priv linear struct Conn {
     link: Link,
     /// Tells events of this connection from late ones of an earlier descriptor in the same slot.
     turn: u32,
+    /// While `Tunneling`; `secure.rest` has the start of the answer.
+    stage: rush.client.TunnelStage,
     /// Failed attempts to connect in a row.
     failures: u32,
     /// Which of the requests it sends.
@@ -156,6 +160,7 @@ priv fn claim(plan: Plan, control: std.sync.Shared<Control>) -> (u64, u64) {
 priv linear struct Worker {
     plan: Plan,
     address: Address,
+    tunnel: Option<rush.client.Tunnel>,
     payloads: Vec<std.bytes.Bytes>,
     control: std.sync.Shared<Control>,
     out: std.sync.Sink<Message>,
@@ -182,7 +187,7 @@ priv linear struct Worker {
 
 /// Runs the thread's share of the load and sends `Message.End`.
 fn work(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let Job { plan, address, payloads, control, out, client, .. } = move job
+    let Job { plan, address, tunnel, payloads, control, out, client, .. } = move job
     let poll = std.sys.Poll.open() catch { e => {
         let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
         std.sync.Shared.release(move control)
@@ -192,14 +197,14 @@ fn work(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.
     } }
     let sealed = client is .Some(_)
     let w = Worker {
-        plan, address: move address, payloads: move payloads, control: move control, out: move out, poll: move poll,
+        plan, address: move address, tunnel: move tunnel, payloads: move payloads, control: move control, out: move out, poll: move poll,
         conns: Vec.with_capacity<Conn>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections + 1), busy: 0,
         rx: std.bytes.Bytes.with_capacity(if sealed { RX_BYTES + RECORD_BYTES } else { RX_BYTES }), client: move client,
         plain: if sealed { std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES) } else { std.bytes.Bytes.new() }, rows: std.bytes.Bytes.new(), stats: Stats.new(),
         pace: Pace {}, finished: false, patient: true, next_due: NEVER, fatal: .None,
     }
     for i in 0..plan.connections {
-        w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, failures: 0, which: 0, sent: 0, started: 0, began: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless), secure: Secure.new() })
+        w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, stage: .Open, failures: 0, which: 0, sent: 0, started: 0, began: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless), secure: Secure.new() })
         w.free.push_back(i)
     }
     w.run()
@@ -357,8 +362,33 @@ priv fn Worker.refused(mut w: Worker, i: u64, e: std.sys.IoError) needs { std.sy
     w.fail(i, kind_of(e, .Connect))
 }
 
-/// The server has accepted: go on with TLS, or with the request.
+/// The server or its proxy has accepted.
 priv fn Worker.reached(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let entered = match w.tunnel { .None => { w.through(i); return }, .Some(t) => match w.conns[i].fd { .Some(fd) => try enter(t, fd), .None => return } }
+    w.conns[i].link = .Tunneling
+    match entered { .Ok(stage) => w.conns[i].stage = stage, .Err(_) => w.fail(i, .Connect) }
+}
+
+/// The proxy has answered.
+priv fn Worker.tunnel_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let rest = std.mem.take(mut w.conns[i].secure.rest)
+    let from = w.conns[i].stage
+    let moved = match w.tunnel { .Some(t) => match w.conns[i].fd { .Some(fd) => try advance(t, fd, from, mut rest), .None => return }, .None => return }
+    match moved {
+        .Err(_) => w.fail(i, .Connect),
+        .Ok(stage) => {
+            w.conns[i].stage = stage
+            let early = !rest.is_empty()
+            w.conns[i].secure.rest = move rest
+            if stage != .Open { return }
+            // Neither HTTP/1.1 nor TLS lets the server speak first.
+            if early { w.fail(i, .Protocol) } else { w.through(i) }
+        },
+    }
+}
+
+/// The way to the server is open: go on with TLS, or with the request.
+priv fn Worker.through(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if w.client is .None { w.up(i); return }
     let .Some(seed) = fresh_seed() else { w.fail(i, .Tls); return }
     w.conns[i].link = .Securing
@@ -450,6 +480,7 @@ priv fn Worker.handle(mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net,
                 .Err(e) => w.refused(i, e),
             }
         },
+        .Tunneling => w.tunnel_on(i),
         .Securing => {
             let turn = w.conns[i].turn
             if ev.writable && !w.push_out(i) { return }
@@ -606,7 +637,7 @@ priv fn Worker.next(mut w: Worker, i: u64, now: u64) needs { std.sys.Net, std.sy
 
 /// The request of connection `i` failed. After a failure to connect it rests, longer each time.
 priv fn Worker.fail(mut w: Worker, i: u64, kind: ErrorKind) needs { std.sys.Net } {
-    let connecting = w.conns[i].link == .Connecting || w.conns[i].link == .Securing
+    let connecting = w.conns[i].link == .Connecting || w.conns[i].link == .Tunneling || w.conns[i].link == .Securing
     w.stats.errors[kind.index()] += 1
     w.busy -= 1
     if w.plan.rows { let now = std.perf.now_ns(); w.row(i, now, now, .Some(kind)) }
@@ -627,7 +658,7 @@ priv fn Worker.drop_conn(mut w: Worker, i: u64) needs { std.sys.Net } {
     w.conns[i].link = .Down
     w.conns[i].due = NEVER
     w.conns[i].reader.reset()
-    if w.client is .Some(_) { w.conns[i].secure.reset() }
+    if w.client is .Some(_) || w.tunnel is .Some(_) { w.conns[i].secure.reset() }
 }
 
 /// Ends what is due by `now` and finds out when the next one is.
@@ -639,7 +670,7 @@ priv fn Worker.expire(mut w: Worker, now: u64) needs { std.sys.Net } {
             match w.conns[i].link {
                 .Resting => { w.conns[i].link = .Down; w.conns[i].due = NEVER; w.free.push_back(i) },
                 .Closing => { w.patient = false; w.drop_conn(i); w.free.push_back(i) },
-                .Connecting | .Securing => w.fail(i, .ConnectTimeout),
+                .Connecting | .Tunneling | .Securing => w.fail(i, .ConnectTimeout),
                 .Busy => w.fail(i, .Timeout),
                 .Down | .Ready => w.conns[i].due = NEVER,
             }

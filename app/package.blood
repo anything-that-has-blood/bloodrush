@@ -1,7 +1,7 @@
 /// The program: reads the command line, asks the other packages to do the work, and prints.
 Package {
     name: "bloodrush"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "bloodrush.main"
     // Whose turn it is on the terminal. `std` has no function for it.
     ffi: Ffi { symbols: ["tcgetpgrp", "getpgrp"] }

@@ -11,9 +11,11 @@ pub fn run(load: rush.core.Load) -> Stats
     let (first, payloads, calls) = encode_all(load)?
     let (host, port) = match load.goal { .Some(g) => (g.0.clone(), g.1), .None => (first.host.clone(), first.port) }
     let (names, dns) = if load.transport.unix_socket is .Some(_) { ([""].to_vec(), 0u64) } else { look_up(host, load.family)? }
+    let (tunnel, detour) = tunnel_of(load)?
+    dns += detour
     let trust: Option<Trust> = if load.request.url.scheme == .Https { .Some(load_trust(load)?) } else { .None }
     defer { if move trust is .Some(t) { t.free() } }
-    let address = find_server(load, names, port, trust)?
+    let address = find_server(load, names, port, tunnel, trust)?
     let connections = load.connections.to_u64()
     let threads = std.num.clamp(if load.threads == 0 { usual_threads(connections * load.streams.to_u64(), trust is .Some(_) || load.transport.http2) } else { load.threads.to_u64() }, 1u64, connections)
     let rows: Option<std.os.Fd> = if load.report == .Csv { open_rows(load.file)? } else { .None }
@@ -40,7 +42,7 @@ pub fn run(load: rush.core.Load) -> Stats
     let handles = Vec.new_linear<std.sys.Thread<()>>()
     for index in 0..threads {
         let share = Plan { index, connections: connections / threads + (if index < connections % threads { 1 } else { 0 }), ..plan }
-        let job = Job { plan: share, address: address.clone(), payloads: payloads.clone(), calls: calls.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
+        let job = Job { plan: share, address: address.clone(), tunnel: tunnel.clone(), payloads: payloads.clone(), calls: calls.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
         match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => run_thread(move j) }) {
             .Ok(t) => handles.push_linear(move t),
             .Err(e) => {
@@ -167,7 +169,7 @@ priv fn of_family(host: str, names: [str], family: Option<rush.core.Family>) -> 
 
 /// The first address that accepts a connection, so that a server that isn't there is an error right away
 /// and not a report full of failures.
-priv fn find_server(load: rush.core.Load, names: [str], port: u16, trust: Option<Trust>) -> Address needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
+priv fn find_server(load: rush.core.Load, names: [str], port: u16, tunnel: Option<rush.client.Tunnel>, trust: Option<Trust>) -> Address needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
     let timeout = load.transport.connect_timeout
     let last: rush.core.NetError = .Closed
     let limit: Option<std.os.Timespec> = if timeout == 0 { .None } else { .Some(std.os.Timespec { sec: (timeout / 1_000_000_000).to_i64(), nsec: (timeout % 1_000_000_000).to_i64() }) }
@@ -178,6 +180,10 @@ priv fn find_server(load: rush.core.Load, names: [str], port: u16, trust: Option
         }
         match (try address.reach(limit)) {
             .Ok(fd) => {
+                if tunnel is .Some(t) && (try try_tunnel(fd, t, timeout)) is .Err(e) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e.clone()
+                }
                 let secured: Result<(), rush.core.NetError> = match client_of(trust) {
                     .Some(c) => { let r = try try_handshake(fd, c, load.request.url.host, load.transport.http2, timeout); c.close(); r },
                     .None => .Ok(()),

@@ -1,0 +1,208 @@
+/// `--rand-regex-url`: makes texts that match a regular expression.
+namespace rush.cli
+
+/// How many URLs are made. They take turns, so that nothing has to be made while the test runs.
+priv const RANDOM_URLS: u64 = 10_000
+/// The longest URL, against expressions such as `(((a{99}){99}){99})`.
+priv const LONGEST: u64 = 8_192
+
+priv enum Pattern {
+    /// Always the same.
+    Text(str),
+    /// One of these bytes.
+    One(Vec<u8>),
+    All(Vec<Pattern>),
+    /// One of them.
+    Either(Vec<Pattern>),
+    /// The first and only element, `min` to `max` times.
+    Repeat { of: Vec<Pattern>, min: u64, max: u64 },
+}
+
+/// The characters that `.` and classes such as `[^a]` choose from: they need no escape anywhere in a URL.
+priv fn plain_bytes() -> Vec<u8> { std.bytes.of_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") }
+
+priv struct Reading { text: Vec<u8>, at: u64 = 0, repeat: u64, depth: u64 = 0 }
+
+/// Reads an expression. `repeat` is how often `*`, `+` and `{n,}` repeat at most.
+priv fn read_pattern(text: str, repeat: u64) -> Pattern fails { Usage } {
+    let r = Reading { text: std.bytes.of_str(text), repeat }
+    let p = r.either()?
+    if r.at < r.text.len() { fail r.wrong("a ) without a (") }
+    p
+}
+
+priv fn Reading.wrong(r: Reading, what: str) -> Usage { .Conflict { message: "--rand-regex-url: the expression has $what, at character ${r.at + 1}" } }
+
+priv fn Reading.next(r: Reading) -> Option<u8> { if r.at < r.text.len() { .Some(r.text[r.at]) } else { .None } }
+
+priv fn Reading.either(mut r: Reading) -> Pattern fails { Usage } {
+    r.depth += 1
+    if r.depth > 50 { fail r.wrong("too many groups inside each other") }
+    let options = [r.all()?].to_vec()
+    while r.next() == .Some('|') { r.at += 1; options.push(r.all()?) }
+    r.depth -= 1
+    .Either(options)
+}
+
+priv fn Reading.all(mut r: Reading) -> Pattern fails { Usage } {
+    let parts: Vec<Pattern> = []
+    while r.next() is .Some(c) {
+        if c == '|' || c == ')' { break }
+        // The whole URL is made, so there is nothing before or after it.
+        if (c == '^' && r.at == 0) || (c == '$' && r.at + 1 == r.text.len()) { r.at += 1; continue }
+        let part = r.one()?
+        parts.push(r.repeated(part)?)
+    }
+    .All(parts)
+}
+
+priv fn Reading.one(mut r: Reading) -> Pattern fails { Usage } {
+    let c = r.text[r.at]
+    match c {
+        '(' => {
+            let from = r.at
+            r.at += 1
+            if r.next() == .Some('?') {
+                if r.at + 1 >= r.text.len() || r.text[r.at + 1] != ':' { fail r.wrong("a kind of group that is not supported") }
+                r.at += 2
+            }
+            let inner = r.either()?
+            if r.next() != .Some(')') { r.at = from; fail r.wrong("a ( without a )") }
+            r.at += 1
+            inner
+        }
+        '[' => .One(r.class()?),
+        '.' => { r.at += 1; .One(plain_bytes()) }
+        '*' | '+' | '?' | '{' => fail r.wrong("nothing to repeat"),
+        '^' | '$' => fail r.wrong("an anchor inside; write \\${std.text.from_utf8_lossy([c])} for the character"),
+        '\\' => { r.at += 1; r.escaped()? }
+        _ => {
+            let from = r.at
+            // A character outside ASCII has several bytes, which stay together.
+            r.at += 1
+            while r.at < r.text.len() && r.text[r.at] & 0xc0 == 0x80 { r.at += 1 }
+            .Text(std.text.from_utf8_lossy(r.text.view_of()[from..r.at]))
+        }
+    }
+}
+
+/// What follows a backslash.
+priv fn Reading.escaped(mut r: Reading) -> Pattern fails { Usage } {
+    let .Some(c) = r.next() else { fail r.wrong("a \\ at its end") }
+    if class_of(c) is .Some(set) { r.at += 1; return .One(set) }
+    if is_letter_or_digit(c) { fail r.wrong("an escape that is not supported") }
+    r.at += 1
+    .Text(std.text.from_utf8_lossy([c]))
+}
+
+priv fn is_letter_or_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn class_of(c: u8) -> Option<Vec<u8>> {
+    match c {
+        'd' => .Some([b for b in plain_bytes() if b >= '0' && b <= '9']),
+        'D' => .Some([b for b in plain_bytes() if b < '0' || b > '9']),
+        'w' => .Some([b for b in plain_bytes() if b != '-']),
+        'W' => .Some(std.bytes.of_str("-")),
+        _ => .None,
+    }
+}
+
+priv fn Reading.class(mut r: Reading) -> Vec<u8> fails { Usage } {
+    let from = r.at
+    r.at += 1
+    let not = r.next() == .Some('^')
+    if not { r.at += 1 }
+    let set: Vec<u8> = []
+    let first = true
+    while true {
+        let .Some(c) = r.next() else { r.at = from; fail r.wrong("a [ without a ]") }
+        r.at += 1
+        if c == ']' && !first { break }
+        first = false
+        if c >= 0x80 || c <= ' ' { fail r.wrong("a character in [ ] that a URL cannot have") }
+        let low = c
+        if c == '\\' {
+            let .Some(e) = r.next() else { r.at = from; fail r.wrong("a [ without a ]") }
+            if class_of(e) is .Some(more) { r.at += 1; for b in more { set.push(b) }; continue }
+            if is_letter_or_digit(e) { fail r.wrong("an escape that is not supported") }
+            r.at += 1
+            low = e
+        }
+        let high = low
+        if r.next() == .Some('-') && r.at + 1 < r.text.len() && r.text[r.at + 1] != ']' {
+            high = r.text[r.at + 1]
+            r.at += 2
+            if high == '\\' || high >= 0x80 || high < low { fail r.wrong("a range in [ ] that is not valid") }
+        }
+        for b in low..=high { set.push(b) }
+    }
+    let chosen = if not { [b for b in plain_bytes() if !set.contains(b)] } else { set }
+    if chosen.is_empty() { r.at = from; fail r.wrong("a [ ] that nothing matches") }
+    chosen
+}
+
+priv fn Reading.repeated(mut r: Reading, move part: Pattern) -> Pattern fails { Usage } {
+    let .Some(c) = r.next() else { return part }
+    let (min, max): (u64, u64) = match c {
+        '*' => (0, r.repeat),
+        '+' => (1, std.num.max(r.repeat, 1u64)),
+        '?' => (0, 1),
+        '{' => r.counts()?,
+        _ => return part,
+    }
+    if c != '{' { r.at += 1 }
+    // `+?` takes as few as possible, which means nothing here.
+    if r.next() == .Some('?') { r.at += 1 }
+    .Repeat { of: [move part], min, max }
+}
+
+/// `{2}`, `{2,}` or `{2,5}`.
+priv fn Reading.counts(mut r: Reading) -> (u64, u64) fails { Usage } {
+    let from = r.at
+    let end = from
+    while end < r.text.len() && r.text[end] != '}' { end += 1 }
+    let inside = std.text.from_utf8_lossy(r.text.view_of()[from + 1..std.num.max(end, from + 1)])
+    let parts = inside.split(",")
+    let min = std.num.parse_u64(parts[0].clone()) catch { _ => fail r.wrong("a { } without a number") }
+    let max = if parts.len() == 1 { min } else if parts[1].is_empty() { std.num.max(min, r.repeat) } else { std.num.parse_u64(parts[1].clone()) catch { _ => fail r.wrong("a { } without a number") } }
+    if end == r.text.len() || parts.len() > 2 || max < min || max > LONGEST { fail r.wrong("a { } that is not valid") }
+    r.at = end + 1
+    (min, max)
+}
+
+/// SplitMix64: fast, and good enough to pick characters.
+priv struct Dice { state: u64 }
+
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = d.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    (z ^ (z >> 31)) % n
+}
+
+priv fn Pattern.write(p: Pattern, mut dice: Dice, mut out: str) {
+    if out.len() > LONGEST { return }
+    match p {
+        .Text(t) => out.push(t),
+        .One(set) => out.push(std.text.from_utf8_lossy([set[dice.below(set.len())]])),
+        .All(parts) => for part in parts { part.write(mut dice, mut out) },
+        .Either(options) => options[dice.below(options.len())].write(mut dice, mut out),
+        .Repeat { of, min, max } => for _k in 0..min + dice.below(max - min + 1) { of[0].write(mut dice, mut out) },
+    }
+}
+
+priv fn random_urls(text: str, repeat: u64, count: u64) -> Vec<str> needs { std.sys.Random } fails { Usage } {
+    let pattern = read_pattern(text, repeat)?
+    let seed = std.sys.Random.bytes(8) catch { _ => fail .NoRandom }
+    let dice = Dice { state: 0 }
+    for b in seed { dice.state = dice.state << 8 | b.to_u64() }
+    let urls: Vec<str> = []
+    for _i in 0..count {
+        let url = ""
+        pattern.write(mut dice, mut url)
+        if url.len() > LONGEST { fail .Conflict { message: "--rand-regex-url: the expression makes URLs of more than $LONGEST bytes" } }
+        urls.push(url)
+    }
+    urls
+}

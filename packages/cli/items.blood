@@ -154,16 +154,20 @@ priv fn read_items(items: [Item], kind: BodyKind, home: Option<str>, stdin: Opti
 
 /// Several headers of one name are all sent. Leaving one out clears those before it, and a value after that counts again.
 priv fn add_header(mut headers: Vec<Given>, item: Item, value: Option<str>) fails { Usage } {
-    let name: [u8] = item.key
-    let ok = name.len() > 0
-    for c in name { if !std.text.is_ascii_alnum(c) && !has_byte("!#$$%&'*+-.^_`|~", c) { ok = false } }
-    if !ok { fail .InvalidItem { item: item.orig.clone(), reason: "'${item.key}' is not a header name" } }
+    if !is_token(item.key) { fail .InvalidItem { item: item.orig.clone(), reason: "'${item.key}' is not a header name" } }
     if value is .Some(v) {
         if !is_header_value(v) { fail .InvalidItem { item: item.orig.clone(), reason: "a header value cannot have line breaks or control characters" } }
     }
     let unset = value.is_none()
     headers.retain { h => !(h.name.eq_ignore_ascii_case(item.key) && (unset || h.value.is_none())) }
     headers.push(Given { name: item.key.clone(), value: value.clone() })
+}
+
+/// Whether `text` can be the name of a header.
+priv fn is_token(text: str) -> bool {
+    let name: [u8] = text
+    for c in name { if !std.text.is_ascii_alnum(c) && !has_byte("!#$$%&'*+-.^_`|~", c) { return false } }
+    name.len > 0
 }
 
 priv fn is_header_value(text: str) -> bool {

@@ -21,7 +21,7 @@ pub enum Usage {
     Nested { kind: NestedError, message: str, key: str, start: u64, end: u64 },
     /// Two of `--raw`, `@file` and fields such as `name=value`.
     TwoBodies,
-    /// The system gave no random bytes for the multipart boundary.
+    /// The system gave no random bytes.
     NoRandom,
 }
 
@@ -62,7 +62,7 @@ pub fn describe(u: Usage) -> str {
             out
         }
         .TwoBodies => "--raw, @file and fields such as name=value cannot be combined: each of them is the whole body",
-        .NoRandom => "the system gave no random bytes for the multipart boundary; set one with --boundary",
+        .NoRandom => "the system gave no random bytes",
     }
 }
 

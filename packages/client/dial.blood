@@ -1,29 +1,6 @@
 /// Reaches the server of a request: name lookup, TCP or a Unix socket, proxies and TLS.
 namespace rush.client
 
-@derive(Copy)
-priv enum ProxyKind { Http, Socks { remote_dns: bool } }
-
-priv struct Proxy { kind: ProxyKind, host: str, port: u16, user: str, password: str }
-
-/// `http://`, `socks5://` and `socks5h://`, with user and password if need be. Without a scheme it is
-/// an HTTP proxy.
-priv fn parse_proxy(text: str) -> Proxy fails { rush.core.NetError } {
-    let full = if text.contains("://") { text.clone() } else { "http://$text" }
-    let url = std.url.parse(full) catch { _ => fail .Protocol { detail: "the proxy address is not a valid URL" } }
-    let kind: ProxyKind = match std.text.ascii_lower_str(url.scheme) {
-        "http" => .Http,
-        // As in curl: with socks5h the proxy looks the name up.
-        "socks5" => .Socks { remote_dns: false },
-        "socks5h" => .Socks { remote_dns: true },
-        _ => fail .Protocol { detail: "a proxy must be an http://, socks5:// or socks5h:// address" }
-    }
-    let host = bare_host(url.host)
-    if host.is_empty() { fail .Protocol { detail: "the proxy address has no host" } }
-    let port = url.port ?? (if kind is .Http { 80 } else { 1080 })
-    Proxy { kind, host, port, user: decoded(url.username().to_owned()), password: decoded(url.password().to_owned()) }
-}
-
 priv fn bare_host(host: str) -> str {
     let n = host.len()
     if n >= 2 && host.starts_with("[") && host.ends_with("]") { host[1..n - 1].clone() } else { host.clone() }
@@ -96,19 +73,23 @@ priv fn reach(url: rush.core.Url, transport: rush.core.Transport, until: Until) 
     let proxy_auth: Option<str> = .None
     if proxy is .Some(p) {
         let from = std.sys.Clock.now()
+        let within = until_during(until, .Proxy)
         match p.kind {
-            .Http => {
-                if !p.user.is_empty() || !p.password.is_empty() {
-                    let pair = "${p.user}:${p.password}"
-                    proxy_auth = .Some("Basic ${std.enc.base64_str(pair, .Standard)}")
-                }
-                if https { tunnel_http(mut link, url, proxy_auth, until_during(until, .Proxy))? } else { form = .Absolute }
+            .Http => if https { open_tunnel(mut link, Tunnel.new(p, url, .None, [])?, https, within)? } else {
+                form = .Absolute
+                proxy_auth = p.login()
             }
-            .Socks { remote_dns } => tunnel_socks(mut link, url, p, remote_dns, until_during(until, .Proxy))?,
+            .Socks { remote_dns } => {
+                let address = match (try std.sys.SocketAddr.parse_ip(url.host, url.port)) {
+                    .Ok(a) => Option.Some(a),
+                    .Err(_) => if remote_dns { Option<std.sys.SocketAddr>.None } else { Option.Some(lookup(url.host, url.port)?[0]) }
+                }
+                open_tunnel(mut link, Tunnel.new(p, url, address, [])?, https, within)?
+            }
         }
         timing.connect += std.sys.Clock.now() - from
     }
-    Dialed { link, timing, http2: transport.http2 && form is .Path, form, proxy_auth: if https { .None } else { proxy_auth } }
+    Dialed { link, timing, http2: transport.http2 && form is .Path, form, proxy_auth }
 }
 
 priv fn tls_name(url: rush.core.Url, transport: rush.core.Transport) -> tls.ServerName fails { rush.core.NetError } {
@@ -257,26 +238,22 @@ priv fn alternate(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
     out
 }
 
-/// Asks an HTTP proxy for a connection to the server of `url`.
-priv fn tunnel_http(mut l: Link, url: rush.core.Url, auth: Option<str>, until: Until)
+/// Has the proxy connect to the server. What the server says at once stays in `inbox`, or in `sealed` for TLS.
+priv fn open_tunnel(mut l: Link, t: Tunnel, https: bool, until: Until)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
 {
-    let to = "${url_host(url.host)}:${url.port}"
-    let ask = std.bytes.Bytes.new()
-    ask.push_str("CONNECT ")
-    push_target(to, mut ask)
-    ask.push_str(" HTTP/1.1\r\n")
-    push_field("Host", to, mut ask)
-    if auth is .Some(value) { push_field("Proxy-Authorization", value, mut ask) }
-    ask.push_str("\r\n")
-    link_queue(mut l, ask.view_of())?
-    link_push(mut l, until)?
-    let .Some(head) = link_read_head(mut l, until)? else { fail .Connect { address: to, detail: "the proxy closed the connection" } }
-    if head.status < 200 || head.status > 299 {
-        fail .Connect { address: to, detail: "the proxy answered ${head.status} ${printable(head.reason)}" }
+    let out = std.bytes.Bytes.new()
+    let stage = t.start(mut out)
+    while stage != .Open {
+        link_queue(mut l, out.view_of())?
+        out.clear()
+        if !link_pull(mut l, until)? { fail t.refused("the proxy closed the connection") }
+        t.step(mut stage, mut l.inbox, mut out)?
     }
-    l.sealed.push_bytes(l.inbox.view_of())
-    l.inbox.clear()
+    if https {
+        l.sealed.push_bytes(l.inbox.view_of())
+        l.inbox.clear()
+    }
 }
 
 /// The next final response head, or `.None` when the connection ends before any byte of it.
@@ -309,93 +286,4 @@ priv fn link_take_head(mut l: Link, mut searched: u64) -> Option<rush.core.Head>
             }
         }
     }
-}
-
-/// RFC 1928, with the user name and password of RFC 1929.
-priv fn tunnel_socks(mut l: Link, url: rush.core.Url, proxy: Proxy, remote_dns: bool, until: Until)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
-{
-    let to = "${url_host(url.host)}:${url.port}"
-    let known = !proxy.user.is_empty()
-    if proxy.user.len() > 255 || proxy.password.len() > 255 { fail .Protocol { detail: "the user or password for the proxy is too long" } }
-    if known { link_queue(mut l, b"\x05\x02\x00\x02")? } else { link_queue(mut l, b"\x05\x01\x00")? }
-    let chosen = link_take(mut l, 2, until)?
-    if chosen[0] != 5 { fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" } }
-    match chosen[1] {
-        0 => (),
-        2 if known => {
-            let login = std.bytes.Bytes.new()
-            login.push_byte(1)
-            login.push_byte(proxy.user.len().to_u8())
-            login.push_str(proxy.user)
-            login.push_byte(proxy.password.len().to_u8())
-            login.push_str(proxy.password)
-            link_queue(mut l, login.view_of())?
-            let answer = link_take(mut l, 2, until)?
-            if answer[1] != 0 { fail .Connect { address: to, detail: "the proxy refused the user or password" } }
-        }
-        _ => fail .Connect { address: to, detail: "the proxy asks for a login that was not given" }
-    }
-    let ask = std.bytes.Bytes.new()
-    ask.push_bytes(b"\x05\x01\x00")
-    let ip: Option<std.sys.SocketAddr> = match (try std.sys.SocketAddr.parse_ip(url.host, url.port)) {
-        .Ok(a) => .Some(a),
-        .Err(_) => if remote_dns { .None } else { .Some(lookup(url.host, url.port)?[0]) }
-    }
-    match ip {
-        .Some(a) => match a.ip() {
-            .V4(v4) => {
-                ask.push_byte(1)
-                ask.push_bytes(v4.octets())
-            }
-            .V6(v6) => {
-                ask.push_byte(4)
-                ask.push_bytes(v6.octets())
-            }
-        }
-        .None => {
-            if url.host.len() > 255 { fail .Protocol { detail: "the host name is too long for SOCKS5" } }
-            ask.push_byte(3)
-            ask.push_byte(url.host.len().to_u8())
-            ask.push_str(url.host)
-        }
-    }
-    ask.push_u16_be(url.port)
-    link_queue(mut l, ask.view_of())?
-    let answer = link_take(mut l, 4, until)?
-    if answer[0] != 5 { fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" } }
-    if answer[1] != 0 { fail .Connect { address: to, detail: socks_text(answer[1]) } }
-    // The address the proxy uses, which is of no interest here.
-    let rest: u64 = match answer[3] {
-        1 => 4,
-        4 => 16,
-        3 => link_take(mut l, 1, until)?[0].to_u64(),
-        _ => fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" }
-    }
-    let _ = link_take(mut l, rest + 2, until)?
-    if url.scheme is .Https {
-        l.sealed.push_bytes(l.inbox.view_of())
-        l.inbox.clear()
-    }
-}
-
-priv fn socks_text(code: u8) -> str {
-    match code {
-        2 => "the proxy does not allow this connection",
-        3 => "the proxy cannot reach the network",
-        4 => "the proxy cannot reach the host",
-        5 => "the server refused the connection of the proxy",
-        6 => "the connection of the proxy took too long",
-        _ => "the proxy could not connect (SOCKS5 error $code)",
-    }
-}
-
-/// Exactly `n` bytes, sending what is queued before.
-priv fn link_take(mut l: Link, n: u64, until: Until) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
-    while l.inbox.len() < n {
-        if !link_pull(mut l, until)? { fail .Protocol { detail: "the proxy closed the connection" } }
-    }
-    let out = l.inbox.view_range(0, n).to_vec()
-    l.inbox.consume(n)
-    out
 }

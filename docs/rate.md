@@ -68,6 +68,32 @@ bloodrush load -n 1000 -Z users.jsonl POST :8080/users
 
 The lines take turns, so with `-n` equal to the number of lines each is sent once. Empty lines are left out. Headers, parameters and other options apply to all of them. The URLs must have the same scheme, host and port.
 
+## Random URLs
+
+With `--rand-regex-url`, the URL is a regular expression. Each request gets a URL that matches it:
+
+```sh
+bloodrush load -z 10s --rand-regex-url 'http://localhost:8080/users/[a-z]{8}'
+```
+
+`--dump-urls` prints examples and sends nothing:
+
+```sh
+bloodrush load --dump-urls 3 --rand-regex-url 'http://localhost:8080/users/[a-z]{8}'
+```
+
+| Expression | Makes |
+|---|---|
+| `[a-f0-9]`, `[^a]` | One character of a set, or one that is not in it |
+| `\d`, `\w`, `.` | A digit; a letter, digit or `_`; one of these or `-` |
+| `(users\|teams)` | One of the alternatives |
+| `{3}`, `{2,5}`, `?` | A number of repeats |
+| `*`, `+`, `{2,}` | Up to 4 repeats, or as many as `--max-repeat` says |
+
+A dot in the host needs a backslash, as in `127\.0\.0\.1`, because all URLs must have the same host. Look-around and back-references are not supported.
+
+Bloodrush makes up to 10,000 URLs before the test starts. In a longer test they repeat in the same order.
+
 ## Timeouts
 
 `-t` limits each request, and `--connect-timeout` the time to open a connection, which defaults to 5 seconds.

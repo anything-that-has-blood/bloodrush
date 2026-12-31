@@ -120,8 +120,8 @@ pub enum Family { V4, V6 }
 /// `bloodrush load [OPTIONS] [METHOD] URL [ITEM...]`. `rate` is requests per second over all connections, 0 is no limit.
 /// `more` are requests to the same server that take turns with `request`. `streams` is how many run at the same time on one
 /// HTTP/2 connection. With `wait` the requests that run at the end of the time are not cut off. `goal` is where to connect
-/// instead of the host and port of the URL.
-pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub more: Vec<Request> = [], pub streams: u32 = 1, pub burst: Option<Burst> = .None, pub wait: bool = false, pub goal: Option<(str, u16)> = .None, pub family: Option<Family> = .None, pub unit: Option<str> = .None, pub frames: u32 = 10, pub live: bool = true, pub color: bool = false, pub report: Report, pub file: Option<str> = .None }
+/// instead of the host and port of the URL. `proxy_headers` are for an HTTP proxy only.
+pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub more: Vec<Request> = [], pub streams: u32 = 1, pub burst: Option<Burst> = .None, pub wait: bool = false, pub goal: Option<(str, u16)> = .None, pub proxy_headers: Vec<Header> = [], pub family: Option<Family> = .None, pub unit: Option<str> = .None, pub frames: u32 = 10, pub live: bool = true, pub color: bool = false, pub report: Report, pub file: Option<str> = .None }
 
 pub enum Plan { Send(Send), Load(Load), Help(str), Version }
 
