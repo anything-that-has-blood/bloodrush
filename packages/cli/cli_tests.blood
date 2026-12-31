@@ -328,12 +328,31 @@ test "connection options" {
         assert send(["--proxy=http://p:1", "https://example.org"])?.transport.proxy == .Some("http://p:1")
         assert send(["--proxy=p:1", "https://example.org"])?.transport.proxy == .Some("http://p:1")
         assert send(["--proxy=https:http://p:1", "example.org"])?.transport.proxy == .None
-        assert refused(["--proxy=http:socks5://p:1", "example.org"]).starts_with("invalid value")
         assert refused(["--proxy=ftp:http://p:1", "example.org"]).starts_with("invalid value")
         assert refused(["--timeout=-1", "example.org"]).starts_with("invalid value")
         assert refused(["--timeout=nan", "example.org"]).starts_with("invalid value")
         assert refused(["--timeout=99999999999999999999999", "example.org"]).starts_with("invalid value")
         assert refused(["--max-redirects=99999999999", "example.org"]).starts_with("invalid value")
+    }
+}
+
+test "SOCKS proxies" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for p in ["socks5://p", "socks5h://me:p%40ss@p:1080", "SOCKS5://[::1]:9"] {
+            assert send(["--proxy=$p", "https://example.org"])?.transport.proxy == .Some(p.clone())
+            assert send(["--proxy=http:$p", "example.org"])?.transport.proxy == .Some(p.clone())
+            assert send(["--proxy=all:$p", "example.org"])?.transport.proxy == .Some(p.clone())
+            assert send(["--proxy=https:$p", "example.org"])?.transport.proxy == .None
+            assert load(["load", "--proxy=$p", "example.org"])?.transport.proxy == .Some(p.clone())
+        }
+        assert send(["--proxy=all:socks5://p", "--proxy=http:http://q", "example.org"])?.transport.proxy == .Some("http://q")
+        assert send(["--proxy=http:me:pw@p:1", "example.org"])?.transport.proxy == .Some("http://me:pw@p:1")
+        for bad in ["socks4://p:1", "all:socks4a://p", "https://p", "http:https://p", "socks://p"] {
+            assert refused(["--proxy=$bad", "example.org"]).ends_with("expected an address with http://, socks5:// or socks5h://")
+        }
+        for bad in ["socks5://", "socks5://p:0", "socks5://p:99999", "http:socks5://a b", "socks5://::1", "socks5://${std.text.repeat("u", 256)}:p@p", ""] {
+            assert refused(["--proxy=$bad", "example.org"]).starts_with("invalid value")
+        }
     }
 }
 
