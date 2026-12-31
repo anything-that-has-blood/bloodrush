@@ -3,7 +3,7 @@
 ///
 /// The path selects the behaviour: `/` answers 200 with a fixed body, `/chunked` in chunks, `/close`
 /// closes after the response, `/until-close` ends the body by closing, `/drop` closes without a
-/// response, `/hang` never answers, `/garbage` is not HTTP, `/continue` sends a 103 first, `/404`
+/// response, `/hang` never answers, `/slow` answers after 30 ms, `/garbage` is not HTTP, `/continue` sends a 103 first, `/404`
 /// answers with that status, `/split` sends one byte at a time.
 namespace rush.bench
 
@@ -26,7 +26,7 @@ priv enum Next { Keep, Close }
 
 priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
 
-pub fn Server.start(config: Config) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+pub fn Server.start(config: Config) -> Server needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, config.port), std.sys.ListenOptions { backlog: 4096 })?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -67,7 +67,7 @@ priv fn replies(body: u64) -> Replies {
     Replies { ok, close }
 }
 
-priv fn serve(move args: WorkerArgs) needs { std.sys.Net, std.sys.Poll } {
+priv fn serve(move args: WorkerArgs) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let WorkerArgs { listener, counters, replies } = move args
     defer std.sync.Shared.release(move counters)
     let poll = std.sys.Poll.open() catch { _ => return }
@@ -119,7 +119,7 @@ priv fn accept_raw(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.
 }
 
 /// Reads what is there and answers every complete request without a body, or with a Content-Length.
-priv fn answer(mut p: Peer, replies: Replies, mut served: u64) -> Next needs { std.sys.Net } {
+priv fn answer(mut p: Peer, replies: Replies, mut served: u64) -> Next needs { std.sys.Clock, std.sys.Net } {
     let .Some(fd) = p.fd else { return .Keep }
     let n = std.sys.Net.recv_upto(fd, mut p.rx, 65536) catch {
         e => return if e.kind is .WouldBlock { Next.Keep } else { Next.Close }
@@ -137,12 +137,13 @@ priv fn answer(mut p: Peer, replies: Replies, mut served: u64) -> Next needs { s
     .Keep
 }
 
-priv fn reply(fd: std.os.Fd, path: str, replies: Replies) -> Next needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn reply(fd: std.os.Fd, path: str, replies: Replies) -> Next needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     if path == "/" { std.sys.Net.send(fd, replies.ok.view_of())?; return .Keep }
     match path {
         "/chunked" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n8\r\n, world!\r\n0\r\nX-End: yes\r\n\r\n")?; .Keep },
         "/close" => { std.sys.Net.send(fd, replies.close.view_of())?; .Close },
         "/until-close" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\n\r\nall of this")?; .Close },
+        "/slow" => { std.sys.Clock.sleep(std.time.millis(30)); std.sys.Net.send(fd, replies.ok.view_of())?; .Keep },
         "/drop" => .Close,
         "/hang" => .Keep,
         "/garbage" => { std.sys.Net.send(fd, "SSH-2.0-OpenSSH_9.9\r\n\r\n")?; .Close },
