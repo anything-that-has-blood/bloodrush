@@ -11,6 +11,8 @@ priv const ROW_BYTES: u64 = 32768
 priv const NEVER: u64 = std.u64.MAX
 priv const BACKOFF: u64 = 1_000_000
 priv const MAX_BLOCK: u64 = 256
+/// How long a server may take to close a connection that it said it would close.
+priv const CLOSE_WAIT: u64 = 10_000_000
 
 @derive(Copy)
 struct Plan {
@@ -50,7 +52,15 @@ enum Message {
 linear struct Job { plan: Plan, address: std.sys.SocketAddr, payload: std.bytes.Bytes, control: std.sync.Shared<Control>, out: std.sync.Sink<Message> }
 
 @derive(Copy, Eq, Show)
-priv enum Link { Down, Resting, Connecting, Ready, Busy }
+priv enum Link {
+    Down,
+    Resting,
+    Connecting,
+    Ready,
+    Busy,
+    /// The response said that the server closes the connection, and it hasn't yet.
+    Closing,
+}
 
 priv linear struct Conn {
     fd: Option<std.os.Fd>,
@@ -93,6 +103,9 @@ priv linear struct Worker {
     /// Requests started by this thread, for the schedule of a limited rate.
     paced: u64,
     finished: bool,
+    /// Let the server close first where the connection isn't kept. The side that closes first keeps the port
+    /// for a while, and a client has only some 16,000 to 28,000 of them. False after a server that didn't.
+    patient: bool,
     /// No connection is due before this. It may be too early, never too late.
     next_due: u64,
     fatal: Option<rush.core.NetError>,
@@ -111,7 +124,7 @@ fn work(move job: Job) needs { std.sys.Net, std.sys.Poll } {
         plan, address, payload: move payload, control: move control, out: move out, poll: move poll,
         conns: Vec.with_capacity<Conn>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections + 1), busy: 0,
         rx: std.bytes.Bytes.with_capacity(RX_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
-        block: 0, paced: 0, finished: false, next_due: NEVER, fatal: .None,
+        block: 0, paced: 0, finished: false, patient: true, next_due: NEVER, fatal: .None,
     }
     for i in 0..plan.connections {
         w.conns.push_linear(Conn { fd: .None, link: .Down, turn: 0, failures: 0, sent: 0, started: 0, began: 0, connected: 0, first_byte: 0, due: NEVER, reader: Reader.new(plan.bodyless) })
@@ -331,6 +344,7 @@ priv fn Worker.handle(mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net,
         },
         // The server closed a connection that waits for its next request, or sent something unasked.
         .Ready => w.drop_conn(i),
+        .Closing => { w.drop_conn(i); w.next(i, std.perf.now_ns()) },
         .Down | .Resting => (),
     }
 }
@@ -344,12 +358,12 @@ priv fn Worker.receive(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll 
             .None => return,
         }
         if n == 0 {
-            if w.conns[i].reader.closed() == .Done { w.complete(i, true) } else { w.fail(i, .Closed) }
+            if w.conns[i].reader.closed() == .Done { w.complete(i, true, false) } else { w.fail(i, .Closed) }
             return
         }
         let at: u64 = 0
         match w.conns[i].reader.feed(w.rx.view_of(), mut at) {
-            .Done => { w.complete(i, at < n); return },
+            .Done => { w.complete(i, false, at < n); return },
             .Bad => { w.fail(i, .Protocol); return },
             .More => if w.conns[i].first_byte == 0 { w.conns[i].first_byte = std.perf.now_ns() },
         }
@@ -357,8 +371,9 @@ priv fn Worker.receive(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll 
     }
 }
 
-/// A response is complete: count it and start the next request.
-priv fn Worker.complete(mut w: Worker, i: u64, unusable: bool) needs { std.sys.Net, std.sys.Poll } {
+/// A response is complete: count it and start the next request. `ended` when the server has closed the
+/// connection, `extra` when it sent more than the response.
+priv fn Worker.complete(mut w: Worker, i: u64, ended: bool, extra: bool) needs { std.sys.Net, std.sys.Poll } {
     let now = std.perf.now_ns()
     let started = w.conns[i].started
     let first = if w.conns[i].first_byte == 0 { now } else { w.conns[i].first_byte }
@@ -369,7 +384,14 @@ priv fn Worker.complete(mut w: Worker, i: u64, unusable: bool) needs { std.sys.N
     w.stats.first_byte.record(first - started)
     w.stats.add_status(w.conns[i].reader.status, 1)
     if w.plan.rows { w.row(i, first, now, .None) }
-    if unusable || w.conns[i].reader.close || !w.plan.keep_alive || w.conns[i].sent < w.payload.len() {
+    let all_sent = w.conns[i].sent == w.payload.len()
+    if !ended && !extra && all_sent && w.patient && (w.conns[i].reader.close || !w.plan.keep_alive) {
+        w.busy -= 1
+        w.conns[i].link = .Closing
+        w.arm(i, CLOSE_WAIT, now)
+        return
+    }
+    if ended || extra || !all_sent || w.conns[i].reader.close || !w.plan.keep_alive {
         w.drop_conn(i)
     } else {
         w.conns[i].link = .Ready
@@ -377,6 +399,11 @@ priv fn Worker.complete(mut w: Worker, i: u64, unusable: bool) needs { std.sys.N
         w.conns[i].reader.reset()
     }
     w.busy -= 1
+    w.next(i, now)
+}
+
+/// Gives connection `i` another request, or puts it with the free ones.
+priv fn Worker.next(mut w: Worker, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     if w.plan.rate == 0 && now < w.plan.deadline && !w.finished {
         match w.grant(now) {
             .Go { started: next } => { w.begin(i, next, now); return },
@@ -420,6 +447,7 @@ priv fn Worker.expire(mut w: Worker, now: u64) needs { std.sys.Net } {
         if due <= now {
             match w.conns[i].link {
                 .Resting => { w.conns[i].link = .Down; w.conns[i].due = NEVER; w.free.push_back(i) },
+                .Closing => { w.patient = false; w.drop_conn(i); w.free.push_back(i) },
                 .Connecting => w.fail(i, .ConnectTimeout),
                 .Busy => w.fail(i, .Timeout),
                 .Down | .Ready => w.conns[i].due = NEVER,
