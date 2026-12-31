@@ -177,8 +177,8 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sy
         for a in args { line.push(" "); line.push(shell_word(a)) }
         if !c.then.is_empty() { line.push(" "); line.push(fill(c.then, p)) }
         command = std.sys.command(if c.tty { "script" } else { "/bin/sh" })
-        let words: Vec<str> = if !c.tty { ["-c", line] } else if std.os.linux() { ["-qec", "stty cols 80 rows 24; $line", "/dev/null"] }
-            else { ["-q", "/dev/null", "/bin/sh", "-c", "stty cols 80 rows 24; $line"] }
+        let words: Vec<str> = if !c.tty { ["-c", line] } else if std.os.linux() { ["-qec", "trap : INT; stty cols 80 rows 24; $line; exit $$?", "/dev/null"] }
+            else { ["-q", "/dev/null", "/bin/sh", "-c", "trap : INT; stty cols 80 rows 24; $line; exit $$?"] }
         for w in words { std.sys.arg(mut command, w) }
     } else {
         for a in args { std.sys.arg(mut command, a) }
@@ -191,9 +191,11 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sy
     let err = "${p.dir}/.run/err"
     std.sys.write_text(out, "")?
     std.sys.write_text(err, "")?
+    // On a terminal, Ctrl-C is typed: a signal would only reach `script`.
+    let types = c.tty && c.interrupt_ms > 0
     let from = std.sys.Clock.now()
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: if c.stdin is .Null { .Null } else { .Pipe }, stdout: .File { path: out.clone() }, stderr: .File { path: err.clone() }
+        stdin: if c.stdin is .Null && !types { .Null } else { .Pipe }, stdout: .File { path: out.clone() }, stderr: .File { path: err.clone() }
         own_group: true, reset_sigpipe: true
     })?
     if c.stdin is .Text(text) {
@@ -203,7 +205,8 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sy
     }
     if c.interrupt_ms > 0 {
         std.sys.Clock.sleep(std.time.millis(c.interrupt_ms.to_i64()))
-        std.sys.Process.kill(child.pid().to_u64(), 2) ?? ()
+        if types { let _ = try child.write_all([3u8]) }
+        else { std.sys.Process.kill(child.pid().to_u64(), 2) ?? () }
     }
     let ended = child.wait_within(20_000_000_000) catch { _ => .None }
     let ms = (std.sys.Clock.now() - from) / 1_000_000

@@ -378,6 +378,12 @@ priv fn n_serve2(listener: std.os.Fd, reset: bool) -> str needs { std.sys.Net } 
             }
         }
     }
+    // Closing with unread window updates would reset the connection, and lose what the client has not received yet.
+    std.sys.Net.shutdown_write(fd) ?? ()
+    while true {
+        rx.clear()
+        if !n_recv(fd, mut rx) { break }
+    }
     seen
 }
 
@@ -408,6 +414,7 @@ test "a body larger than every HTTP/2 window comes back whole" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let big = "0123456789abcdef".repeat(400_000)
         let talk = n_talk2(big, false)?
+        if talk.result is .Err(e) { assert "$e, after ${talk.request}" == "" }
         assert talk.result is .Ok(r) && t_text(r.body) == big
     }
 }
