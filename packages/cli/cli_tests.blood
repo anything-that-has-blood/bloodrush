@@ -515,3 +515,17 @@ test "nothing a person types can trap" (seed: u64, mut t: std.Tape) {
         }
     }
 }
+
+test "a value marked as literal has no separators and no escapes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for v in ["@/s3cr3t", "=x", ":=1", r"a\:b", r"end\", ";", "@"] {
+            let marked = rush.core.literal(v)
+            assert head(send(["example.org", "X-S:$marked"])?.request, "x-s") == v
+            assert std.json.Doc.parse(json(["key=$marked"]))?.root().is_object()
+            assert body(send(["--form", "example.org", "$marked=1"])?.request).ends_with("=1")
+            assert send(["--auth-type=bearer", "--auth=$marked", "example.org"])?.auth == rush.core.Auth.Bearer { token: v.clone() }
+        }
+        assert json(["key=${rush.core.literal(r"@\:=x")}"]) == r#"{"key":"@\\:=x"}"#
+        assert refused(["example.org", "n:=${rush.core.literal("@x")}"]).contains("'n:=@x'")
+    }
+}

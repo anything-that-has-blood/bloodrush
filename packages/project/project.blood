@@ -33,7 +33,8 @@ pub struct Expect {
     pub success: Option<f64> = .None, pub rate: Option<f64> = .None, pub latency: Vec<(u64, u64)> = [],
 }
 
-/// What a name stands for, ready for `rush.cli.parse`. `args` starts with `load` for a load test and has fixed
+/// What a name stands for, ready for `rush.cli.parse`: values are marked with
+/// `rush.core.literal`. `args` starts with `load` for a load test and has fixed
 /// credentials as `--auth`; for `token` the caller adds them.
 pub struct Expanded { pub kind: Kind, pub args: Vec<str>, pub token: Option<TokenCommand>, pub expect: Expect }
 
@@ -114,9 +115,9 @@ pub fn Project.expand(p: Project, name: str, env: Option<str>, secrets: [(str, s
         for piece in word {
             match piece {
                 .Text(t) => arg.push(t),
-                .Name(n) => if n.starts_with("secret.") || n.starts_with("$") { arg.push(outside(n, secrets)?) } else {
+                .Name(n) => if n.starts_with("secret.") || n.starts_with("$") { arg.push(rush.core.literal(outside(n, secrets)?)) } else {
                     for inner in variable(p, vars, n)? {
-                        match inner { .Text(t) => arg.push(t), .Name(o) => arg.push(outside(o, secrets)?) }
+                        match inner { .Text(t) => arg.push(rush.core.literal(t)), .Name(o) => arg.push(rush.core.literal(outside(o, secrets)?)) }
                     }
                 },
             }
@@ -149,13 +150,16 @@ priv fn saved(p: Project, name: str) -> Saved fails { ProjectError } {
     fail .Unknown { kind: "request or load test", name: name.clone(), suggestion: closest(name, [s.name.clone() for s in p.saved]) }
 }
 
-/// The variables of the environment, then those that hold everywhere: the first with a name counts.
+/// The variables of the environment, then those that hold everywhere, then `dir`, the folder of the file: the first with
+/// a name counts.
 priv fn variables(p: Project, env: Option<str>) -> Vec<Var> fails { ProjectError } {
-    let .Some(name) = env else { return p.vars.clone() }
+    let everywhere = p.vars.clone()
+    everywhere.push(Var { name: "dir", value: [.Text(p.dir.clone())] })
+    let .Some(name) = env else { return everywhere }
     for e in p.envs {
         if e.name == name {
             let vars = e.vars.clone()
-            vars.append_cloned(p.vars)
+            vars.append_cloned(everywhere)
             return vars
         }
     }

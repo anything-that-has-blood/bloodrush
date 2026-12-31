@@ -89,7 +89,7 @@ test "a request with a token command" {
     provide { std.sys.Env.Test } {
         let x = sample(EXAMPLE)?.expand("create-user", .None, [])?
         assert x.kind == .Request
-        assert x.args == ["POST", "http://localhost:8080/users", "name=Ada Lovelace"]
+        assert plain_args(x) == ["POST", "http://localhost:8080/users", "name=Ada Lovelace"]
         assert x.token == Option.Some(TokenCommand { name: "api", command: "bloodrush run login --select access_token", lifetime: .Some(3_000_000_000_000) })
         assert x.expect.status == Option.Some(201u16) && x.expect.time == Option.Some(500_000_000u64)
         assert x.expect.headers == [("content-type", "application/json")]
@@ -102,10 +102,10 @@ test "an environment wins over the variables, and a value stays one word" {
         std.sys.Env.Test.set("REGION", "eu west")
         let p = sample(EXAMPLE)?
         let secrets: Vec<(str, str)> = [("password", "a 'b\" {{host}} \\"), ("api-token", "t")]
-        assert p.expand("me", .Some("staging"), secrets)?.args == [
+        assert plain_args(p.expand("me", .Some("staging"), secrets)?) == [
             "--auth-type=basic", "--auth=ada:a 'b\" {{host}} \\", "https://staging.example.com/me", "x=eu west",
         ]
-        assert p.expand("own", .Some("staging"), secrets)?.args == ["load", "--auth-type=bearer", "--auth=k-t", "https://staging.example.com/"]
+        assert plain_args(p.expand("own", .Some("staging"), secrets)?) == ["load", "--auth-type=bearer", "--auth=k-t", "https://staging.example.com/"]
     }
 }
 
@@ -113,7 +113,7 @@ test "a load test takes over the request and its credentials" {
     provide { std.sys.Env.Test } {
         let x = sample(EXAMPLE)?.expand("create-user-load", .None, [])?
         assert x.kind == .Load
-        assert x.args == ["load", "-n", "2000", "-c", "50", "POST", "http://localhost:8080/users", "name=Ada Lovelace"]
+        assert plain_args(x) == ["load", "-n", "2000", "-c", "50", "POST", "http://localhost:8080/users", "name=Ada Lovelace"]
         assert x.token is .Some(_)
         assert x.expect.status is .None
         assert x.expect.success == Option.Some(100.0) && x.expect.rate == Option.Some(1000.0)
@@ -206,3 +206,5 @@ test "a folder on the disk is resolved" {
         assert p.dir == std.path.resolve(t.path())?
     }
 }
+
+priv fn plain_args(e: Expanded) -> Vec<str> { [rush.core.plain(a) for a in e.args] }

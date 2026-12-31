@@ -53,6 +53,9 @@ base = "{other}"
 [request.create-user]
 send = "POST {{base}}/echo name=Ada age:=36"
 
+[request.upload-saved]
+send = "POST {{base}}/echo text=@{{dir}}/saved.txt"
+
 [request.list]
 send = ["POST", "{{base}}/echo", "name=Ada Lovelace"]
 
@@ -95,6 +98,7 @@ fn project_cases() -> Vec<Case> {
         Case { out: ["POST /echo HTTP/1.1", "\"age\":36"], out_not: ["200"], ..cmd("run: --offline", ["run", "create-user", "--offline", "--pretty=none"]) },
         Case { exact: .Some("{\"name\":\"Ada\",\"age\":36}\n"), cd: "sub/deep", ..cmd("run: from a subfolder", ["run", "create-user", "--select", "body"]) },
         Case { out: ["POST /raw", "from the project"], ..cmd("run: a file", ["run", "upload"]) },
+        Case { out: ["\"text\":\"beside the project file\""], cd: "sub", files: [("saved.txt", "beside the project file")], ..cmd("run: {{dir}} is the folder of bloodrush.toml", ["run", "upload-saved", "--pretty=none"]) },
         Case { out: ["POST /raw", "from the subfolder"], cd: "sub", files: [("sub/data.txt", "from the subfolder")], ..cmd("run: a file is relative to the current folder", ["run", "upload"]) },
         Case { exact: .Some("{\"name\":\"Ada Lovelace\"}\n"), ..cmd("run: a list of words", ["run", "list", "--select", "body"]) },
         Case { exact: .Some("{\"a\":\"it has \\\"two\\\" words\",\"b\":\"one'two\",\"c\":\"back slash\"}\n"), ..cmd("run: quotes as in a shell", ["run", "quotes", "--select", "body"]) },

@@ -9,6 +9,37 @@ pub struct Header { pub name: str, pub value: str }
 @derive(Copy, Eq, Show)
 pub enum Scheme { Http, Https }
 
+/// Comes before a character that is only text, wherever `rush.cli` would see a separator. No typed argument can hold it.
+pub const LITERAL: u8 = 0
+
+/// `value` for use inside an argument: nothing in it is a separator or an escape.
+pub fn literal(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(value) {
+        if b == ':' || b == ';' || b == '=' || b == '@' || b == '\\' || b == LITERAL { out.push_byte(LITERAL) }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `text` without the marks of `literal`.
+pub fn plain(text: str) -> str {
+    let b: [u8] = text
+    if std.bytes.find_byte(b, 0, b.len, LITERAL) == b.len { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < b.len {
+        if b[at] == LITERAL && at + 1 < b.len { at += 1 }
+        out.push_byte(b[at])
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "a literal comes back as it was" {
+    for t in ["", "a", "@f", "=x", "a\\:b", "\0", "ü=@"] { assert plain(literal(t)) == t }
+}
+
 /// Where a request goes. `target` is the path and query, already encoded; `host` has no brackets for IPv6.
 @derive(Eq, Show)
 pub struct Url { pub scheme: Scheme, pub host: str, pub port: u16, pub target: str }

@@ -232,6 +232,7 @@ priv fn read_options(args: [str], command: Command, from_config: bool, mut s: Se
             words.push(arg)
             continue
         }
+        arg = rush.core.plain(arg)
         if arg.starts_with("--") {
             let eq = arg.find("=") ?? arg.len()
             let name = arg[0..eq].clone()
@@ -282,7 +283,7 @@ priv fn read_options(args: [str], command: Command, from_config: bool, mut s: Se
 
 priv fn next_value(args: [str], mut i: u64, name: str, command: Command) -> str fails { Usage } {
     if i >= args.len() { fail .MissingValue { option: name.clone() } }
-    let value = args[i].clone()
+    let value = rush.core.plain(args[i])
     // `--print --json` forgot the value; `--raw -5` did not.
     if value.starts_with("-") {
         let eq = value.find("=") ?? value.len()

@@ -154,7 +154,10 @@ priv struct Line { method: Option<str>, url: str, items: Vec<Item> }
 priv const METHODS: [str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
 
 /// `[METHOD] URL [ITEM...]`.
-priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
+priv fn read_words(given: [str], command: Command) -> Line fails { Usage } {
+    let words = given.to_vec()
+    // Only items have separators that `rush.core.literal` protects.
+    if words.len() > 0 { words[0] = rush.core.plain(words[0]) }
     if words.len() == 0 || (words.len() == 1 && is_one_of(METHODS, words[0])) { fail .MissingUrl { load: command == .Load } }
     if command == .Send && words.len() > 1 && is_one_of(["load", "run", "test", "vault"], words[0]) {
         let usage = match words[0] {
@@ -165,7 +168,7 @@ priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
         }
         fail .Conflict { message: "`${words[0]}` must be the first word: $usage" }
     }
-    let has_method = words.len() > 1 && is_method(words[0], words[1])
+    let has_method = words.len() > 1 && is_method(words[0], rush.core.plain(words[1]))
     // The server of a CONNECT is a proxy and its target a host, so this would send `CONNECT /` and wait for a tunnel to end.
     if has_method && words[0].eq_ignore_ascii_case("CONNECT") {
         fail .Conflict { message: "CONNECT cannot be sent as a request: it opens a tunnel through a proxy; to send a request through a proxy use --proxy" }
@@ -174,12 +177,13 @@ priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
     let items: Vec<Item> = []
     for i in at + 1..words.len() {
         // As an item this would be a header called `http`; nobody means that.
-        if words[i].starts_with("http://") || words[i].starts_with("https://") {
-            fail .InvalidItem { item: words[i].clone(), reason: "there is a URL already, '${words[at]}'" }
+        let plain = rush.core.plain(words[i])
+        if plain.starts_with("http://") || plain.starts_with("https://") {
+            fail .InvalidItem { item: plain, reason: "there is a URL already, '${rush.core.plain(words[at])}'" }
         }
         items.push(parse_item(words[i])?)
     }
-    Line { method: if has_method { .Some(std.text.ascii_upper_str(words[0])) } else { .None }, url: words[at].clone(), items }
+    Line { method: if has_method { .Some(std.text.ascii_upper_str(words[0])) } else { .None }, url: rush.core.plain(words[at]), items }
 }
 
 /// Whether the first word is a method and not the host. Letters alone are one in any case, except `localhost`. With `-`,

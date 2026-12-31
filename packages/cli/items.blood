@@ -29,17 +29,18 @@ priv fn parse_item(text: str) -> Item fails { Usage } {
             at += if at + 1 < b.len() && b[at + 1] < 128 { 2u64 } else { 1u64 }
             continue
         }
+        if b[at] == rush.core.LITERAL { at += 2; continue }
         if is_special(b[at]) {
             for s in SEPARATORS {
                 if std.text.matches_at(text, at, s.0) {
                     let from = at + s.0.len()
-                    return Item { kind: s.1, key: unescape(b[0..at]), value: unescape(b[from..]), orig: text.clone() }
+                    return Item { kind: s.1, key: unescape(b[0..at]), value: unescape(b[from..]), orig: rush.core.plain(text) }
                 }
             }
         }
         at += 1
     }
-    fail .InvalidItem { item: text.clone(), reason: "expected Name:value, name==value, name=value, name:=json or name@file" }
+    fail .InvalidItem { item: rush.core.plain(text), reason: "expected Name:value, name==value, name=value, name:=json or name@file" }
 }
 
 /// Drops the backslash before a character of a separator. Others stay, for the paths of nested JSON.
@@ -47,7 +48,10 @@ priv fn unescape(b: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(b.len())
     let at = 0u64
     while at < b.len() {
-        if b[at] == '\\' && at + 1 < b.len() && b[at + 1] < 128 {
+        if b[at] == rush.core.LITERAL && at + 1 < b.len() {
+            out.push_byte(b[at + 1])
+            at += 2
+        } else if b[at] == '\\' && at + 1 < b.len() && b[at + 1] < 128 {
             if !is_special(b[at + 1]) { out.push_byte('\\') }
             out.push_byte(b[at + 1])
             at += 2
