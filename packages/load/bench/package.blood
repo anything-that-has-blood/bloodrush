@@ -2,4 +2,5 @@
 Package {
     name: "rush.bench"
     entry: "rush.bench.main"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }
