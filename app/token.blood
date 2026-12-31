@@ -1,11 +1,13 @@
 /// The tokens of `[auth.NAME]`: made by a command, kept in the vault.
 namespace bloodrush
 
-/// A token out of the vault. The server may refuse it before its time is over; then the command makes a new one.
-struct Kept { scope: rush.vault.Scope, source: rush.project.TokenCommand, value: str }
+/// The token of a request. One out of the vault is `renewable`: the server may refuse it before its time is over.
+struct Token { scope: rush.vault.Scope, source: rush.project.TokenCommand, value: str, renewable: bool }
 
-/// Runs the command, and keeps what it prints.
-fn new_token(scope: rush.vault.Scope, source: rush.project.TokenCommand) -> str needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+/// Runs the command, and keeps what it prints. That happens once in a run.
+fn Token.renew(mut t: Token) needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let source = t.source.clone()
+    let scope = t.scope.clone()
     let running = std.sys.Env.var_non_empty("BLOODRUSH_REFRESHING") ?? ""
     if running.split(",").contains(source.name) { fail refuse("the command of [auth.${source.name}] needs its own token; it must work without `auth = \"${source.name}\"`") }
     let command = std.sys.command("env")
@@ -17,7 +19,8 @@ fn new_token(scope: rush.vault.Scope, source: rush.project.TokenCommand) -> str 
     if !(exit is .Code { code: 0 }) { fail refuse("the command of [auth.${source.name}] ${exit_text(exit)}") }
     let .Some(value) = token_in(printed) else { fail refuse("the command of [auth.${source.name}] must print the token and nothing else") }
     rush.vault.keep_token(scope, source.name, value, source.lifetime) catch { e => fail .Vault(e) }
-    value
+    t.value = value
+    t.renewable = false
 }
 
 /// Its standard output. What it says on stderr goes to ours as it comes.

@@ -16,7 +16,7 @@ fn vault_set(name: str, env: Option<str>) -> u8 needs { std.sys.Host } fails { F
     } else {
         std.sys.Stdio.read_all_bytes(MAX_SECRET) catch { e => fail .Io(e) }
     }
-    let .Some(value) = secret_in(bytes) else { fail refuse("the value of $name is empty or no text; nothing was saved") }
+    let .Some(value) = secret_in(bytes) else { fail refuse("the value of $name is empty or not text; nothing was saved") }
     rush.vault.set(scope, name, value) catch { e => fail .Vault(e) }
     if typed { std.sys.Stdio.eprintln("Saved ${printable(place_of(name, scope.env))}.") }
     0

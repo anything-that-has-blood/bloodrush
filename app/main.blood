@@ -55,11 +55,11 @@ fn parse(args: Vec<str>, may_read: bool) -> rush.core.Plan needs { std.sys.Host,
     rush.cli.parse(input) catch { u => fail .Usage(u) }
 }
 
-fn act(move plan: rush.core.Plan, kept: Option<Kept>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn act(move plan: rush.core.Plan, token: Option<Token>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     match move plan {
         .Help(text) => { print(text)?; 0 }
         .Version => { print("bloodrush ${rush.cli.VERSION}\n")?; 0 }
-        .Send(s) => { let own = move s; let token = kept.clone(); send(mut own, mut token)? }
+        .Send(s) => { let own = move s; let own_token = token.clone(); send(mut own, mut own_token)? }
         .Load(l) => load(l)?,
     }
 }

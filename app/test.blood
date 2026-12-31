@@ -66,10 +66,12 @@ priv fn try_test(mut work: Work, name: str, mut known: Vec<str>) -> Outcome need
             if own.offline { fail refuse("the request has --offline, so there is no response") }
             own.output = rush.core.Output { parts: rush.core.Parts {}, pretty: .None, quiet: 2 }
             own.show_all = false
-            let auth = if ready.kept is .Some(k) { k.source.name.clone() } else { "" }
-            let got = fetch(mut own, mut ready.kept, busy)?
-            // It was refused and made again. Once is enough for all tests.
-            if !auth.is_empty() && ready.kept.is_none() { work.fresh.push(auth) }
+            let got = fetch(mut own, mut ready.token, busy)?
+            // It may be another one now, and the next tests use it as well.
+            if ready.token is .Some(t) {
+                known.push(t.value.clone())
+                for old in mut work.tokens { if old.source.name == t.source.name { old = t.clone() } }
+            }
             Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong: rush.project.check(ready.expect, got.head, got.body, got.timing.total) }
         }
         .Load(l) => {
