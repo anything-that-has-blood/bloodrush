@@ -45,7 +45,7 @@ pub fn refusal(args: Vec<str>) -> Option<str> {
 priv fn is_assignment(word: str) -> bool {
     let pair = std.text.split_once(word, "=") ?? return false
     if pair.before.is_empty() { return false }
-    for i in 0..pair.before.len() { let b = pair.before.byte(i); if !is_word(b) || is_lower(b) { return false } }
+    for i in 0..pair.before.len() { let b = pair.before.byte(i); if !is_word(b) { return false } }
     true
 }
 

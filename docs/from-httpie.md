@@ -19,8 +19,10 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 |---|---|
 | `http` and `https` | `bloodrush`, with `--default-scheme=https` for HTTPS |
 | Sorts JSON keys and headers | Keeps the order of the server |
+| Reads and prints JSON numbers again, so `1.10` becomes `1.1` | Keeps the text of numbers |
 | `--style` selects a color theme | Uses the 16 colors of your terminal |
-| Reads `.netrc` | Never reads it |
+| `--verify=no` accepts any certificate | An error for HTTPS; use [`--verify=FILE`](https#self-signed-certificates) |
+| `--ignore-netrc` | Not available; `.netrc` is [always read](authentication#credentials-from-netrc) |
 | `--timeout` in seconds | Seconds, or a unit such as `500ms` |
 | `--auth ada` asks for the password | `--auth ada` is an error; write `ada:PASSWORD` |
 | Empty standard input is a body, so the method is `POST` | Empty standard input is no body |

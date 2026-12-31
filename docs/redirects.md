@@ -27,4 +27,4 @@ bloodrush --follow --all http://example.com/old
 
 After `301` and `302`, a `POST` becomes a `GET` without a body. `303` turns every method except `HEAD` into `GET`. `307` and `308` repeat the request with its method and body.
 
-At another scheme, host or port, the request goes without credentials and cookies. A redirect from HTTPS to HTTP is not followed.
+At another scheme, host or port, the request goes without credentials and cookies. Cookies that a redirect sets are sent in the following requests to which they apply, also without a session. A redirect from HTTPS to HTTP is not followed, and Bloodrush prints a warning.

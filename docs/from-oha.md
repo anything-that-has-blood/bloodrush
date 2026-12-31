@@ -54,6 +54,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 - `--burst-delay` and `--burst-rate`
 - `--rand-regex-url`, `--urls-from-file` and `-Z`
 - `--redirect`: redirects are counted, not followed
+- `--insecure`: HTTPS, which needs it, is not supported under load
 - `--connect-to`, `--ipv4`, `--ipv6` and `--no-pre-lookup`
 - `--stats-success-breakdown`, `--db-url` and `--time-unit`
 - HTTPS, HTTP/2, HTTP/3 and unix sockets under load. [A single request](https) supports HTTPS, HTTP/2 and unix sockets.

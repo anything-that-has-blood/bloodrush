@@ -10,7 +10,7 @@ bloodrush --proxy=http:http://localhost:3128 http://example.com
 bloodrush --proxy=https:http://localhost:3128 https://example.com
 ```
 
-`all:` in front of the address, or the address alone, is for both. The proxy itself is reached over plain HTTP.
+`all:` in front of the address, or the address alone, is for both. The proxy itself is reached over plain HTTP; an `https://` address of a proxy is refused.
 
 For HTTPS, Bloodrush opens a tunnel with `CONNECT`, so the proxy sees the host name and not the content.
 
@@ -21,6 +21,16 @@ Write `socks5://`, or `socks5h://` if the proxy should look up the host name. A 
 ```sh
 bloodrush --proxy=all:socks5h://ada:secret@localhost:1080 https://example.com
 ```
+
+## Proxies from the environment
+
+Without `--proxy`, Bloodrush uses the proxy in `http_proxy` or `https_proxy`, depending on the URL, or else the one in `all_proxy`. `no_proxy` is a list of exceptions separated by commas: a host also stands for its subdomains, an entry can have a port, and `*` turns proxies off. The names work in upper case too.
+
+```sh
+no_proxy=localhost bloodrush http://localhost:8080/users
+```
+
+`--unix-socket` and `bloodrush load` ignore these variables.
 
 ## Unix sockets
 

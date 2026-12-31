@@ -20,17 +20,21 @@ Without `--download`, `--output` writes what would have been printed to the file
 
 ## Resume a download
 
-`--continue`, or `-c`, requests only what is missing from a partial file. It needs `--output`, and a server that supports range requests.
+`--continue`, or `-c`, requests only what is missing from a partial file. It needs `--output`, and a server that supports range requests. If the server sends the whole file instead, the download starts again.
 
 ```sh
 bloodrush --download --continue --output=backup.tar.gz \
   https://example.com/archive.tar.gz
 ```
 
+> If the file on the server changed but kept its size, Bloodrush does not notice, and the result mixes both versions. Check important downloads against a checksum.
+
 ## Stream a response
 
-`--stream`, or `-S`, prints each part of the body when it arrives, instead of waiting for the end. Use it for event streams and logs.
+`--stream`, or `-S`, prints each part of the body when it arrives, instead of waiting for the end. Use it for logs. `text/event-stream` is streamed without the option.
 
 ```sh
 bloodrush --stream :8080/events
 ```
+
+Bodies with Brotli or deflate encoding are printed only when they are complete, also with `--stream`. Bloodrush does not ask for Brotli by default; to avoid deflate too, send `Accept-Encoding:gzip`.

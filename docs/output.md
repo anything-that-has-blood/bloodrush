@@ -40,13 +40,13 @@ The default is `hb` in a terminal, `b` when the output is redirected, and `HB` w
 | `format` | Formatting only |
 | `none` | Neither, the default when the output is redirected |
 
-Formatting indents JSON by four spaces. Headers and JSON keys keep the order in which the server sent them.
+Formatting indents JSON by four spaces. Headers and JSON keys keep the order in which the server sent them, and numbers keep their text: `1.10` stays `1.10`.
 
 ```sh
 bloodrush --pretty=format :8080/users > users.json
 ```
 
-If the environment variable `NO_COLOR` is set, no colors are printed.
+If the environment variable `NO_COLOR` is set to any text, no colors are printed.
 
 ## Quiet
 
@@ -58,4 +58,4 @@ bloodrush --quiet --check-status :8080/health
 
 ## Binary data and control characters
 
-A binary body is not written to a terminal. Bloodrush prints a notice instead, and you can save it with [`--download`](downloads) or a redirection. Control characters in headers and text are escaped, so that a response cannot change the state of your terminal.
+A binary body is not written to a terminal. Bloodrush prints a notice instead, and you can save it with [`--download`](downloads) or a redirection. A body that is formatted or shown in a terminal can have at most 1 GiB. Control characters in headers and text are escaped, so that a response cannot change the state of your terminal.

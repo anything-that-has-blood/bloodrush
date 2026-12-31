@@ -50,11 +50,11 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 |---|---|
 | `--timeout=TIME` | Limits the request. No limit by default. |
 | `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
-| `--proxy=SCHEME:URL` | Uses a proxy for `http`, `https` or `all` URLs |
+| `--proxy=SCHEME:URL` | Uses an `http://`, `socks5://` or `socks5h://` proxy for `http`, `https` or `all` URLs |
 | `--unix-socket=PATH` | Connects to a unix socket |
-| `--http2` | Uses HTTP/2 |
-| `--verify=VALUE` | `yes`, `no` or the path of a CA file |
-| `--insecure` | Same as `--verify=no` |
+| `--http2` | Offers HTTP/2 over HTTPS, and uses it directly over plain HTTP |
+| `--verify=VALUE` | `yes`, the default, or the path of a CA file that replaces the authorities of the system. `no` is an error for HTTPS. |
+| `--insecure` | Same as `--verify=no`: [an error for HTTPS](https#use-another-certificate-authority) |
 | `--default-scheme=SCHEME` | The scheme for URLs without one. Defaults to `http`. |
 | `--path-as-is` | Sends `..` and `.` in the path unchanged |
 

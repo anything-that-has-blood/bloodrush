@@ -35,8 +35,16 @@ When the output is redirected, only the body is printed, without colors or forma
 bloodrush :8080/users | jq '.[].name'
 ```
 
-Errors go to standard error and do not mix with the body.
+Errors go to standard error and do not mix with the body. With `--check-status`, so does a warning with the status, such as `HTTP 404 Not Found`; `-qq` hides it.
 
 ## Load tests in CI
 
-`bloodrush load` has a [JSON report](report-formats) for thresholds in a pipeline.
+`bloodrush load` has a [JSON report](report-formats) for thresholds in a pipeline. It exits with:
+
+| Status | Meaning |
+|---|---|
+| `0` | At least one response was completed |
+| `1` | No response was completed, or the test could not start |
+| `130` | The test was stopped with Ctrl-C |
+
+Error responses do not change the exit status. Read them from the report.

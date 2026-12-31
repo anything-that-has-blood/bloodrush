@@ -17,7 +17,7 @@ bloodrush :8080/users Accept-Language:fr X-Request-Id:42
 | `Content-Type` | `application/json`, or the type of the form or the file | With a body |
 | `Content-Length` | Size of the body in bytes | With a body, and as `0` for methods such as `POST` without one |
 
-Responses with gzip, deflate, Brotli or Zstandard encoding are decoded.
+Responses with gzip, deflate, Brotli or Zstandard encoding are decoded, whatever `Accept-Encoding` asks for.
 
 ## Replace, remove and empty
 
