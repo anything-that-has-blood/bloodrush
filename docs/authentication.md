@@ -65,7 +65,7 @@ This request is then sent with the user `ada`:
 bloodrush https://api.example.com/account
 ```
 
-An entry `default` is for all other hosts. The environment variable `NETRC` sets the path of another file. `--auth`, credentials in the URL and an `Authorization` header have precedence. The credentials are not saved in a [session](sessions), and `bloodrush load` does not read the file.
+An entry `default` is for all other hosts. The environment variable `NETRC` sets the path of another file. `--auth`, credentials in the URL and an `Authorization` header have precedence, and `--ignore-netrc` turns this off. The credentials are not saved in a [session](sessions), and `bloodrush load` does not read the file.
 
 ## Keep passwords out of the command
 

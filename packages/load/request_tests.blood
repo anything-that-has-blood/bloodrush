@@ -1,6 +1,6 @@
 namespace rush.load
 
-fn wire_of(load: rush.core.Load) -> str fails { rush.core.NetError, std.Malformed } { encode(load)?.payload.to_str()? }
+fn wire_of(load: rush.core.Load) -> str fails { rush.core.NetError, std.Malformed } { encode(load, load.request)?.payload.to_str()? }
 
 fn header(name: str, value: str) -> rush.core.Header { rush.core.Header { name: name.clone(), value: value.clone() } }
 
@@ -27,7 +27,7 @@ test "a proxy gets the whole address" {
     let l = sample(.Text)
     l.request.url.port = 8080
     l.transport.proxy = .Some("http://me:p%40ss@proxy.local:3128")
-    let w = encode(l)?
+    let w = encode(l, l.request)?
     assert w.host == "proxy.local" && w.port == 3128
     assert w.payload.to_str()? == "GET http://127.0.0.1:8080/ HTTP/1.1\r\nProxy-Authorization: Basic bWU6cEBzcw==\r\n\r\n"
 }
@@ -41,9 +41,21 @@ test "what load can't do is refused before anything is sent" {
     assert (try check_plan(none)) is .Err(_)
     let socks = sample(.Text)
     socks.transport.proxy = .Some("socks5://localhost:1080")
-    assert (try encode(socks)) is .Err(_)
+    assert (try encode(socks, socks.request)) is .Err(_)
     let broken = sample(.Text)
     broken.request.headers.push(header("X", "a\r\nY: b"))
-    assert (try encode(broken)) is .Err(_)
+    assert (try encode(broken, broken.request)) is .Err(_)
     assert (try check_plan(sample(.Text))) is .Ok(_)
+}
+
+test "bursts and rates say when a request is due" {
+    let p = Plan {
+        start: 100, deadline: NEVER, requests: NEVER, rate: 0, burst: .Some(rush.core.Burst { size: 3, delay: 50 }), wait: false, streams: 0, correct_latency: false, keep_alive: true,
+        timeout: 0, connect_timeout: 0, bodyless: false, dns: 0, rows: false, parts: 0, index: 0, threads: 1, connections: 1,
+    }
+    assert [p.due(k) ?? 0 for k in 0u64..7] == [100, 100, 100, 150, 150, 150, 200]
+    p.burst = .None
+    assert p.due(5) is .None && !p.is_paced()
+    p.rate = 1000
+    assert p.due(2) == .Some(2_000_100)
 }

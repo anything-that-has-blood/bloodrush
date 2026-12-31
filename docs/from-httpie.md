@@ -22,9 +22,7 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 | Reads and prints JSON numbers again, so `1.10` becomes `1.1` | Keeps the text of numbers |
 | `--style` selects a color theme | Uses the 16 colors of your terminal |
 | `--verify=no` accepts any certificate | An error for HTTPS; use [`--verify=FILE`](https#self-signed-certificates) |
-| `--ignore-netrc` | Not available; `.netrc` is [always read](authentication#passwords-from-netrc) |
 | `--timeout` in seconds | Seconds, or a unit such as `500ms` |
-| `--auth ada` asks for the password | `--auth ada` is an error; write `ada:PASSWORD` |
 | Empty standard input is a body, so the method is `POST` | Empty standard input is no body |
 | Standard input together with fields is an error | Standard input is [not read](scripting#standard-input) if there are fields |
 | `--multipart` leaves out fields with `:=` | Sends them as text |
@@ -37,9 +35,10 @@ Bloodrush does not read the configuration of HTTPie. Session files have the same
 
 - Plugins, and the authentication types that they add
 - Client certificates, and the options `--ssl` and `--ciphers`
-- `--style`, `--sorted`, `--unsorted` and `--format-options`
-- `--response-charset` and `--response-mime`
-- `--history-print`, `--max-headers`, `--debug` and `--traceback`
+- `--style`: colors are those of the terminal
+- `--response-charset` with other values than `utf-8`, `latin1` and `windows-1252`
+- `--format-options=xml.indent`
+- `--history-print`, `--debug` and `--traceback`
 
 An option that is not available is refused with a message, never ignored.
 

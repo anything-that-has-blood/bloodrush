@@ -38,7 +38,7 @@ priv fn open_printer(o: rush.core.Output) -> Printer needs { std.sys.Stdio, std.
         let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail .Io(e) }
         Place.File { fd: move fd, path: path.clone() }
     } else if o.quiet > 0 { Place.Nowhere } else if o.download { Place.Stderr } else { Place.Stdout }
-    Printer { place: move place, style: rush.render.Style.new(o.pretty, on_terminal, is_no_color()), apart: false }
+    Printer { place: move place, style: rush.render.Style { options: o.format, ..rush.render.Style.new(o.pretty, on_terminal, is_no_color()) }, apart: false }
 }
 
 priv fn print_request(mut p: Printer, r: rush.core.Request, plan: rush.core.Send) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
@@ -66,7 +66,7 @@ priv fn complete(mut plan: rush.core.Send) -> rush.store.Session needs { std.sys
     if plan.session.is_some() { rush.store.apply(mut session, mut plan.request, mut plan.auth) }
     else if !plan.offline { rush.store.take_cookies(mut session, plan.request) }
     // Only now, so that credentials of .netrc never get into a session file.
-    if plan.auth is .None && rush.core.header(plan.request.headers, "authorization").is_none() {
+    if !plan.ignore_netrc && plan.auth is .None && rush.core.header(plan.request.headers, "authorization").is_none() {
         let found = rush.store.netrc(start.host) catch { e => fail .Store(e) }
         if found is .Some(auth) {
             plan.auth = auth.clone()
@@ -175,6 +175,9 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
         let e = match move opened { .Ok(e) => move e, .Err(x) => fail .Net(x) }
         errdefer rush.client.Exchange.close(move e)
         let head = e.head().clone()
+        if plan.transport.max_headers > 0 && head.headers.len() > plan.transport.max_headers.to_u64() {
+            fail .Net(.Protocol { detail: "the response has ${head.headers.len()} headers, and --max-headers allows ${plan.transport.max_headers}" })
+        }
         rush.store.receive(mut session, request.url, head)
 
         if renewed(request, head, mut plan, mut token)? is .Some(again) {
@@ -255,7 +258,7 @@ priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, 
     show_head(mut p, head, plan)?
     if !parts.body && !parts.meta { return }
     if p.apart { p.put("\n\n")? }
-    let content_type = rush.core.header(head.headers, "content-type") ?? ""
+    let content_type = rush.render.shown_type(rush.core.header(head.headers, "content-type") ?? "", plan.output.mime, plan.output.charset)
     let raw = !p.style.color && !p.style.format && !p.style.tty
     let live = raw || plan.output.stream || std.text.ascii_lower_str(content_type).starts_with("text/event-stream")
     let decoder = rush.client.Decoder.new(head, if live { std.u64.MAX } else { MAX_SHOWN }) catch { x => fail .Net(x) }

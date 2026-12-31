@@ -265,3 +265,33 @@ test "random bytes never trap" (_seed: u64, mut t: std.Tape) {
         }
     }
 }
+
+priv fn shown(kind: str, text: str, options: rush.core.Format) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    body(kind, text, Style { options, ..PLAIN }, mut out)
+    out.to_str()?
+}
+
+test "keys are sorted at every depth, and values stay as they were" {
+    let o = rush.core.Format { json_indent: 1, sort_keys: true }
+    assert shown("application/json", r#"{"b":1.50,"a":{"z":"é\n","y":[{"d":1,"c":2}]},"b":0}"#, o)? .trim() == "{\n \"a\": {\n  \"y\": [\n   {\n    \"c\": 2,\n    \"d\": 1\n   }\n  ],\n  \"z\": \"é\\n\"\n },\n \"b\": 1.50,\n \"b\": 0\n}"
+    let deep = "${"[".repeat(300)}${"]".repeat(300)}"
+    assert shown("application/json", deep, o)?.contains("[")
+    assert shown("application/json", "{\"b\":1,", o)?.contains("\"b\"")
+    assert shown("application/json", "{\"b\":1}", rush.core.Format { json: false })?.trim() == "{\"b\":1}"
+}
+
+test "headers are sorted by name only if asked" {
+    let list = [rush.core.Header { name: "b", value: "1" }, rush.core.Header { name: "A", value: "2" }, rush.core.Header { name: "a", value: "3" }]
+    let out = std.bytes.Bytes.new()
+    push_headers(list, Style { options: rush.core.Format { sort_headers: true }, ..PLAIN }, mut out)
+    let text = out.to_str()?
+    assert (text.find("A: 2") ?? 99) < (text.find("a: 3") ?? 0) && (text.find("a: 3") ?? 99) < (text.find("b: 1") ?? 0)
+}
+
+test "the options win over the type of the response" {
+    assert shown_type("text/html; charset=utf-8", .None, .None) == "text/html; charset=utf-8"
+    assert shown_type("text/html; charset=utf-8", .Some("application/json"), .None) == "application/json; charset=utf-8"
+    assert shown_type("text/html; charset=utf-8", .Some("text/csv"), .Some("latin1")) == "text/csv; charset=latin1"
+    assert shown_type("", .None, .Some("latin1")) == "; charset=latin1"
+}

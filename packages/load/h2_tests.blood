@@ -1,0 +1,111 @@
+namespace rush.load
+
+priv struct Seen2 { answered: u64 = 0, refused: u64 = 0, connections: u64 = 0, bytes: u64 = 0, paths: Vec<str> = [] }
+
+/// Answers `want` requests, one connection after the other. It announces the end of a connection after `per` streams, and refuses
+/// each fifth stream unseen, as a busy server may.
+priv fn serve2(listener: std.os.Fd, want: u64, per: u64) -> Seen2 needs { std.sys.Net } fails { std.sys.IoError, http.H2Error } {
+    let seen = Seen2 {}
+    while seen.answered < want {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open(.Server, http.H2Config { max_send_body: 1 << 20, max_send_buffered: 1 << 24, ..http.H2Config.streaming() }, mut out)
+        let rx = std.bytes.Bytes.new()
+        let streams: u64 = 0
+        let drained = false
+        while true {
+            if out.len() > 0 { std.sys.Net.send(fd, out.view_of()) catch { _ => break }; out.clear() }
+            if drained && conn.active() == 0 { break }
+            let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { _ => break }
+            if n == 0 { break }
+            if streams == 0 { seen.connections += 1 }
+            let at: u64 = 0
+            while at < rx.len() {
+                let (stream, last) = match move conn.receive_stream(rx.view_of(), mut at, mut out)? {
+                    .None => break,
+                    .Some(.Headers { stream, headers, end_stream }) => {
+                        for h in headers { if h.named(":path") { seen.paths.push(std.text.from_utf8(h.value) catch { _ => "a path that is not text" }) } }
+                        streams += 1
+                        if streams % 5 == 0 && end_stream { conn.reset(stream, .RefusedStream, mut out); seen.refused += 1; continue }
+                        (stream, end_stream)
+                    }
+                    .Some(.Data { stream, bytes, end_stream }) => { conn.release_stream_capacity(stream, bytes.len(), mut out)?; seen.bytes += bytes.len(); (stream, end_stream) }
+                    .Some(_) => continue,
+                }
+                if !last { continue }
+                conn.send_headers(stream, [http.H2Field.new(":status", "200")], false, mut out)?
+                conn.send_data(stream, b"hello", true, mut out)?
+                seen.answered += 1
+                if streams >= per && !drained { conn.drain(mut out); drained = true }
+            }
+            rx.consume(at)
+        }
+    }
+    seen
+}
+
+priv fn talk2(load: rush.core.Load, want: u64, per: u64) -> (Stats, Seen2)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { rush.core.NetError, std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let l = load.clone()
+    l.request.url.port = std.sys.Net.local_port(listener)?
+    l.transport.http2 = true
+    l.transport.timeout = 10_000_000_000
+    scope {
+        let server = fork { serve2(listener, want, per) catch { _ => Seen2 {} } }
+        let stats = try run(l)
+        let seen = server.join_ok()
+        (stats?, seen)
+    }
+}
+
+test "http/2: refused streams and connections that end are no failures" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let l = of(200, 1, 1)
+        l.streams = 8
+        let (s, seen) = talk2(l, 200, 40)?
+        assert s.completed == 200 && s.failed() == 0 && s.aborted == 0
+        assert s.bytes == 200 * 5 && s.good() == 200 && s.latency.count == 200
+        assert seen.answered == 200 && seen.refused > 0 && seen.connections >= 4
+    }
+}
+
+test "http/2: bodies arrive whole, also those larger than a window" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let l = of(12, 1, 1)
+        l.streams = 3
+        l.request.method = "POST"
+        l.request.body = Vec.filled(200_000, 'x')
+        let (s, seen) = talk2(l, 12, 1000)?
+        assert s.completed == 12 && s.failed() == 0
+        assert seen.bytes == 12 * 200_000
+    }
+}
+
+test "http/2: requests take turns" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let l = of(3, 1, 1)
+        for p in ["/b", "/c"] { let r = l.request.clone(); r.url.target = p.clone(); l.more.push(r) }
+        let (s, seen) = talk2(l, 3, 1000)?
+        assert s.completed == 3
+        assert seen.paths == ["/", "/b", "/c"]
+    }
+}
+
+test "http/2: a server that speaks something else is an error in the report" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(5, 1, 1)
+        l.transport.http2 = true
+        l.transport.timeout = 1_000_000_000
+        let server = rush.bench.Server.start(rush.bench.Config { threads: 1 })?
+        l.request.url.port = server.port
+        let result = try run(l)
+        server.stop()
+        let s = result?
+        assert s.completed == 0 && s.failed() == 5
+    }
+}

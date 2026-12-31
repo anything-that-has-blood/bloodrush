@@ -36,6 +36,14 @@ pub fn plain(text: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+/// The charsets that `rush.render` can read.
+pub fn is_known_charset(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252" => true,
+        _ => false,
+    }
+}
+
 test "a literal comes back as it was" {
     for t in ["", "a", "@f", "=x", "a\\:b", "\0", "ü=@"] { assert plain(literal(t)) == t }
 }
@@ -71,6 +79,8 @@ pub struct Transport {
     pub proxy: Option<str> = .None,
     pub unix_socket: Option<str> = .None,
     pub http2: bool = false,
+    /// The most header lines of a response, 0 for no limit.
+    pub max_headers: u32 = 0,
 }
 
 /// What is printed: the letters of `--print`, HBhbm.
@@ -80,14 +90,19 @@ pub struct Parts { pub request_head: bool = false, pub request_body: bool = fals
 @derive(Copy, Eq, Show)
 pub enum Pretty { All, Colors, Format, None }
 
-pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0, pub select: Option<str> = .None }
+/// `--format-options`. The indentation is in spaces.
+@derive(Copy, Eq, Show)
+pub struct Format { pub json: bool = true, pub json_indent: u8 = 4, pub sort_keys: bool = false, pub sort_headers: bool = false, pub xml: bool = true }
+
+/// `mime` and `charset` replace what the response says about itself.
+pub struct Output { pub format: Format = Format {}, pub mime: Option<str> = .None, pub charset: Option<str> = .None, pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0, pub select: Option<str> = .None }
 
 /// `given` names the headers that the command line sets or leaves out: they win over those kept in the session.
 pub struct Session { pub name: str, pub read_only: bool = false, pub given: Vec<str> = [] }
 
 /// `bloodrush [METHOD] URL [ITEM...]`. With `curl` the command of curl is printed and nothing is sent; it holds the arguments
 /// of curl for a body out of files or as multipart, and is empty if `request.body` says it all.
-pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false, pub curl: Option<Vec<str>> = .None }
+pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false, pub ignore_netrc: bool = false, pub curl: Option<Vec<str>> = .None }
 
 @derive(Copy, Eq, Show)
 pub enum Amount { Requests(u64), Duration(u64) }
@@ -95,8 +110,18 @@ pub enum Amount { Requests(u64), Duration(u64) }
 @derive(Copy, Eq, Show)
 pub enum Report { Text, Json, Csv, Quiet }
 
+/// So many requests at once, and nanoseconds from one burst to the next.
+@derive(Copy, Eq, Show)
+pub struct Burst { pub size: u64, pub delay: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Family { V4, V6 }
+
 /// `bloodrush load [OPTIONS] [METHOD] URL [ITEM...]`. `rate` is requests per second over all connections, 0 is no limit.
-pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub live: bool = true, pub color: bool = false, pub report: Report, pub file: Option<str> = .None }
+/// `more` are requests to the same server that take turns with `request`. `streams` is how many run at the same time on one
+/// HTTP/2 connection. With `wait` the requests that run at the end of the time are not cut off. `goal` is where to connect
+/// instead of the host and port of the URL.
+pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub more: Vec<Request> = [], pub streams: u32 = 1, pub burst: Option<Burst> = .None, pub wait: bool = false, pub goal: Option<(str, u16)> = .None, pub family: Option<Family> = .None, pub unit: Option<str> = .None, pub frames: u32 = 10, pub live: bool = true, pub color: bool = false, pub report: Report, pub file: Option<str> = .None }
 
 pub enum Plan { Send(Send), Load(Load), Help(str), Version }
 

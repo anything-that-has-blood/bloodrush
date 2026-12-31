@@ -34,7 +34,7 @@ priv fn stream2_open(mut l: Link, request: rush.core.Request, until: Until) -> (
     let out = std.bytes.Bytes.new()
     let conn = http.H2Conn.open_with_key(.Client, config, key, mut out)
     let size = request.body.len()
-    let id = conn.open_stream(fields2(request), size == 0, mut out) catch { e => fail refused2(e) }
+    let id = conn.open_stream(h2_fields(request), size == 0, mut out) catch { e => fail refused2(e) }
     link_queue(mut l, out.view_of())?
     let s = Stream2 { conn, id, held: std.bytes.Bytes.new(), owed: 0, head: .None, done: false }
     let body: [u8] = request.body
@@ -113,7 +113,7 @@ priv fn refused2(e: http.H2Error) -> rush.core.NetError {
 }
 
 /// The fields of RFC 9113 section 8.3.1; what belongs to an HTTP/1.1 connection stays out.
-priv fn fields2(request: rush.core.Request) -> Vec<http.H2Field> {
+pub fn h2_fields(request: rush.core.Request) -> Vec<http.H2Field> {
     let url = request.url
     let target = std.bytes.Bytes.new()
     if !url.target.starts_with("/") && url.target != "*" { target.push_byte('/') }

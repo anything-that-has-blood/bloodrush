@@ -10,7 +10,7 @@ bloodrush --verbose PATCH :8080/users/7 age:=37
 ```http
 PATCH /users/7 HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.3.0
+User-Agent: bloodrush/0.4.0
 Accept-Encoding: gzip, deflate
 Accept: application/json, */*;q=0.5
 Connection: keep-alive
@@ -67,6 +67,24 @@ Connect: 0.000166459s
 First byte: 0.000092s
 Elapsed time: 0.001033209s
 ```
+
+## Sort and indent
+
+In a terminal, or with `--pretty`, `--sorted` sorts header names and the keys of JSON objects. `--format-options` sets the details, separated by commas:
+
+```sh
+bloodrush --format-options=json.indent:2,json.sort_keys:true :8080/users/7
+```
+
+| Option | Default |
+|---|---|
+| `headers.sort` | `false` |
+| `json.format` | `true` |
+| `json.indent` | `4` |
+| `json.sort_keys` | `false` |
+| `xml.format` | `true` |
+
+`--response-mime=application/json` formats a body as JSON if the server gives it the wrong type.
 
 ## Print one value
 

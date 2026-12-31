@@ -1,27 +1,27 @@
-/// `bloodrush load`: sends one request over many connections and measures it.
+/// `bloodrush load`: sends requests over many connections and measures it.
 namespace rush.load
-
-/// How often the live view is drawn, and how often threads report to it.
-priv const FRAME: u64 = 100_000_000
 
 /// Runs `load` to its end, or until Ctrl-C, and returns what was measured. While it runs, CSV rows go to
 /// `load.file` or stdout, and the live view to stderr when that is a terminal. The caller prints `report`.
 pub fn run(load: rush.core.Load) -> Stats
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
     fails { rush.core.NetError }
 {
     check_plan(load)?
-    let Wire { host, port, payload } = encode(load)?
-    let (names, dns) = look_up(host)?
+    let (first, payloads, calls) = encode_all(load)?
+    let (host, port) = match load.goal { .Some(g) => (g.0.clone(), g.1), .None => (first.host.clone(), first.port) }
+    let (names, dns) = if load.transport.unix_socket is .Some(_) { ([""].to_vec(), 0u64) } else { look_up(host, load.family)? }
     let trust: Option<Trust> = if load.request.url.scheme == .Https { .Some(load_trust(load)?) } else { .None }
     defer { if move trust is .Some(t) { t.free() } }
-    let address = find_server(names, port, load.transport.connect_timeout, trust, load.request.url.host)?
+    let address = find_server(load, names, port, trust)?
     let connections = load.connections.to_u64()
-    let threads = std.num.clamp(if load.threads == 0 { usual_threads(connections, trust is .Some(_)) } else { load.threads.to_u64() }, 1u64, connections)
+    let threads = std.num.clamp(if load.threads == 0 { usual_threads(connections * load.streams.to_u64(), trust is .Some(_) || load.transport.http2) } else { load.threads.to_u64() }, 1u64, connections)
     let rows: Option<std.os.Fd> = if load.report == .Csv { open_rows(load.file)? } else { .None }
     defer { if move rows is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let show = load.live && std.sys.Stdio.is_tty(2)
-    let view = Live { target: show_target(load.request), connections, threads, color: load.color }
+    let frame = 1_000_000_000 / std.num.clamp(load.frames, 1u32, 60u32).to_u64()
+    let parts = std.num.min(frame, NAP)
+    let view = Live { target: show_target(load.request), connections, threads, streams: load.streams.to_u64(), color: load.color, unit: load.unit.clone(), window: std.num.max(load.frames.to_u64(), 2), late: parts + parts / 2 }
     // Before the threads start, so that they inherit the blocked signals on Linux.
     let watch: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([.Int, .Term])) { .Ok(s) => .Some(move s), .Err(_) => .None }
     let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
@@ -31,17 +31,17 @@ pub fn run(load: rush.core.Load) -> Stats
         start,
         deadline: if load.amount is .Duration(d) { start.saturating_add(d) } else { NEVER },
         requests: if load.amount is .Requests(n) { n } else { NEVER },
-        rate: load.rate, correct_latency: load.correct_latency, keep_alive: load.keep_alive,
+        rate: load.rate, burst: load.burst, wait: load.wait, streams: if load.transport.http2 { load.streams.to_u64() } else { 0 }, correct_latency: load.correct_latency, keep_alive: load.keep_alive,
         timeout: load.transport.timeout, connect_timeout: load.transport.connect_timeout,
-        bodyless: load.request.method == "HEAD", dns, rows: load.report == .Csv, parts: show,
+        bodyless: load.request.method == "HEAD", dns, rows: load.report == .Csv, parts: if show { parts } else { 0 },
         index: 0, threads, connections: 0,
     }
     let trouble: Option<rush.core.NetError> = .None
     let handles = Vec.new_linear<std.sys.Thread<()>>()
     for index in 0..threads {
         let share = Plan { index, connections: connections / threads + (if index < connections % threads { 1 } else { 0 }), ..plan }
-        let job = Job { plan: share, address, payload: payload.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
-        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => work(move j) }) {
+        let job = Job { plan: share, address: address.clone(), payloads: payloads.clone(), calls: calls.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => run_thread(move j) }) {
             .Ok(t) => handles.push_linear(move t),
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, error } = move e
@@ -60,13 +60,13 @@ pub fn run(load: rush.core.Load) -> Stats
     while running > 0 {
         let now = std.perf.now_ns()
         if show && now >= next_frame {
-            next_frame = now + FRAME
+            next_frame = now + frame
             screen.clear()
             let (width, height) = screen_size()
             view.draw(total, load.amount, now - start, width, height, mut screen)
             let _ = try std.sys.Stdio.write_err_bytes(screen.view_of())
         }
-        if messages.recv_timeout(FRAME) is .Ok(m) {
+        if messages.recv_timeout(parts) is .Ok(m) {
             match move m {
                 .Part(s) => total.merge(s),
                 .Rows(block) => if trouble is .None && !write_rows(rows, block, load.file, mut trouble) { total.interrupted = true },
@@ -92,6 +92,11 @@ pub fn run(load: rush.core.Load) -> Stats
     if trouble is .Some(e) { fail e.clone() }
     total.dns = dns
     total
+}
+
+/// Unlike the others, the service for Unix sockets does not cross into a thread, so each has its own.
+priv fn run_thread(move job: Job) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    provide { std.sys.Unix.Live } { if job.plan.streams > 0 { work_h2(move job) } else { work(move job) } }
 }
 
 /// One thread sends some 180,000 requests a second, and most of the time is spent in the kernel: more
@@ -140,27 +145,38 @@ priv fn write_rows(rows: Option<std.os.Fd>, block: std.bytes.Bytes, file: Option
 
 priv fn cannot_write(path: str, e: std.sys.IoError) -> rush.core.NetError { rush.core.NetError.Protocol { detail: "cannot write $path: ${e.kind}" } }
 
-/// The addresses of `host` and how long it took to find them.
-priv fn look_up(host: str) -> (Vec<str>, u64) needs { std.sys.Dns } fails { rush.core.NetError } {
-    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return ([host.clone()].to_vec(), 0) }
+/// The addresses of `host` in `family`, and how long it took to find them.
+priv fn look_up(host: str, family: Option<rush.core.Family>) -> (Vec<str>, u64) needs { std.sys.Dns } fails { rush.core.NetError } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return (of_family(host, [host.clone()], family)?, 0) }
     let from = std.perf.now_ns()
     let names = std.sys.Dns.resolve(host) catch { _ => fail rush.core.NetError.Dns { host: host.clone() } }
     if names.is_empty() { fail rush.core.NetError.Dns { host: host.clone() } }
-    (move names, std.perf.now_ns() - from)
+    let took = std.perf.now_ns() - from
+    (of_family(host, names, family)?, took)
+}
+
+priv fn of_family(host: str, names: [str], family: Option<rush.core.Family>) -> Vec<str> fails { rush.core.NetError } {
+    let .Some(f) = family else { return names.to_vec() }
+    let out = [n.clone() for n in names if n.contains(":") == (f == .V6)]
+    if out.is_empty() { fail .Protocol { detail: "$host has no ${if f == .V6 { "IPv6" } else { "IPv4" }} address" } }
+    out
 }
 
 /// The first address that accepts a connection, so that a server that isn't there is an error right away
 /// and not a report full of failures.
-priv fn find_server(names: [str], port: u16, timeout: u64, trust: Option<Trust>, host: str) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
+priv fn find_server(load: rush.core.Load, names: [str], port: u16, trust: Option<Trust>) -> Address needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
+    let timeout = load.transport.connect_timeout
     let last: rush.core.NetError = .Closed
     let limit: Option<std.os.Timespec> = if timeout == 0 { .None } else { .Some(std.os.Timespec { sec: (timeout / 1_000_000_000).to_i64(), nsec: (timeout % 1_000_000_000).to_i64() }) }
     for name in names {
-        let ip = std.sys.IpAddr.parse(name) catch { _ => continue }
-        let address = std.sys.SocketAddr.from_ip(ip, port)
-        match (try std.sys.Net.connect(address, limit)) {
+        let address: Address = match load.transport.unix_socket {
+            .Some(path) => .Unix(path.clone()),
+            .None => .Tcp(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse(name) catch { _ => continue }, port)),
+        }
+        match (try address.reach(limit)) {
             .Ok(fd) => {
                 let secured: Result<(), rush.core.NetError> = match client_of(trust) {
-                    .Some(c) => { let r = try try_handshake(fd, c, host, timeout); c.close(); r },
+                    .Some(c) => { let r = try try_handshake(fd, c, load.request.url.host, load.transport.http2, timeout); c.close(); r },
                     .None => .Ok(()),
                 }
                 std.sys.Net.close_quiet(move fd)
@@ -168,10 +184,14 @@ priv fn find_server(names: [str], port: u16, timeout: u64, trust: Option<Trust>,
             },
             // A run without keep-alive just before this one can leave the system without ports.
             .Err(e) => last = if kind_of(e, .Connect) == .NoPorts { .Protocol { detail: "no free local port to connect from: closed connections still hold them. Wait a minute, and use fewer requests with --disable-keepalive" } }
-                else if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: address.text(), detail: e.kind.message() } },
+                else if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: match address { .Tcp(a) => a.text(), .Unix(path) => path.clone() }, detail: e.kind.message() } },
         }
     }
     fail last
+}
+
+priv fn Address.reach(a: Address, limit: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    match a { .Tcp(address) => std.sys.Net.connect(address, limit)?, .Unix(path) => std.sys.Unix.connect(path)? }
 }
 
 priv fn client_of(trust: Option<Trust>) -> Option<tls.Client> { match trust { .Some(t) => .Some(t.client()), .None => .None } }

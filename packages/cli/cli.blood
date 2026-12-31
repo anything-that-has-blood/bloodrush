@@ -1,7 +1,7 @@
 /// The command line of Bloodrush: arguments become a complete `rush.core.Plan`, or a `Usage` that says what is wrong.
 namespace rush.cli
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 pub struct Input {
     /// Without the name of the program.
@@ -11,6 +11,8 @@ pub struct Input {
     pub stdout_tty: bool = true,
     /// Options from the configuration file, read before `args`.
     pub defaults: Vec<str> = [],
+    /// What was typed because of `wants_password`.
+    pub password: Option<str> = .None,
     /// For `~/` in the paths of files.
     pub home: Option<str> = .None,
 }
@@ -32,6 +34,19 @@ pub fn wants_stdin(args: [str], defaults: [str], piped: bool) -> bool {
     } catch { _ => false }
 }
 
+/// The user of an `--auth` without a password, which has to be asked for.
+pub fn wants_password(args: [str], defaults: [str]) -> Option<str> {
+    let command = command_of(args)
+    let s = Settings {}
+    let words: Vec<str> = []
+    try {
+        read_options(defaults, command, true, mut s, mut words)?
+        read_options(args[skipped(command)..], command, false, mut s, mut words)?
+    } catch { _ => return .None }
+    if s.help || s.version || s.auth_type == .Some(.Bearer) { return .None }
+    if s.auth is .Some(user) && !user.is_empty() && !user.contains(":") { .Some(user.clone()) } else { .None }
+}
+
 /// Everything that goes on the wire is decided here, except the answer to a Digest challenge and what a session adds.
 pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random } fails { Usage } {
     let command = command_of(input.args)
@@ -48,7 +63,9 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
 
     let line = read_words(words, command)?
     let kind = s.kind
-    let address = parse_address(line.url, s.default_scheme, s.path_as_is)?
+    let urls: Vec<str> = if s.urls_from_file { file_lines("--urls-from-file", line.url, input.home)? } else { [line.url.clone()] }
+    let address = parse_address(urls[0], s.default_scheme, s.path_as_is)?
+    if input.password is .Some(password) && s.auth is .Some(user) { s.auth = .Some("$user:$password") }
     let items = read_items(line.items, kind, input.home, input.stdin)?
     let auth = read_auth(s, address.user)?
 
@@ -57,20 +74,22 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
     let piped = !s.ignore_stdin && !has_items && s.raw.is_none() && input.stdin is .Some(bytes) && bytes.len() > 0
 
     let url = move address.url
-    if !items.query.is_empty() {
-        if !url.target.contains("?") { url.target.push("?") } else if !url.target.ends_with("?") { url.target.push("&") }
-        url.target.push(items.query)
-    }
+    add_query(mut url, items.query)
+    let bodies: Vec<str> = if s.body_lines is .Some(path) { file_lines("-Z", path, input.home)? } else { [] }
+    if bodies.len() > 0 && (has_items || s.raw.is_some()) { fail .TwoBodies }
+    let given = items.headers.clone()
 
     let curl: Option<Vec<str>> = if s.curl { .Some(curl_body(kind, items)?) } else { .None }
-    let content = if s.raw is .Some(text) {
+    let content = if bodies.len() > 0 {
+        plain_content(kind, std.bytes.of_str(bodies[0]))?
+    } else if s.raw is .Some(text) {
         plain_content(kind, std.bytes.of_str(text))?
     } else if piped {
         plain_content(kind, std.mem.take(mut input.stdin) ?? [])?
     } else {
         item_content(s, mut items)?
     }
-    let has_data = has_items || piped || s.raw.is_some()
+    let has_data = has_items || piped || s.raw.is_some() || bodies.len() > 0
     if s.curl && s.compress > 0 && content.body.len() > 0 { fail .Conflict { message: "--curl cannot be combined with --compress: curl sends a body as it is" } }
     let method = line.method ?? (if has_data { "POST" } else { "GET" })
     let headers = build_headers(s, command, method, url, auth, items.headers, has_data, mut content)?
@@ -82,9 +101,25 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         proxy: pick_proxy(s.proxies, url.scheme)?,
         unix_socket: s.unix_socket.clone(),
         http2: s.http2,
+        max_headers: s.max_headers,
     }
+    let goal = detour_of(s, url)?
     let request = rush.core.Request { method, url: move url, headers, body: move content.body }
     if command == .Load {
+        let more: Vec<rush.core.Request> = []
+        for i in 1..urls.len() {
+            let other = parse_address(urls[i], s.default_scheme, s.path_as_is)?.url
+            if other.host != request.url.host || other.port != request.url.port || other.scheme != request.url.scheme {
+                fail .Conflict { message: "the URLs of a load test must have the same scheme, host and port, but ${line.url} has '${urls[0]}' and '${urls[i]}'" }
+            }
+            add_query(mut other, items.query)
+            more.push(rush.core.Request { url: move other, ..request.clone() })
+        }
+        for i in 1..bodies.len() {
+            let next = plain_content(kind, std.bytes.of_str(bodies[i]))?
+            let its = build_headers(s, command, request.method, request.url, auth, given, true, mut next)?
+            more.push(rush.core.Request { method: request.method.clone(), url: request.url.clone(), headers: its, body: move next.body })
+        }
         return .Load(rush.core.Load {
             request: move request,
             auth,
@@ -95,6 +130,15 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
             rate: s.rate,
             correct_latency: s.correct_latency,
             keep_alive: s.keep_alive,
+            more: move more,
+            streams: s.streams,
+            burst: if s.burst_delay > 0 { .Some(rush.core.Burst { size: s.burst_size, delay: s.burst_delay }) } else { .None },
+            wait: s.wait,
+            goal,
+            family: s.family,
+            unit: s.unit.clone(),
+            frames: s.frames,
+            color: s.color,
             live: s.live && s.report == .Text,
             report: s.report,
             file: s.output.clone(),
@@ -116,8 +160,34 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         show_all: (s.show_all || s.verbose > 0) && s.select.is_none(),
         check_status: s.check_status || (s.download && !s.offline),
         offline: s.offline || s.curl,
+        ignore_netrc: s.ignore_netrc,
         curl,
     })
+}
+
+priv fn add_query(mut url: rush.core.Url, query: str) {
+    if query.is_empty() { return }
+    if !url.target.contains("?") { url.target.push("?") } else if !url.target.ends_with("?") { url.target.push("&") }
+    url.target.push(query)
+}
+
+/// The lines of a file, without empty ones.
+priv fn file_lines(option: str, path: str, home: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { Usage } {
+    let bytes = std.sys.Fs.read(in_home(path, home)) catch { std.sys.IoError { kind, .. } => fail .Conflict { message: "$option cannot read $path: ${kind.message()}" } }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .Conflict { message: "$option: $path is not UTF-8 text" } }
+    let out = [l.clone() for l in text.lines() if !l.trim().is_empty()]
+    if out.is_empty() { fail .Conflict { message: "$option: $path has no lines" } }
+    out
+}
+
+/// Where `--connect-to` leads from `url`. An empty part means any, or no change.
+priv fn detour_of(s: Settings, url: rush.core.Url) -> Option<(str, u16)> fails { Usage } {
+    for d in s.connect_to {
+        if (!d.host.is_empty() && d.host != std.text.ascii_lower_str(url.host)) || (!d.port.is_empty() && d.port != "${url.port}") { continue }
+        let port = if d.to_port.is_empty() { url.port } else { std.num.parse_u16(d.to_port) catch { _ => fail invalid("--connect-to", d.to_port, "a port") } }
+        return .Some((if d.to.is_empty() { url.host.clone() } else { d.to.clone() }, port))
+    }
+    .None
 }
 
 priv fn command_of(args: [str]) -> Command {
@@ -129,6 +199,11 @@ priv fn skipped(command: Command) -> u64 { if command == .Load { 1 } else { 0 } 
 /// Options that exclude or need each other.
 priv fn check_options(s: Settings) fails { Usage } {
     if s.requests.is_some() && s.duration.is_some() { fail .Conflict { message: "-n and -z cannot be combined: the run ends after a number of requests or after a time" } }
+    if s.streams > 1 && !s.http2 { fail .Conflict { message: "-p needs --http2: only HTTP/2 has several requests at a time on one connection" } }
+    if s.urls_from_file && s.body_lines.is_some() { fail .Conflict { message: "--urls-from-file and -Z cannot be combined" } }
+    if s.burst_size > 1 && s.burst_delay == 0 { fail .Conflict { message: "--burst-rate needs --burst-delay" } }
+    if s.burst_delay > 0 && s.rate > 0 { fail .Conflict { message: "--burst-delay and -q cannot be combined" } }
+    if s.connect_to.len() > 0 && s.unix_socket.is_some() { fail .Conflict { message: "--connect-to and --unix-socket cannot be combined" } }
     if s.compress > 0 && s.chunked { fail .Conflict { message: "--compress and --chunked cannot be combined" } }
     if s.compress > 0 && s.kind == .Multipart { fail .Conflict { message: "--compress and --multipart cannot be combined" } }
     if s.unix_socket.is_some() && s.proxies.len() > 0 { fail .Conflict { message: "--unix-socket and --proxy cannot be combined" } }
@@ -323,5 +398,8 @@ priv fn read_output(s: Settings, stdout_tty: bool) -> rush.core.Output {
         download,
         resume: s.resume && download,
         quiet: s.quiet,
+        format: s.format,
+        mime: s.mime.clone(),
+        charset: s.charset.clone(),
     }
 }

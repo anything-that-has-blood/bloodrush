@@ -41,7 +41,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
-            rush.core.Header { name: "User-Agent", value: "bloodrush/0.3.0" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.4.0" },
             rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },
@@ -466,7 +466,7 @@ test "options that are not there" {
         assert refused(["-é", "example.org"]) == "unknown option -é"
         assert refused(["--style=x", "example.org"]) == "--style is not supported by Bloodrush"
         assert refused(["load", "-H", "a: b", "example.org"]) == "-H is not supported by Bloodrush; write headers after the URL, as Name:value"
-        assert refused(["load", "--urls-from-file", "x"]) == "--urls-from-file is not supported by Bloodrush"
+        assert refused(["load", "--urls-from-file", "x"]) == "--urls-from-file cannot read x: No such file or directory"
         assert refused(["-n", "5", "example.org"]) == "-n is an option of `bloodrush load`"
         assert refused(["load", "--follow", "example.org"]) == "--follow works only for a single request, not with `bloodrush load`"
         assert refused(["example.org", "--print"]) == "--print needs a value"
@@ -504,7 +504,7 @@ test "defaults come first and can be undone" {
         } else { assert false }
         // What means nothing to `load` is passed over, and -h is not its help.
         if parse(Input { args: ["load", "example.org"], defaults })? is .Load(l) {
-            assert l.transport.timeout == 5_000_000_000 && !l.transport.http2
+            assert l.transport.timeout == 5_000_000_000 && l.transport.http2
             assert l.file == .None
         } else { assert false }
         assert (try parse(Input { args: ["example.org"], defaults: ["oops"] })).is_err()
@@ -554,12 +554,9 @@ test "no message repeats a password" {
     }
 }
 
-test "what only a single request can do is no option of load" {
+test "digest is no option of load" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        for option in ["--http2", "--unix-socket=/s"] {
-            assert refused(["load", option.clone(), "example.org"]).contains("not with `bloodrush load`")
-        }
-        for line in help_load().lines() { assert !line.contains("--http2") && !line.contains("--unix-socket") && !line.contains("digest") }
+        assert !help_load().contains("digest")
     }
 }
 
@@ -567,5 +564,59 @@ test "an option of run in front of it" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         assert refused(["--env", "x", "run", "read"]).contains("bloodrush run NAME --env staging")
         assert refused(["--refresh", "run", "read"]).contains("bloodrush run NAME --refresh")
+    }
+}
+
+test "load: requests from files, and how they start" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("urls", std.bytes.of_str("http://h:81/a\n\n:81/b?x=1\nhttp://h:81/c\n"))?
+        assert refused(["load", "--urls-from-file", "urls"]).contains("the same scheme, host and port")
+        std.sys.Fs.write("urls", std.bytes.of_str("h:81/a\n\nhttp://h:81/b?x=1\n"))?
+        let l = load(["load", "--urls-from-file", "GET", "urls", "q==2", "X-A:1"])?
+        assert l.request.url.target == "/a?q=2" && l.more.len() == 1
+        assert l.more[0].url.target == "/b?x=1&q=2" && head(l.more[0], "X-A") == "1" && head(l.more[0], "Host") == "h:81"
+
+        std.sys.Fs.write("lines", std.bytes.of_str("{\"a\":1}\n{\"a\":22}\n"))?
+        let b = load(["load", "-Z", "lines", "h/", "X-A:1"])?
+        assert b.request.method == "POST" && body(b.request) == "{\"a\":1}" && b.more.len() == 1
+        assert body(b.more[0]) == "{\"a\":22}" && head(b.more[0], "Content-Length") == "8" && head(b.request, "Content-Length") == "7"
+        assert head(b.more[0], "X-A") == "1" && b.more[0].headers.len() == b.request.headers.len()
+        assert refused(["load", "-Z", "lines", "h/", "a=1"]).len() > 0
+        std.sys.Fs.write("none", std.bytes.of_str("\n\n"))?
+        assert refused(["load", "-Z", "none", "h"]).contains("has no lines")
+
+        let o = load(["load", "--burst-delay=2s", "--burst-rate=10", "-w", "-p", "4", "--http2", "--connect-to", "H:80:[::1]:81", "--ipv6", "-u", "us", "--fps=30", "--no-color", "h"])?
+        assert o.burst == .Some(rush.core.Burst { size: 10, delay: 2_000_000_000 })
+        assert o.wait && o.streams == 4 && o.transport.http2 && o.family == .Some(.V6) && o.unit == .Some("us") && o.frames == 30 && !o.color
+        if o.goal is .Some(g) { assert g.0 == "::1" && g.1 == 81 } else { assert false }
+        assert load(["load", "--connect-to", "other:80:x:81", "h"])?.goal is .None
+        if load(["load", "--connect-to", ":::81", "h"])?.goal is .Some(g) { assert g.0 == "h" && g.1 == 81 } else { assert false }
+        assert refused(["load", "-p", "4", "h"]).contains("needs --http2")
+        assert refused(["load", "--burst-rate", "4", "h"]).contains("needs --burst-delay")
+        assert refused(["load", "--burst-delay", "1s", "-q", "4", "h"]).contains("cannot be combined")
+        for bad in ["--connect-to=a:b", "--connect-to=:::x", "-ux", "--fps=0", "--fps=61", "--burst-rate=0", "-p0"] { assert refused(["load", bad.clone(), "h"]).starts_with("invalid value") }
+    }
+}
+
+test "how a response is shown" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let f = send(["--sorted", "--format-options=json.indent:2,xml.format:false", "h"])?.output.format
+        assert f == rush.core.Format { json: true, json_indent: 2, sort_keys: true, sort_headers: true, xml: false }
+        assert send(["--sorted", "--unsorted", "h"])?.output.format == rush.core.Format {}
+        for bad in ["json.indent:x", "json.sort_keys:1", "colors:true", ""] { assert refused(["--format-options", bad.clone(), "h"]).starts_with("invalid value") }
+        let s = send(["--response-charset=latin1", "--response-mime=text/csv", "--max-headers=9", "--ignore-netrc", "h"])?
+        assert s.output.charset == .Some("latin1") && s.output.mime == .Some("text/csv") && s.transport.max_headers == 9 && s.ignore_netrc
+        assert refused(["--response-charset=x", "h"]).starts_with("invalid value")
+        assert refused(["--response-mime=csv", "h"]).starts_with("invalid value")
+    }
+}
+
+test "a user without a password is asked for it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert wants_password(["-a", "ada", "h"], []) == .Some("ada")
+        assert wants_password(["load", "h"], ["--auth=ada"]) == .Some("ada")
+        let others: Vec<Vec<str>> = [["-a", "ada:x", "h"], ["-a", "ada:", "h"], ["-A", "bearer", "-a", "ada", "h"], ["h", "x=1"], ["--nonsense", "-a", "ada"]]
+        for args in others { assert wants_password(args, []) is .None }
+        if parse(Input { args: ["-a", "ada", "h"], password: .Some("p:w") })? is .Send(s) { assert s.auth == rush.core.Auth.Basic { user: "ada", password: "p:w" } } else { assert false }
     }
 }

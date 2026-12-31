@@ -8,9 +8,11 @@ bloodrush load -z 30s -c 100 -q 500 --latency-correction :8080/users
 ## The same
 
 - `-n`, `-c`, `-z`, `-q` and `-t`, with the same defaults
+- `--burst-delay`, `--burst-rate`, `-w`, `--urls-from-file` and `-Z`
+- `--http2` with `-p`, `--unix-socket`, `--connect-to`, `--ipv4` and `--ipv6`
 - `--latency-correction`, `--disable-keepalive`, `--connect-timeout` and `--worker-threads`
 - `--output-format` with `text`, `json`, `csv` and `quiet`, and `-o`
-- `--no-tui`
+- `--no-tui`, `--fps`, `--no-color` and `--time-unit`, `-u`
 
 ## The request
 
@@ -45,20 +47,18 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 
 - `-n` and `-z` cannot be combined. In oha, `-z` overrides `-n`.
 - `Requests/sec` counts only requests with a response. oha counts failed requests too, so its value is higher when connections fail.
+- The URLs of `--urls-from-file` must have the same scheme, host and port. They and the lines of `-Z` are sent in turn; oha picks them at random.
+- `-w` waits until every running request has ended. `-t` limits how long that takes.
 - `load` must be the first argument.
 - By default, Bloodrush uses at most 3 threads, or 6 for `https://`. oha uses one for each physical core.
 
 ## Not available
 
-- `-p`, several requests at a time on one HTTP/2 connection
-- `-w`, waiting for running requests at the end of `-z`
-- `--burst-delay` and `--burst-rate`
-- `--rand-regex-url`, `--urls-from-file` and `-Z`
-- `--redirect`: redirects are counted, not followed
 - `--insecure`: certificates are always verified. `--verify=PATH` replaces `--cacert`, and trusts only that file.
-- `--connect-to`, `--ipv4`, `--ipv6` and `--no-pre-lookup`
-- `--stats-success-breakdown`, `--db-url` and `--time-unit`
-- HTTP/2, HTTP/3, unix sockets and TLS 1.2 under load. [A single request](https) supports HTTP/2 and unix sockets.
-- Client certificates and AWS signatures
+- TLS 1.2, HTTP/3 and client certificates
+- `--rand-regex-url`; `--urls-from-file` sends a prepared list
+- `--redirect`: redirects are counted, not followed
+- `--proxy-header` and `--proxy-http2`
+- AWS signatures, `--db-url`, `--stats-success-breakdown` and `--no-pre-lookup`
 
 An option that is not available is refused with a message, never ignored.

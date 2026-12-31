@@ -45,6 +45,10 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--all` | Prints every response of a redirect chain |
 | `--select=PATH` | Prints only the value at a [path](output#print-one-value) of the JSON response |
 | `--pretty=WHAT` | `all`, `colors`, `format` or `none` |
+| `--sorted`, `--unsorted` | Sorts headers and JSON keys, or keeps their order, the default |
+| `--format-options=LIST` | Sets [how text is formatted](output#sort-and-indent) |
+| `--response-mime=TYPE` | Formats the body as this type |
+| `--response-charset=NAME` | `utf-8`, `latin1` or `windows-1252`, instead of what the response says |
 | `--stream`, `-S` | Prints the body while it arrives |
 | `--output=PATH`, `-o` | Writes the output to a file |
 | `--download`, `-d` | Saves the body to a file |
@@ -62,6 +66,7 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--http2` | Offers HTTP/2 over HTTPS, and uses it directly over plain HTTP |
 | `--verify=VALUE` | `yes`, the default, or the path of a CA file that replaces the authorities of the system. `no` is an error for HTTPS. |
 | `--insecure` | Same as `--verify=no`: [an error for HTTPS](https#use-another-certificate-authority) |
+| `--max-headers=N` | Fails if a response has more headers. No limit by default. |
 | `--default-scheme=SCHEME` | The scheme for URLs without one. Defaults to `http`. |
 | `--path-as-is` | Sends `..` and `.` in the path unchanged |
 
@@ -69,8 +74,9 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 
 | Option | Meaning |
 |---|---|
-| `--auth=USER:PASSWORD`, `-a` | The credentials, or the token with `bearer` |
+| `--auth=USER[:PASSWORD]`, `-a` | The credentials, or the token with `bearer`. Asks for a missing password in a terminal. |
 | `--auth-type=TYPE`, `-A` | `basic`, `digest` or `bearer` |
+| `--ignore-netrc` | Takes no credentials from [`.netrc`](authentication#passwords-from-netrc) |
 | `--session=NAME` | Uses and updates a session |
 | `--session-read-only=NAME` | Uses a session without updating it |
 

@@ -4,7 +4,8 @@ namespace rush.render
 @derive(Copy, Eq)
 priv enum Expect { Value, FirstItem, FirstKey, Key, Next, End }
 
-priv const INDENT: u64 = 4
+/// Deeper documents are not sorted.
+priv const MAX_SORTED: u64 = 200
 priv const SPACES: str = "                                                                "
 
 /// Deep nesting makes indentation much larger than the data, so a small body could fill the memory.
@@ -49,6 +50,7 @@ priv fn push_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
 priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
     let start = out.len()
     let limit = size_limit(text.len)
+    let step = style.options.json_indent.to_u64()
     let objects: Vec<bool> = []
     let expect: Expect = .Value
     let at: u64 = 0
@@ -72,10 +74,10 @@ priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
             if b == ',' {
                 out.push_byte(',')
                 expect = if in_object { .Key } else { .Value }
-                if style.format { push_indent(mut out, objects.len() * INDENT) }
+                if style.format { push_indent(mut out, objects.len() * step) }
             } else if b == (if in_object { '}' } else { ']' }) {
                 objects.truncate(objects.len() - 1)
-                if style.format { push_indent(mut out, objects.len() * INDENT) }
+                if style.format { push_indent(mut out, objects.len() * step) }
                 out.push_byte(b)
                 expect = if objects.is_empty() { .End } else { .Next }
             } else { return false }
@@ -85,7 +87,7 @@ priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
         }
         if style.format && expect is .FirstKey | .FirstItem {
             if out.len() - start > limit { return false }
-            push_indent(mut out, objects.len() * INDENT)
+            push_indent(mut out, objects.len() * step)
         }
         if expect is .Key | .FirstKey {
             if b != '"' || !push_json_string(text, mut at, .Name, style, mut out) { return false }
@@ -220,4 +222,43 @@ priv fn push_json_unicode(text: [u8], mut at: u64, style: Style, mut out: std.by
     if keep { out.push_bytes(text[at..at + len]) } else { let _ = out.push_scalar(cp) }
     at += len
     true
+}
+
+/// The same document with the keys of every object in order. `.None` if it is not JSON, or nested very deeply.
+priv fn sorted_json(text: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(text.len)
+    try { push_sorted(std.json.Cursor.new(text), 0, mut out)? } catch { std.json.Bad { .. } => return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn push_sorted(node: std.json.Cursor, depth: u64, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if depth > MAX_SORTED { fail std.json.Bad { at: 0, expected: "a document that is less deep", found: .Other } }
+    let inner = node
+    match node.kind()? {
+        .Object => {
+            let fields: Vec<(str, std.json.Cursor)> = []
+            while inner.next_field()? is .Some(f) { fields.push((f.key_str()?, f.value)) }
+            // Equal keys keep their order.
+            fields.sort_by({ (a: (str, std.json.Cursor), b: (str, std.json.Cursor)) -> Ordering => a.0.cmp(b.0) })
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(fields[i].0))
+                out.push_byte(':')
+                push_sorted(fields[i].1, depth + 1, mut out)?
+            }
+            out.push_byte('}')
+        }
+        .Array => {
+            out.push_byte('[')
+            let first = true
+            while inner.next_elem()? is .Some(e) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_sorted(e, depth + 1, mut out)?
+            }
+            out.push_byte(']')
+        }
+        _ => out.push_bytes(node.raw()?),
+    }
 }

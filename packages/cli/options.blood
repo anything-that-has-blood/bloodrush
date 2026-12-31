@@ -13,13 +13,15 @@ priv enum Opt {
     DefaultScheme, PathAsIs, Auth, AuthType, Timeout, ConnectTimeout, Verify, Insecure, Proxy, UnixSocket, Http2, IgnoreStdin,
     Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline, Curl,
     Select, Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
+    Sorted, Unsorted, FormatOptions, ResponseCharset, ResponseMime, MaxHeaders, IgnoreNetrc,
+    Streams, Wait, BurstDelay, BurstRate, UrlsFromFile, BodyLines, ConnectTo, Ipv4, Ipv6, TimeUnit, Fps, NoColor,
     Requests, Connections, Duration, Rate, LatencyCorrection, DisableKeepalive, NoTui, OutputFormat, WorkerThreads,
 }
 
 /// `long` or `short` is empty where there is none. `value` says whether the option takes one.
 priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
 
-priv const SPECS: [Spec; 53] = [
+priv const SPECS: [Spec; 72] = [
     Spec { opt: .Help, long: "--help" },
     Spec { opt: .Help, long: "", short: "-h", scope: .Load },
     Spec { opt: .Version, long: "--version" },
@@ -41,8 +43,8 @@ priv const SPECS: [Spec; 53] = [
     Spec { opt: .Verify, long: "--verify", value: true },
     Spec { opt: .Insecure, long: "--insecure" },
     Spec { opt: .Proxy, long: "--proxy", value: true },
-    Spec { opt: .UnixSocket, long: "--unix-socket", value: true, scope: .Send },
-    Spec { opt: .Http2, long: "--http2", scope: .Send },
+    Spec { opt: .UnixSocket, long: "--unix-socket", value: true },
+    Spec { opt: .Http2, long: "--http2" },
     Spec { opt: .IgnoreStdin, long: "--ignore-stdin", short: "-I" },
     Spec { opt: .Output, long: "--output", short: "-o", value: true },
     Spec { opt: .Pretty, long: "--pretty", value: true, scope: .Send },
@@ -64,6 +66,25 @@ priv const SPECS: [Spec; 53] = [
     Spec { opt: .CheckStatus, long: "--check-status", scope: .Send },
     Spec { opt: .Session, long: "--session", value: true, scope: .Send },
     Spec { opt: .SessionReadOnly, long: "--session-read-only", value: true, scope: .Send },
+    Spec { opt: .Sorted, long: "--sorted", scope: .Send },
+    Spec { opt: .Unsorted, long: "--unsorted", scope: .Send },
+    Spec { opt: .FormatOptions, long: "--format-options", value: true, scope: .Send },
+    Spec { opt: .ResponseCharset, long: "--response-charset", value: true, scope: .Send },
+    Spec { opt: .ResponseMime, long: "--response-mime", value: true, scope: .Send },
+    Spec { opt: .MaxHeaders, long: "--max-headers", value: true, scope: .Send },
+    Spec { opt: .IgnoreNetrc, long: "--ignore-netrc", scope: .Send },
+    Spec { opt: .Streams, long: "", short: "-p", value: true, scope: .Load },
+    Spec { opt: .Wait, long: "--wait-ongoing-requests-after-deadline", short: "-w", scope: .Load },
+    Spec { opt: .BurstDelay, long: "--burst-delay", value: true, scope: .Load },
+    Spec { opt: .BurstRate, long: "--burst-rate", value: true, scope: .Load },
+    Spec { opt: .UrlsFromFile, long: "--urls-from-file", scope: .Load },
+    Spec { opt: .BodyLines, long: "", short: "-Z", value: true, scope: .Load },
+    Spec { opt: .ConnectTo, long: "--connect-to", value: true, scope: .Load },
+    Spec { opt: .Ipv4, long: "--ipv4", scope: .Load },
+    Spec { opt: .Ipv6, long: "--ipv6", scope: .Load },
+    Spec { opt: .TimeUnit, long: "--time-unit", short: "-u", value: true, scope: .Load },
+    Spec { opt: .Fps, long: "--fps", value: true, scope: .Load },
+    Spec { opt: .NoColor, long: "--no-color", scope: .Load },
     Spec { opt: .Requests, long: "", short: "-n", value: true, scope: .Load },
     Spec { opt: .Connections, long: "", short: "-c", value: true, scope: .Load },
     Spec { opt: .Duration, long: "", short: "-z", value: true, scope: .Load },
@@ -78,26 +99,17 @@ priv const SPECS: [Spec; 53] = [
 /// An option of HTTPie or oha that Bloodrush doesn't have, and what to do instead.
 priv struct Missing { name: str, instead: str = "", scope: Scope = .Both }
 
-priv const MISSING: [Missing; 56] = [
+priv const MISSING: [Missing; 37] = [
     Missing { name: "--style" }, Missing { name: "-s" },
-    Missing { name: "--sorted" }, Missing { name: "--unsorted" },
-    Missing { name: "--response-charset" }, Missing { name: "--response-mime" },
-    Missing { name: "--format-options" },
     Missing { name: "--history-print" }, Missing { name: "-P" },
-    Missing { name: "--ignore-netrc", instead: "use --auth to override the entry in .netrc" },
     Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
     Missing { name: "--ciphers" },
     Missing { name: "--cert" }, Missing { name: "--cert-key" }, Missing { name: "--cert-key-pass" }, Missing { name: "--key" },
-    Missing { name: "--max-headers" }, Missing { name: "--traceback" },
+    Missing { name: "--traceback" },
     Missing { name: "--manual", instead: "use --help" },
     Missing { name: "--debug", instead: "use --offline to see the request without sending it" },
-    Missing { name: "-p", scope: .Load }, Missing { name: "-w", scope: .Load },
-    Missing { name: "--wait-ongoing-requests-after-deadline", scope: .Load },
-    Missing { name: "--burst-delay", instead: "limit the rate with -q", scope: .Load },
-    Missing { name: "--burst-rate", instead: "limit the rate with -q", scope: .Load },
-    Missing { name: "--rand-regex-url", scope: .Load }, Missing { name: "--urls-from-file", scope: .Load },
+    Missing { name: "--rand-regex-url", instead: "use --urls-from-file", scope: .Load },
     Missing { name: "--max-repeat", scope: .Load }, Missing { name: "--dump-urls", scope: .Load },
-    Missing { name: "--fps", scope: .Load },
     Missing { name: "--method", instead: "write the method before the URL", scope: .Load },
     Missing { name: "-m", instead: "write the method before the URL", scope: .Load },
     Missing { name: "-H", instead: "write headers after the URL, as Name:value", scope: .Load },
@@ -105,19 +117,15 @@ priv const MISSING: [Missing; 56] = [
     Missing { name: "-T", instead: "write Content-Type:value after the URL", scope: .Load },
     Missing { name: "-d", instead: "use --raw", scope: .Load },
     Missing { name: "-D", instead: "write @path after the URL", scope: .Load },
-    Missing { name: "-Z", scope: .Load },
     Missing { name: "-F", instead: "use --multipart with name=value and name@path", scope: .Load },
     Missing { name: "--proxy-header", scope: .Load },
     Missing { name: "--proxy-http-version", scope: .Load }, Missing { name: "--proxy-http2", scope: .Load },
-    Missing { name: "--http-version", instead: "`load` uses HTTP/1.1", scope: .Load },
+    Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
     Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
     Missing { name: "--disable-compression", instead: "write Accept-Encoding: after the URL to leave the header out", scope: .Load },
     Missing { name: "--redirect", scope: .Load }, Missing { name: "-r", scope: .Load },
     Missing { name: "--no-pre-lookup", scope: .Load },
-    Missing { name: "--ipv4", scope: .Load }, Missing { name: "--ipv6", scope: .Load },
     Missing { name: "--cacert", instead: "use --verify=path", scope: .Load },
-    Missing { name: "--connect-to", scope: .Load },
-    Missing { name: "--no-color", instead: "set NO_COLOR=1", scope: .Load },
     Missing { name: "--stats-success-breakdown", scope: .Load },
     Missing { name: "--db-url", scope: .Load },
 ]
@@ -127,6 +135,9 @@ priv enum BodyKind { Auto, Json, Form, Multipart }
 
 @derive(Copy, Eq, Show)
 priv enum AuthType { Basic, Digest, Bearer }
+
+/// `--connect-to HOST:PORT:TO_HOST:TO_PORT`.
+priv struct Detour { host: str, port: str, to: str, to_port: str }
 
 /// What the options say, before the request is put together.
 priv struct Settings {
@@ -165,6 +176,22 @@ priv struct Settings {
     max_redirects: u32 = 30,
     check_status: bool = false,
     session: Option<rush.core.Session> = .None,
+    format: rush.core.Format = rush.core.Format {},
+    charset: Option<str> = .None,
+    mime: Option<str> = .None,
+    max_headers: u32 = 0,
+    ignore_netrc: bool = false,
+    streams: u32 = 1,
+    wait: bool = false,
+    burst_delay: u64 = 0,
+    burst_size: u64 = 1,
+    urls_from_file: bool = false,
+    body_lines: Option<str> = .None,
+    connect_to: Vec<Detour> = [],
+    family: Option<rush.core.Family> = .None,
+    unit: Option<str> = .None,
+    frames: u32 = 10,
+    color: bool = true,
     requests: Option<u64> = .None,
     connections: u32 = 50,
     duration: Option<u64> = .None,
@@ -387,6 +414,43 @@ priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } 
         .CheckStatus => s.check_status = true,
         .Session => s.session = .Some(session_named(name, value, false)?),
         .SessionReadOnly => s.session = .Some(session_named(name, value, true)?),
+        .Sorted => { s.format.sort_keys = true; s.format.sort_headers = true }
+        .Unsorted => { s.format.sort_keys = false; s.format.sort_headers = false }
+        .FormatOptions => read_format(name, value, mut s.format)?,
+        .ResponseCharset => {
+            if !rush.core.is_known_charset(value) { fail invalid(name, value, "utf-8, latin1 or windows-1252") }
+            s.charset = .Some(value.clone())
+        }
+        .ResponseMime => {
+            if !value.contains("/") || !is_header_value(value) { fail invalid(name, value, "a type such as application/json") }
+            s.mime = .Some(value.clone())
+        }
+        .MaxHeaders => s.max_headers = small_count(name, value, 0)?,
+        .IgnoreNetrc => s.ignore_netrc = true,
+        .Streams => s.streams = small_count(name, value, 1)?,
+        .Wait => s.wait = true,
+        .BurstDelay => s.burst_delay = time_value(name, value)?,
+        .BurstRate => {
+            s.burst_size = parse_count(value) ?? 0
+            if s.burst_size == 0 { fail invalid(name, value, "a number of requests from 1") }
+        }
+        .UrlsFromFile => s.urls_from_file = true,
+        .BodyLines => {
+            if value.is_empty() { fail invalid(name, value, "the path of a file") }
+            s.body_lines = .Some(value.clone())
+        }
+        .ConnectTo => s.connect_to.push(read_detour(name, value)?),
+        .Ipv4 => s.family = .Some(.V4),
+        .Ipv6 => s.family = .Some(.V6),
+        .TimeUnit => {
+            if !is_one_of(["ns", "us", "ms", "s", "m", "h"], value) { fail invalid(name, value, "ns, us, ms, s, m or h") }
+            s.unit = .Some(value.clone())
+        }
+        .Fps => {
+            s.frames = small_count(name, value, 1)?
+            if s.frames > 60 { fail invalid(name, value, "a number from 1 to 60") }
+        }
+        .NoColor => s.color = false,
         .Requests => {
             let n = parse_count(value) ?? 0
             if n == 0 { fail invalid(name, value, "a number of requests from 1, such as 500, 10k or 1m") }
@@ -450,6 +514,22 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .MaxRedirects => s.max_redirects = d.max_redirects,
         .CheckStatus => s.check_status = false,
         .Session | .SessionReadOnly => s.session = .None,
+        .Sorted | .Unsorted | .FormatOptions => s.format = d.format,
+        .ResponseCharset => s.charset = .None,
+        .ResponseMime => s.mime = .None,
+        .MaxHeaders => s.max_headers = 0,
+        .IgnoreNetrc => s.ignore_netrc = false,
+        .Streams => s.streams = 1,
+        .Wait => s.wait = false,
+        .BurstDelay => s.burst_delay = 0,
+        .BurstRate => s.burst_size = 1,
+        .UrlsFromFile => s.urls_from_file = false,
+        .BodyLines => s.body_lines = .None,
+        .ConnectTo => s.connect_to.clear(),
+        .Ipv4 | .Ipv6 => s.family = .None,
+        .TimeUnit => s.unit = .None,
+        .Fps => s.frames = d.frames,
+        .NoColor => s.color = true,
         .Requests => s.requests = .None,
         .Connections => s.connections = d.connections,
         .Duration => s.duration = .None,
@@ -461,6 +541,45 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .WorkerThreads => s.threads = d.threads,
     }
 }
+
+/// `json.indent:2,json.sort_keys:true`, with the names of HTTPie.
+priv fn read_format(option: str, value: str, mut f: rush.core.Format) fails { Usage } {
+    for part in value.split(",") {
+        let at = part.find(":") ?? part.len()
+        let key = part[0..at].trim().clone()
+        let given = if at < part.len() { std.text.ascii_lower_str(part[at + 1..].trim()) } else { "" }
+        if key == "json.indent" {
+            f.json_indent = std.num.parse_u8(given) catch { _ => fail invalid(option, part, "json.indent:N with a number of spaces") }
+            continue
+        }
+        let on = given == "true"
+        if !on && given != "false" { fail invalid(option, part, "KEY:VALUE, such as json.indent:2 or headers.sort:true") }
+        match key {
+            "json.format" => f.json = on,
+            "json.sort_keys" => f.sort_keys = on,
+            "headers.sort" => f.sort_headers = on,
+            "xml.format" => f.xml = on,
+            _ => { fail invalid(option, part, "json.format, json.indent, json.sort_keys, headers.sort or xml.format") }
+        }
+    }
+}
+
+/// The addresses of IPv6 have brackets, because of their colons.
+priv fn read_detour(option: str, value: str) -> Detour fails { Usage } {
+    let parts: Vec<str> = []
+    let from = 0u64
+    let inside = false
+    let b: [u8] = value
+    for i in 0..b.len {
+        if b[i] == '[' { inside = true } else if b[i] == ']' { inside = false }
+        else if b[i] == ':' && !inside { parts.push(value[from..i].clone()); from = i + 1 }
+    }
+    parts.push(value[from..].clone())
+    if parts.len() != 4 { fail invalid(option, value, "HOST:PORT:TO_HOST:TO_PORT") }
+    Detour { host: std.text.ascii_lower_str(unbracketed(parts[0])), port: parts[1].clone(), to: unbracketed(parts[2]), to_port: parts[3].clone() }
+}
+
+priv fn unbracketed(host: str) -> str { host.replace("[", "").replace("]", "") }
 
 priv fn invalid(name: str, value: str, expected: str) -> Usage {
     .InvalidValue { option: name.clone(), value: value.clone(), expected: expected.clone() }

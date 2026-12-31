@@ -53,6 +53,12 @@ Output:
   -v, --verbose               same as --all --print=HBhb; -vv adds m
       --all                   show redirects and other requests in between too
       --pretty STYLE          all, colors, format or none
+      --sorted                sort headers and JSON keys; --unsorted, the default,
+                              keeps their order
+      --format-options LIST   such as json.indent:2,json.sort_keys:true; also
+                              json.format, headers.sort and xml.format
+      --response-mime TYPE    format the body as this type
+      --response-charset NAME utf-8 or latin1, instead of what the server says
   -S, --stream                print the body as it arrives
       --select PATH           print only this value of a JSON response, such as
                               user.name, items[0].id, items[].id for each one,
@@ -64,8 +70,10 @@ Output:
                               errors
 
 Authentication and sessions:
-  -a, --auth USER:PASSWORD    credentials, or the token with -A bearer
+  -a, --auth USER[:PASSWORD]  credentials, or the token with -A bearer; without a
+                              password, a terminal asks for it
   -A, --auth-type TYPE        basic (default), digest or bearer
+      --ignore-netrc          do not take credentials from ~/.netrc
       --session NAME|PATH     keep headers, credentials and cookies
       --session-read-only NAME|PATH
                               use a session without changing it
@@ -87,6 +95,7 @@ Network:
                               up the host name)
       --unix-socket PATH      connect to a Unix socket
       --http2                 use HTTP/2
+      --max-headers N         fail if a response has more headers; default no limit
       --default-scheme SCHEME http (default) or https
       --path-as-is            keep /../ and /./ in the path
 
@@ -119,19 +128,32 @@ Load:
   -c N                        number of connections; default 50
   -q N                        requests per second over all connections;
                               default no limit
+      --burst-delay TIME      send in bursts, with this time from one to the next
+      --burst-rate N          requests in each burst; default 1
+  -w, --wait-ongoing-requests-after-deadline
+                              with -z, let running requests finish
       --latency-correction    with -q, measure from the time a request was due
       --disable-keepalive     open a new connection for every request
+      --http2                 use HTTP/2
+  -p N                        with --http2, requests at the same time on each
+                              connection; default 1
       --worker-threads N      default is chosen for this machine
 
 Output:
       --no-tui                no live display while running
+      --fps N                 drawings of the live display per second; default 10
+      --no-color              no colors
+  -u, --time-unit UNIT        ns, us, ms, s, m or h, for the text report
       --output-format FORMAT  text (default), json, csv or quiet
   -o, --output FILE           write the results to FILE
 
 Request:
   -j, --json  -f, --form  --multipart  --boundary TEXT  --raw TEXT
   -x, --compress  --chunked  -I, --ignore-stdin
-  -a, --auth USER:PASSWORD    -A, --auth-type basic|bearer
+  -Z FILE                     send each line of FILE as a body, in turn
+      --urls-from-file        URL is a file with one URL in each line; they take
+                              turns and have the same scheme, host and port
+  -a, --auth USER[:PASSWORD]  -A, --auth-type basic|bearer
 
 Network:
   -t, --timeout TIME          for each request; default no limit
@@ -139,6 +161,10 @@ Network:
       --insecure              not possible for https yet: use --verify=CA_FILE
       --verify VALUE          yes, or the path of a CA file; https cannot skip the check
       --proxy PROTOCOL:URL    an http:// proxy, for http:// requests
+      --unix-socket PATH      connect to a Unix socket
+      --connect-to HOST:PORT:TO_HOST:TO_PORT
+                              connect to another address than that of the URL
+      --ipv4  --ipv6          use only addresses of this kind
       --default-scheme SCHEME --path-as-is
 
   -h, --help                  show this text
@@ -146,6 +172,7 @@ Network:
 
 Examples:
   bloodrush load -n 10k -c 100 :3000/
+  bloodrush load -z 30s -c 10 -p 20 --http2 https://example.org/
   bloodrush load -z 30s -q 500 --latency-correction POST :3000/users name=Ada
 "#
 }

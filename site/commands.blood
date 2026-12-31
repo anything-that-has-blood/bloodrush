@@ -33,6 +33,10 @@ pub fn refusal(args: Vec<str>) -> Option<str> {
             if path.before.contains("/") || path.before.is_empty() { continue }
             std.sys.write_text(path.before, "{}") catch { std.sys.IoError { kind, .. } => return .Some("${path.before}: ${kind.message()}") }
         }
+        // A list for a load test is named without an @.
+        for arg in args {
+            if arg.ends_with(".txt") || arg.ends_with(".jsonl") { std.sys.write_text(arg, "example.org\n") catch { std.sys.IoError { kind, .. } => return .Some("$arg: ${kind.message()}") } }
+        }
         let read = try {
             // `run`, `test`, `vault` and `curl` have a parser of their own.
             if rush.cli.project_command(args)? is .Some(_) { return .None }

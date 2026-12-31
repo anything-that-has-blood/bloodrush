@@ -1,0 +1,532 @@
+/// One thread of a run over HTTP/2: every connection carries `plan.streams` requests at the same time.
+/// The schedule, the statistics and TLS are those of `worker.blood`.
+namespace rush.load
+
+priv const WINDOW_BYTES: u32 = 16_777_216
+/// How often a request goes to a new stream after the server refused it unseen.
+priv const MOVES: u32 = 3
+/// The error code of RFC 9113 for a stream that the server has not looked at.
+priv const REFUSED_STREAM: u32 = 7
+
+/// A request that runs. `id` is its stream, or 0 while it waits for one.
+@derive(Copy)
+priv struct Flight { id: u32 = 0, which: u64, started: u64, began: u64, first_byte: u64 = 0, status: u16 = 0, body: u64 = 0, moves: u32 = 0 }
+
+priv linear struct Pipe {
+    fd: Option<std.os.Fd>,
+    link: Link,
+    /// Tells events of this connection from late ones of an earlier descriptor in the same slot.
+    turn: u32,
+    failures: u32,
+    dialed: u64,
+    connected: u64,
+    /// When connecting times out or, while `Resting`, ends.
+    due: u64,
+    secure: Secure,
+    /// None or one, as in `Secure`.
+    conn: Vec<http.H2Conn>,
+    /// The start of a frame whose rest hasn't arrived.
+    rest: std.bytes.Bytes,
+    /// Frames for the server, of which `gone` bytes are out or sealed.
+    tx: std.bytes.Bytes,
+    gone: u64,
+    writes: bool,
+    flights: Vec<Flight>,
+    /// It is in `Mux.dirty`.
+    dirty: bool,
+}
+
+priv linear struct Mux {
+    plan: Plan,
+    address: Address,
+    calls: Vec<Call>,
+    config: http.H2Config,
+    control: std.sync.Shared<Control>,
+    out: std.sync.Sink<Message>,
+    poll: std.sys.Poller,
+    pipes: Vec<Pipe>,
+    /// A connection is here once for each request that it could take.
+    free: std.VecDeque<u64>,
+    busy: u64,
+    /// Connections with something to open or to send.
+    dirty: Vec<u64>,
+    client: Option<tls.Client>,
+    rx: std.bytes.Bytes,
+    plain: std.bytes.Bytes,
+    rows: std.bytes.Bytes,
+    stats: Stats,
+    pace: Pace,
+    finished: bool,
+    next_due: u64,
+    fatal: Option<rush.core.NetError>,
+}
+
+/// Runs the thread's share of the load and sends `Message.End`.
+fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let Job { plan, address, calls, control, out, client, .. } = move job
+    let poll = std.sys.Poll.open() catch { e => {
+        let _ = out.send(Message.End { stats: Stats.new(), fatal: .Some(.Protocol { detail: "cannot watch connections: $e" }) })
+        std.sync.Shared.release(move control)
+        std.sync.Sink.release(move out)
+        close_client(move client)
+        return
+    } }
+    let largest: u64 = 0
+    for c in calls { largest = std.num.max(largest, c.body.len()) }
+    let config = http.H2Config {
+        mode: .Streaming,
+        max_streams: std.num.max(plan.streams, 256u64).to_u32(),
+        max_send_body: largest + 65_536,
+        max_send_buffered: (largest + 65_536) * plan.streams,
+        initial_stream_window: WINDOW_BYTES,
+        connection_window: WINDOW_BYTES,
+    }
+    let m = Mux {
+        plan, address: move address, calls: move calls, config, control: move control, out: move out, poll: move poll,
+        pipes: Vec.with_capacity<Pipe>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections * plan.streams + 1), busy: 0, dirty: [],
+        rx: std.bytes.Bytes.with_capacity(if client is .Some(_) { RX_BYTES + RECORD_BYTES } else { 0 }), client: move client,
+        plain: std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
+        pace: Pace {}, finished: false, next_due: NEVER, fatal: .None,
+    }
+    for _i in 0..plan.connections {
+        m.pipes.push_linear(Pipe {
+            fd: .None, link: .Down, turn: 0, failures: 0, dialed: 0, connected: 0, due: NEVER, secure: Secure.new(), conn: [],
+            rest: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), gone: 0, writes: false, flights: [], dirty: false,
+        })
+    }
+    for _k in 0..plan.streams { for i in 0..plan.connections { m.free.push_back(i) } }
+    m.run()
+    m.finish()
+}
+
+priv fn Mux.run(mut m: Mux) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
+    let reported = m.plan.start
+    let now = std.perf.now_ns()
+    while true {
+        if m.fatal is .Some(_) || m.control.with({ c => c.stop.load(.Relaxed) }) { return }
+        if now >= m.plan.deadline {
+            if !m.plan.wait { return }
+            m.finished = true
+        }
+        let wake = m.hand_out(now)
+        m.settle()
+        if m.finished && m.busy == 0 { return }
+        if m.plan.parts > 0 && now - reported >= m.plan.parts {
+            if m.stats.latency.count > 0 || m.stats.failed() > 0 {
+                m.stats.elapsed = now - m.plan.start
+                let part = std.mem.replace(mut m.stats, Stats.new())
+                let _ = m.out.send(Message.Part(move part))
+            }
+            reported = now
+        }
+        let early = wake - wake.saturating_sub(now) / 4
+        let until = std.num.min(std.num.min(early, m.next_due), std.num.min(if m.finished { NEVER } else { m.plan.deadline }, now + NAP))
+        let _ = std.sys.Poll.wait(mut m.poll, mut events, .Some(until.saturating_sub(now))) catch { e => {
+            m.fatal = .Some(.Protocol { detail: "cannot watch connections: $e" })
+            return
+        } }
+        for i in 0..events.len() { m.handle(events[i]); m.settle() }
+        now = std.perf.now_ns()
+        if now >= m.next_due { m.expire(now) }
+    }
+}
+
+priv fn Mux.finish(move m: Mux) needs { std.sys.Net, std.sys.Poll } {
+    m.stats.aborted += m.busy
+    m.stats.elapsed = std.perf.now_ns() - m.plan.start
+    let Mux { poll, pipes, control, out, stats, rows, fatal, client, .. } = move m
+    pipes.drain_with({ move p => { let Pipe { fd, secure, .. } = move p; secure.free(); close_opt(move fd) } })
+    close_client(move client)
+    let _ = try std.sys.Poll.close(mut poll)
+    if !rows.is_empty() { let _ = out.send(Message.Rows(move rows)) }
+    let _ = out.send(Message.End { stats: move stats, fatal: move fatal })
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release(move control)
+}
+
+/// Starts requests where there is room. Answers when the next one is due.
+priv fn Mux.hand_out(mut m: Mux, now: u64) -> u64 {
+    while !m.free.is_empty() && !m.finished {
+        match m.pace.grant(m.plan, m.control, now) {
+            .Go { started, turn } => if m.free.pop_front() is .Some(i) { m.begin(i, started, turn, now) },
+            .Wait { until } => return until,
+            .Finished => m.finished = true,
+        }
+    }
+    NEVER
+}
+
+/// Puts a request on connection `i`; `settle` sends it.
+priv fn Mux.begin(mut m: Mux, i: u64, started: u64, turn: u64, now: u64) {
+    m.busy += 1
+    m.pipes[i].flights.push(Flight { which: turn % m.calls.len(), started, began: now })
+    if m.plan.timeout > 0 { m.next_due = std.num.min(m.next_due, now.saturating_add(m.plan.timeout)) }
+    m.mark(i)
+}
+
+priv fn Mux.mark(mut m: Mux, i: u64) {
+    if m.pipes[i].dirty { return }
+    m.pipes[i].dirty = true
+    m.dirty.push(i)
+}
+
+/// Opens and sends what has gathered, so that many requests leave in one piece.
+priv fn Mux.settle(mut m: Mux) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    while !m.dirty.is_empty() {
+        let i = m.dirty.pop() catch { _ => return }
+        m.pipes[i].dirty = false
+        match m.pipes[i].link {
+            .Down => if m.pipes[i].flights.len() > 0 { m.dial(i) },
+            .Ready => if m.open_waiting(i) { let _ = m.flush(i) },
+            _ => (),
+        }
+    }
+}
+
+/// Gives waiting requests a stream each, as far as the server allows. False when the connection is given up.
+priv fn Mux.open_waiting(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
+    let waiting = false
+    for k in 0..m.pipes[i].flights.len() {
+        let f = m.pipes[i].flights[k]
+        if f.id != 0 { continue }
+        if m.pipes[i].conn[0].draining() { waiting = true; break }
+        let id = m.pipes[i].open(m.calls[f.which])
+        if id == 0 { waiting = true; break }
+        m.pipes[i].flights[k].id = id
+    }
+    // Nothing runs that could make room, so only another connection can.
+    if waiting && m.pipes[i].conn[0].active() == 0 { m.lost(i, .Closed); return false }
+    true
+}
+
+/// The new stream, or 0 when there can't be one now.
+priv fn Pipe.open(mut p: Pipe, call: Call) -> u32 {
+    let id = p.conn[0].open_stream(call.fields.clone(), call.body.is_empty(), mut p.tx) catch { _ => return 0 }
+    if call.body.len() > 0 { p.conn[0].send_data(id, call.body, true, mut p.tx) catch { _ => { p.conn[0].cancel(id, mut p.tx); return 0 } } }
+    id
+}
+
+priv fn Mux.token(m: Mux, i: u64) -> std.sys.Token { std.sys.Token { raw: i | m.pipes[i].turn.to_u64() << 32 } }
+
+priv fn Mux.dial(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    m.pipes[i].turn = (m.pipes[i].turn + 1) & 0x7fff_ffff
+    m.pipes[i].link = .Connecting
+    m.pipes[i].dialed = now
+    if m.plan.connect_timeout > 0 { m.wake_at(i, now.saturating_add(m.plan.connect_timeout)) }
+    let token = m.token(i)
+    let (fd, done) = match (try m.address.connect()) {
+        .Ok(started) => match move started { .InProgress { fd } => (move fd, false), .Connected { fd } => (move fd, true) },
+        .Err(e) => { m.refused(i, e); return },
+    }
+    let raw = fd.borrow().raw_fd()
+    close_opt(std.mem.replace(mut m.pipes[i].fd, .Some(move fd)))
+    std.sys.Poll.register(mut m.poll, raw, token, .of(if done { .Readable } else { .Writable })) catch { e => { m.lost(i, kind_of(e, .Io)); return } }
+    if done { m.reached(i) }
+}
+
+priv fn Mux.wake_at(mut m: Mux, i: u64, due: u64) {
+    m.pipes[i].due = due
+    m.next_due = std.num.min(m.next_due, due)
+}
+
+priv fn Mux.refused(mut m: Mux, i: u64, e: std.sys.IoError) needs { std.sys.Net } {
+    if e.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) {
+        m.fatal = .Some(.Protocol { detail: "too many open files. Raise the limit of this shell with `ulimit -n 65536`, or use fewer connections" })
+    }
+    m.lost(i, kind_of(e, .Connect))
+}
+
+/// The server has accepted: go on with TLS, or with the requests.
+priv fn Mux.reached(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if m.client is .None { m.up(i); return }
+    let .Some(seed) = fresh_seed() else { m.lost(i, .Tls); return }
+    m.pipes[i].link = .Securing
+    let wall = std.sys.Clock.wall()
+    let started: Result<bool, tls.Error> = match m.client { .Some(c) => m.pipes[i].secure.start(c, seed, wall), .None => return }
+    if started is .Err(_) { m.lost(i, .Tls) } else { let _ = m.flush(i) }
+}
+
+priv fn Mux.up(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Random } {
+    let now = std.perf.now_ns()
+    let key = std.crypto.SipKey.random() catch { _ => { m.lost(i, .Io); return } }
+    m.stats.connect.record(now - m.pipes[i].dialed)
+    m.pipes[i].link = .Ready
+    m.pipes[i].failures = 0
+    m.pipes[i].connected = now
+    m.pipes[i].due = NEVER
+    let first = std.bytes.Bytes.new()
+    m.pipes[i].conn.push(http.H2Conn.open_with_key(.Client, m.config, key, mut first))
+    m.pipes[i].tx.push_bytes(first.view_of())
+    m.mark(i)
+}
+
+/// Sends what the socket takes, and has the poller tell when it takes more. False when the connection failed.
+priv fn Mux.flush(mut m: Mux, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let sealed = m.client is .Some(_)
+    let more = false
+    while true {
+        let from = m.pipes[i].gone
+        let left = m.pipes[i].tx.len() - from
+        let sent: Result<u64, std.sys.IoError> = if sealed {
+            if m.pipes[i].secure.out.is_empty() && left > 0 {
+                if !m.pipes[i].seal_next() { m.lost(i, .Tls); return false }
+                m.stats.sent += m.pipes[i].gone - from
+            }
+            if m.pipes[i].secure.out.is_empty() { break }
+            match m.pipes[i].fd { .Some(fd) => try std.sys.Net.send_from(fd, m.pipes[i].secure.out, m.pipes[i].secure.gone), .None => return false }
+        } else {
+            if left == 0 { break }
+            match m.pipes[i].fd { .Some(fd) => try std.sys.Net.send_from(fd, m.pipes[i].tx, from), .None => return false }
+        }
+        match sent {
+            .Ok(n) => if sealed {
+                m.pipes[i].secure.gone += n
+                if m.pipes[i].secure.gone == m.pipes[i].secure.out.len() { m.pipes[i].secure.out.clear(); m.pipes[i].secure.gone = 0 }
+            } else {
+                m.pipes[i].gone += n
+                m.stats.sent += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { m.lost(i, kind_of(e, .Io)); return false }
+                more = true
+                break
+            },
+        }
+    }
+    if m.pipes[i].gone == m.pipes[i].tx.len() { m.pipes[i].tx.clear(); m.pipes[i].gone = 0 }
+    if more != m.pipes[i].writes {
+        m.pipes[i].writes = more
+        let token = m.token(i)
+        let raw = match m.pipes[i].fd { .Some(fd) => fd.borrow().raw_fd(), .None => return false }
+        std.sys.Poll.modify(mut m.poll, raw, token, if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }) catch { e => { m.lost(i, kind_of(e, .Io)); return false } }
+    }
+    true
+}
+
+priv fn Pipe.seal_next(mut p: Pipe) -> bool {
+    let to = std.num.min(p.gone + SEAL_BYTES, p.tx.len())
+    if !p.secure.seal(p.tx.view_of()[p.gone..to]) { return false }
+    p.gone = to
+    true
+}
+
+priv fn Mux.handle(mut m: Mux, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let i = ev.token.raw & 0xffff_ffff
+    if i >= m.pipes.len_linear() || m.pipes[i].turn.to_u64() != ev.token.raw >> 32 { return }
+    match m.pipes[i].link {
+        .Connecting => {
+            let done = match m.pipes[i].fd { .Some(fd) => try std.sys.Net.connect_finish(fd), .None => return }
+            if done is .Err(e) { m.refused(i, e); return }
+            let token = m.token(i)
+            let raw = match m.pipes[i].fd { .Some(fd) => fd.borrow().raw_fd(), .None => return }
+            std.sys.Poll.modify(mut m.poll, raw, token, .of(.Readable)) catch { e => { m.lost(i, kind_of(e, .Io)); return } }
+            m.reached(i)
+        },
+        .Securing | .Ready => {
+            if ev.writable && !m.flush(i) { return }
+            if ev.readable || ev.hangup || ev.error { m.receive(i) }
+        },
+        _ => (),
+    }
+}
+
+priv fn Mux.receive(mut m: Mux, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    for _round in 0..8 {
+        m.plain.clear()
+        m.plain.push_bytes(m.pipes[i].rest.view_of())
+        m.pipes[i].rest.clear()
+        let held = m.plain.len()
+        let sealed = m.client is .Some(_)
+        if sealed {
+            m.rx.clear()
+            m.rx.push_bytes(m.pipes[i].secure.rest.view_of())
+            m.pipes[i].secure.rest.clear()
+        }
+        let got = match m.pipes[i].fd {
+            .Some(fd) => if sealed { try std.sys.Net.recv_upto(fd, mut m.rx, RX_BYTES) } else { try std.sys.Net.recv_upto(fd, mut m.plain, RX_BYTES) },
+            .None => return,
+        }
+        let n = match got {
+            .Ok(count) => count,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { m.lost(i, kind_of(e, .Io)); return }
+                m.pipes[i].rest.push_bytes(m.plain.view_of())
+                if sealed { m.pipes[i].secure.rest.push_bytes(m.rx.view_of()) }
+                return
+            },
+        }
+        if n == 0 { m.lost(i, if m.pipes[i].link == .Securing { .Tls } else { .Closed }); return }
+        let ended = false
+        if sealed {
+            if m.pipes[i].link == .Securing {
+                match m.pipes[i].secure.step(mut m.rx) {
+                    .Err(_) => { if m.flush(i) { m.lost(i, .Tls) }; return },
+                    .Ok(false) => { m.pipes[i].secure.rest.push_bytes(m.rx.view_of()); let _ = m.flush(i); return },
+                    .Ok(true) => { m.up(i); if m.pipes[i].link != .Ready { return } },
+                }
+            }
+            let opened = m.pipes[i].secure.open(mut m.rx, mut m.plain)
+            if opened == .Bad { m.lost(i, .Tls); return }
+            m.pipes[i].secure.rest.push_bytes(m.rx.view_of())
+            if m.pipes[i].secure.out.len() > 0 { m.mark(i) }
+            ended = opened == .Closed
+        }
+        if m.plain.len() > held && !m.take_frames(i) { return }
+        if ended { m.lost(i, .Closed); return }
+        if n < RX_BYTES { return }
+    }
+}
+
+/// Runs the state machine over `plain`. False when the connection failed.
+priv fn Mux.take_frames(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
+    let at: u64 = 0
+    m.mark(i)
+    while at < m.plain.len() {
+        let got = try m.pipes[i].next_event(m.plain.view_of(), mut at)
+        let event = match move got { .Ok(e) => e, .Err(_) => { m.lost(i, .Protocol); return false } }
+        match move event {
+            .None => break,
+            .Some(.Headers { stream, headers, end_stream }) => if m.find(i, stream) is .Some(k) {
+                let status: u16 = 0
+                for h in headers { if h.named(":status") { for d in h.value { if d >= '0' && d <= '9' && status < 1000 { status = status * 10 + (d - '0').to_u16() } } } }
+                m.pipes[i].flights[k].status = status
+                m.pipes[i].flights[k].first_byte = std.perf.now_ns()
+                if status < 100 || status > 999 { m.give_up(i, k, .Protocol) } else if end_stream { m.complete(i, k) }
+            },
+            .Some(.Data { stream, bytes, end_stream }) => {
+                m.pipes[i].make_room(stream, bytes.len())
+                if m.find(i, stream) is .Some(k) {
+                    m.pipes[i].flights[k].body += bytes.len()
+                    if end_stream { m.complete(i, k) }
+                }
+            },
+            .Some(.Trailers { stream, .. }) => if m.find(i, stream) is .Some(k) { m.complete(i, k) },
+            .Some(.Reset { stream, code }) => if m.find(i, stream) is .Some(k) { if code == REFUSED_STREAM { m.move_on(i, k, .Reset) } else { m.fail_flight(i, k, .Reset) } },
+            .Some(.GoAway { last, .. }) => {
+                let k = m.pipes[i].flights.len()
+                while k > 0 { k -= 1; if m.pipes[i].flights[k].id > last { m.move_on(i, k, .Closed) } }
+            },
+            .Some(.Informational { .. }) => (),
+        }
+    }
+    m.pipes[i].rest.push_bytes(m.plain.view_of()[at..])
+    true
+}
+
+priv fn Pipe.next_event(mut p: Pipe, src: [u8], mut at: u64) -> Option<http.H2StreamEvent> fails { http.H2Error } { p.conn[0].receive_stream(src, mut at, mut p.tx)? }
+
+/// Bodies are dropped at once, so the server gets their room back at once.
+priv fn Pipe.make_room(mut p: Pipe, stream: u32, count: u64) {
+    if count > 0 { let _ = try p.conn[0].release_stream_capacity_lazy(stream, count, mut p.tx) }
+}
+
+priv fn Mux.find(m: Mux, i: u64, stream: u32) -> Option<u64> {
+    for k in 0..m.pipes[i].flights.len() { if m.pipes[i].flights[k].id == stream { return .Some(k) } }
+    .None
+}
+
+priv fn Mux.take(mut m: Mux, i: u64, k: u64) -> Flight {
+    let f = m.pipes[i].flights[k]
+    let last = m.pipes[i].flights.len() - 1
+    m.pipes[i].flights[k] = m.pipes[i].flights[last]
+    let _ = try m.pipes[i].flights.pop()
+    m.busy -= 1
+    f
+}
+
+/// A response is complete: count it and start the next request.
+priv fn Mux.complete(mut m: Mux, i: u64, k: u64) {
+    let f = m.take(i, k)
+    let now = std.perf.now_ns()
+    m.stats.completed += 1
+    m.stats.bytes += f.body
+    m.stats.latency.record(now - f.started)
+    m.stats.first_byte.record(f.first_byte - f.started)
+    m.stats.add_status(f.status, 1)
+    if m.plan.rows { m.row(i, f, f.first_byte, now, .None) }
+    if !m.plan.is_paced() && now < m.plan.deadline && !m.finished {
+        match m.pace.grant(m.plan, m.control, now) {
+            .Go { started, turn } => { m.begin(i, started, turn, now); return },
+            .Wait { .. } => (),
+            .Finished => m.finished = true,
+        }
+    }
+    m.free.push_back(i)
+}
+
+/// The server has not looked at the request, so it can go to another stream or connection.
+priv fn Mux.move_on(mut m: Mux, i: u64, k: u64, kind: ErrorKind) {
+    if m.pipes[i].flights[k].moves == MOVES { m.fail_flight(i, k, kind); return }
+    m.pipes[i].flights[k].moves += 1
+    m.pipes[i].flights[k].id = 0
+}
+
+/// Ends a request whose stream is still open.
+priv fn Mux.give_up(mut m: Mux, i: u64, k: u64, kind: ErrorKind) {
+    let id = m.pipes[i].flights[k].id
+    if id != 0 { m.pipes[i].cancel(id); m.mark(i) }
+    m.fail_flight(i, k, kind)
+}
+
+priv fn Pipe.cancel(mut p: Pipe, id: u32) { if p.conn.len() > 0 { p.conn[0].cancel(id, mut p.tx) } }
+
+priv fn Mux.fail_flight(mut m: Mux, i: u64, k: u64, kind: ErrorKind) {
+    let f = m.take(i, k)
+    m.stats.errors[kind.index()] += 1
+    if m.plan.rows { let now = std.perf.now_ns(); m.row(i, f, now, now, .Some(kind)) }
+    m.free.push_back(i)
+}
+
+priv fn Mux.row(mut m: Mux, i: u64, f: Flight, first: u64, now: u64, error: Option<ErrorKind>) {
+    // Only the first requests of a connection waited for it.
+    let connected = if m.pipes[i].connected > f.began { m.pipes[i].connected } else { 0 }
+    push_row(mut m.rows, m.plan, Row { started: f.started, began: f.began, connected, first, now, body: f.body, status: f.status, error }, m.out)
+}
+
+/// The connection ended. Requests that ran on it have failed, those that wait get another one. After a
+/// failure to connect it rests, longer each time.
+priv fn Mux.lost(mut m: Mux, i: u64, kind: ErrorKind) needs { std.sys.Net } {
+    let connecting = m.pipes[i].link == .Connecting || m.pipes[i].link == .Securing
+    let k = m.pipes[i].flights.len()
+    while k > 0 {
+        k -= 1
+        if connecting || m.pipes[i].flights[k].id != 0 { m.fail_flight(i, k, kind) } else { m.move_on(i, k, kind) }
+    }
+    close_opt(std.mem.replace(mut m.pipes[i].fd, .None))
+    m.pipes[i].secure.reset()
+    m.pipes[i].conn.clear()
+    m.pipes[i].rest.clear()
+    m.pipes[i].tx.clear()
+    m.pipes[i].gone = 0
+    m.pipes[i].writes = false
+    m.pipes[i].due = NEVER
+    if connecting {
+        m.pipes[i].link = .Resting
+        let rest = BACKOFF << std.num.min(m.pipes[i].failures, 7u32).to_u64()
+        m.pipes[i].failures = m.pipes[i].failures.saturating_add(1)
+        m.wake_at(i, std.perf.now_ns() + rest)
+    } else {
+        m.pipes[i].link = .Down
+        m.mark(i)
+    }
+}
+
+/// Ends what is due by `now` and finds out when the next one is.
+priv fn Mux.expire(mut m: Mux, now: u64) needs { std.sys.Net } {
+    m.next_due = NEVER
+    for i in 0..m.pipes.len_linear() {
+        if m.pipes[i].due <= now {
+            if m.pipes[i].link == .Resting { m.pipes[i].link = .Down; m.pipes[i].due = NEVER; m.mark(i) } else { m.lost(i, .ConnectTimeout) }
+        }
+        m.next_due = std.num.min(m.next_due, m.pipes[i].due)
+        if m.plan.timeout == 0 { continue }
+        let k = m.pipes[i].flights.len()
+        while k > 0 {
+            k -= 1
+            let due = m.pipes[i].flights[k].began.saturating_add(m.plan.timeout)
+            if due <= now { m.give_up(i, k, .Timeout) } else { m.next_due = std.num.min(m.next_due, due) }
+        }
+    }
+}

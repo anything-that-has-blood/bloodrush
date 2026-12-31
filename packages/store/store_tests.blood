@@ -7,7 +7,7 @@ priv fn url(scheme: rush.core.Scheme, host: str, target: str) -> rush.core.Url {
 priv fn header(name: str, value: str) -> rush.core.Header { rush.core.Header { name: name.clone(), value: value.clone() } }
 
 priv fn request(u: rush.core.Url, headers: [rush.core.Header]) -> rush.core.Request {
-    let all: Vec<rush.core.Header> = [header("Host", u.host), header("User-Agent", "bloodrush/0.3.0"), header("Accept", "*/*")]
+    let all: Vec<rush.core.Header> = [header("Host", u.host), header("User-Agent", "bloodrush/0.4.0"), header("Accept", "*/*")]
     for h in headers {
         all.retain { old => !old.name.eq_ignore_ascii_case(h.name) }
         all.push(h.clone())
@@ -99,7 +99,7 @@ test "a session keeps custom headers, credentials and cookies" {
     assert none == auth
     assert rush.core.header(next.headers, "x-key") == Option.Some("1")
     assert rush.core.header(next.headers, "authorization") == Option.Some("Basic bWU6cDp3")
-    assert rush.core.header(next.headers, "user-agent") == Option.Some("bloodrush/0.3.0")
+    assert rush.core.header(next.headers, "user-agent") == Option.Some("bloodrush/0.4.0")
     assert rush.core.header(next.headers, "content-type") == Option<str>.None
 
     // What is given wins, and a name that was left out isn't added.

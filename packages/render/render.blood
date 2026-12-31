@@ -3,12 +3,12 @@
 /// the output, so control characters are escaped and binary data is replaced by a notice.
 /// With all three off, bytes pass through unchanged.
 ///
-/// Differences from HTTPie: header lines and JSON keys keep the order in which they were sent. Processed text is
+/// Differences from HTTPie: header lines and JSON keys keep the order in which they were sent, if `options` does not ask for another. Processed text is
 /// always UTF-8, whatever charset the server used.
 namespace rush.render
 
 @derive(Copy, Eq, Show)
-pub struct Style { pub color: bool, pub format: bool, pub tty: bool }
+pub struct Style { pub color: bool, pub format: bool, pub tty: bool, pub options: rush.core.Format = rush.core.Format {} }
 
 /// Style for `--pretty`. Pass `no_color` when the environment has a non-empty `NO_COLOR`.
 pub fn Style.new(pretty: rush.core.Pretty, tty: bool, no_color: bool) -> Style {
@@ -61,7 +61,13 @@ priv fn version_name(v: rush.core.Version) -> str {
 }
 
 priv fn push_headers(headers: [rush.core.Header], style: Style, mut out: std.bytes.Bytes) {
-    for h in headers {
+    // HTTPie sorts only when it formats, too.
+    let order = [i for i in 0..headers.len]
+    if style.options.sort_headers && style.format {
+        order.sort_by({ (a: u64, b: u64) -> Ordering => std.text.ascii_lower_str(headers[a].name).cmp(std.text.ascii_lower_str(headers[b].name)) })
+    }
+    for i in order {
+        let h = headers[i]
         paint(mut out, h.name, .Name, style)
         out.push_byte(':')
         if !h.value.is_empty() {
@@ -170,6 +176,16 @@ priv fn kind_of(content_type: str, text: [u8]) -> Kind {
     declared
 }
 
+/// The Content-Type to show a body with: what the options say instead of the response.
+pub fn shown_type(content_type: str, mime: Option<str>, charset: Option<str>) -> str {
+    let out = if mime is .Some(m) {
+        let at = content_type.find(";") ?? content_type.len()
+        "$m${content_type[at..]}"
+    } else { content_type.clone() }
+    if charset is .Some(c) { out = "${out[0..out.find(";") ?? out.len()]}; charset=$c" }
+    out
+}
+
 /// Appends a complete body, without a line break after it. What can't be parsed is printed as it came.
 pub fn body(content_type: str, bytes: [u8], style: Style, mut out: std.bytes.Bytes) {
     if is_raw(style) {
@@ -194,14 +210,19 @@ priv fn body_text(content_type: str, all: [u8], style: Style, mut out: std.bytes
     if style.color || style.format {
         let kind = kind_of(content_type, text)
         let done = match kind {
-            .Json => push_json_body(text, mime_of(content_type).contains("json"), style, mut out),
+            .Json => {
+                let json = Style { format: style.format && style.options.json, ..style }
+                let declared = mime_of(content_type).contains("json")
+                if style.format && style.options.sort_keys && sorted_json(text) is .Some(sorted) { push_json_body(sorted, declared, json, mut out) }
+                else { push_json_body(text, declared, json, mut out) }
+            }
             .JsonLines | .Events => {
                 let s = stream_of(kind, .Utf8, style)
                 let _ = s.push(text, mut out)
                 s.finish(mut out)
                 true
             }
-            .Xml => push_xml(text, style, mut out),
+            .Xml => push_xml(text, Style { format: style.format && style.options.xml, ..style }, mut out),
             .Html => { push_markup(text, style, mut out); true }
             .Form => { push_form(text, style, mut out); true }
             .Plain => false,

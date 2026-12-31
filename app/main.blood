@@ -58,8 +58,13 @@ fn parse(args: Vec<str>, from: Stdin) -> rush.core.Plan needs { std.sys.Host, st
     let defaults = rush.store.default_options() catch { e => fail .Store(e) }
     let stdin: Option<Vec<u8>> = .None
     if from != .Never && rush.cli.wants_stdin(args, defaults, from == .Any && !(args.len() > 0 && args[0] == "load") && !std.sys.Stdio.is_tty(0)) { stdin = .Some(read_input()?) }
+    let password: Option<str> = .None
+    if from != .Never && std.sys.Stdio.is_tty(0) && rush.cli.wants_password(args, defaults) is .Some(user) {
+        let typed = std.sys.Tty.prompt_no_echo("Password of ${printable(user)}: ", 65_536) catch { e => fail .Io(e) }
+        password = .Some(secret_in(typed) ?? "")
+    }
     let input = rush.cli.Input {
-        args: args.clone(), stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
+        args: args.clone(), password, stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
     }
     rush.cli.parse(move input) catch { u => fail .Usage(u) }
 }

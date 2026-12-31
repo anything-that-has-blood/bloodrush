@@ -2,7 +2,7 @@ namespace rush.load
 
 /// Runs `load` against a server of its own, and tells how many requests and connections that saw.
 fn against(path: str, load: rush.core.Load) -> (Stats, u64, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
     fails { rush.core.NetError, std.sys.IoError }
 {
     let server = rush.bench.Server.start(rush.bench.Config { threads: 2 })?
@@ -20,6 +20,8 @@ fn against(path: str, load: rush.core.Load) -> (Stats, u64, u64)
     l.rate = load.rate
     l.correct_latency = load.correct_latency
     l.keep_alive = load.keep_alive
+    l.wait = load.wait
+    l.burst = load.burst
     l.file = load.file.clone()
     let result = try run(l)
     // The probe that finds the address is a connection of its own.
@@ -186,16 +188,16 @@ test "CSV has a header and a row for every request" {
 }
 
 /// Runs one thread's work on this thread and counts its allocations.
-fn allocations(port: u16, requests: u64, move client: Option<tls.Client>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+fn allocations(port: u16, requests: u64, move client: Option<tls.Client>) -> (u64, u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
     let messages = std.sync.Channel.new<Message>(4)
     let payload = std.bytes.Bytes.new()
     payload.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let plan = Plan {
-        start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
-        bodyless: false, dns: 0, rows: false, parts: false, index: 0, threads: 1, connections: 20,
+        start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, burst: .None, wait: false, streams: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
+        bodyless: false, dns: 0, rows: false, parts: 0, index: 0, threads: 1, connections: 20,
     }
-    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink(), client: move client }
+    let job = Job { plan, address: .Tcp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)), payloads: [move payload], calls: [], control: control.share(), out: messages.sink(), client: move client }
     let before = std.perf.heap_allocs()
     work(move job)
     let after = std.perf.heap_allocs()
@@ -216,5 +218,24 @@ test "requests allocate nothing once the connections are up" {
         assert few.1 == 200 && many.1 == 20_000
         assert few.0 > 0
         assert many.0 == few.0
+    }
+}
+
+test "running requests may finish after the time is up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(1, 4, 2)
+        l.amount = .Duration(150_000_000)
+        l.wait = true
+        let (s, served, _accepted) = against("/", l)?
+        assert s.aborted == 0 && s.failed() == 0 && s.completed == served
+    }
+}
+
+test "bursts start together" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(9, 3, 1)
+        l.burst = .Some(rush.core.Burst { size: 3, delay: 60_000_000 })
+        let (s, _served, _accepted) = against("/", l)?
+        assert s.completed == 9 && s.elapsed >= 120_000_000 && s.elapsed < 1_000_000_000
     }
 }

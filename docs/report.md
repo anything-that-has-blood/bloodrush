@@ -15,17 +15,17 @@ Summary:
   Size/sec:      29.30 KiB
 
 Response time histogram:
-   0.0465 ms [1]    |
-   1.9996 ms [4726] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
-   3.9528 ms [90]   |
-   5.9060 ms [97]   |
-   7.8591 ms [42]   |
-   9.8123 ms [21]   |
-  11.7655 ms [8]    |
-  13.7187 ms [5]    |
-  15.6718 ms [4]    |
-  17.6250 ms [3]    |
-  19.5782 ms [3]    |
+  0.7775 ms [4668] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+  1.5085 ms [59]   |
+  2.2395 ms [38]   |
+  2.9705 ms [46]   |
+  3.7014 ms [25]   |
+  4.4324 ms [28]   |
+  5.1634 ms [31]   |
+  5.8944 ms [27]   |
+  6.6254 ms [17]   |
+  7.3564 ms [11]   |
+     slower [50]   |
 
 Response time distribution:
   10.00% in 0.0593 ms
@@ -69,7 +69,7 @@ Press Ctrl-C to stop early. The report then covers the requests that were comple
 
 ## Response time histogram
 
-Each row has an upper bound, the number of requests between it and the row before, and a bar. Two separate peaks often mean two kinds of responses, such as hits and misses of a cache.
+Each row has an upper bound, the number of requests between it and the row before, and a bar. The rows end at the 99th percentile, and `slower` has the rest, so that one slow request does not push all others into the first row. The JSON report has rows up to the slowest request. Two separate peaks often mean two kinds of responses, such as hits and misses of a cache.
 
 ## Response time distribution
 

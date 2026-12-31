@@ -126,7 +126,7 @@ bloodrush test create-user delete-user
 bloodrush load --no-tui --output-format json -z 10s -c 50 :8080/users
 ```
 
-`-n` sets a number of requests instead of a time, and `-q` limits the requests per second. Without one of `-n` and `-z`, it sends 200 requests. Error responses do not change the exit status: read `statusCodeDistribution` and `errorDistribution`, or use `expect` in a load test.
+`-n` sets a number of requests instead of a time, and `-q` limits the requests per second. `--http2 -p 20` runs 20 requests at a time on each connection, `--urls-from-file FILE` takes the place of the URL, and `-Z FILE` sends each line as a body. Without one of `-n` and `-z`, it sends 200 requests. Error responses do not change the exit status: read `statusCodeDistribution` and `errorDistribution`, or use `expect` in a load test.
 
 ## More
 

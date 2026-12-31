@@ -9,20 +9,21 @@ lead: What a load test with Bloodrush does not do, and what limits its results.
 
 ## Protocols
 
-`bloodrush load` uses HTTP/1.1, over plain TCP or TLS 1.3. These are refused before anything is sent:
+`bloodrush load` uses HTTP/1.1 or, with `--http2`, HTTP/2, over TCP, TLS 1.3 or a unix socket. These are refused before anything is sent:
 
 - `https://` URLs through a proxy
 - `https://` URLs with `--insecure` or `--verify=no`, because the certificate is always verified
-- `--http2`
-- `--unix-socket`
+- `--http2` through a proxy
+- `--http2` with `--disable-keepalive`
 - SOCKS5 and `https://` proxies; an `http://` proxy works for `http://` URLs
 - Digest authentication, because each request would need a challenge of its own
 
-A single request supports HTTPS through a proxy, HTTP/2, unix sockets, SOCKS5 and Digest.
+A single request supports HTTPS through a proxy, SOCKS5 and Digest.
 
 ## Requests
 
-- Every request of a test is the same. URLs from a file, random URLs and bodies that change from line to line are not supported.
+- Requests differ only in the URL or the body, [from a file](rate#different-requests). Random URLs are not supported.
+- The URLs of a test must have the same scheme, host and port.
 - Redirects are not followed. They are counted under their status code.
 - Sessions are for single requests.
 - Response bodies are counted and discarded, not decoded or checked.

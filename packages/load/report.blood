@@ -19,14 +19,15 @@ pub fn report(stats: Stats, load: rush.core.Load, color: bool, mut out: std.byte
 
 priv fn report_text(s: Stats, load: rush.core.Load, color: bool, mut out: std.bytes.Bytes) {
     let l = s.latency
+    let unit = load.unit
     if s.interrupted { out.push_str("Stopped before the end. These are the results so far.\n\n") }
     out.push_str("Summary:\n")
     line(mut out, "Success rate:", "${std.text.fmt_f64_fixed(success_rate(s) * 100.0, 2)}%")
-    line(mut out, "Total:", duration(s.elapsed))
+    line(mut out, "Total:", duration(s.elapsed, unit))
     if l.count > 0 {
-        line(mut out, "Slowest:", duration(l.max))
-        line(mut out, "Fastest:", duration(l.min))
-        line(mut out, "Average:", duration(l.mean()))
+        line(mut out, "Slowest:", duration(l.max, unit))
+        line(mut out, "Fastest:", duration(l.min, unit))
+        line(mut out, "Average:", duration(l.mean(), unit))
     }
     line(mut out, "Requests/sec:", std.text.fmt_f64_fixed(s.rate(), 4))
     if l.count > 0 {
@@ -35,13 +36,13 @@ priv fn report_text(s: Stats, load: rush.core.Load, color: bool, mut out: std.by
         line(mut out, "Size/request:", size(s.bytes.to_f64() / s.completed.to_f64()))
         line(mut out, "Size/sec:", size(per_second(s.bytes, s.elapsed)))
         out.push_str("\nResponse time histogram:\n")
-        histogram(l, mut out)
+        histogram(l, unit, mut out)
         out.push_str("\nResponse time distribution:\n")
-        for p in PERCENTILES { out.push_str("  ${p.0} in ${duration(l.percentile(p.1))}\n") }
+        for p in PERCENTILES { out.push_str("  ${p.0} in ${duration(l.percentile(p.1), unit)}\n") }
         out.push_str("\nDetails (average, fastest, slowest):\n")
-        spread(mut out, "Connect:", s.connect)
-        spread(mut out, "First byte:", s.first_byte)
-        line(mut out, "DNS lookup:", duration(s.dns))
+        spread(mut out, "Connect:", s.connect, unit)
+        spread(mut out, "First byte:", s.first_byte, unit)
+        line(mut out, "DNS lookup:", duration(s.dns, unit))
     }
     if s.statuses.len() > 0 { out.push_str("\nStatus code distribution:\n") }
     for c in by_status(s) {
@@ -91,23 +92,28 @@ priv fn line(mut out: std.bytes.Bytes, label: str, value: str) {
     out.push_byte('\n')
 }
 
-priv fn spread(mut out: std.bytes.Bytes, label: str, s: Span) {
-    line(mut out, label, "${duration(s.mean())}, ${duration(s.min)}, ${duration(s.max)}")
+priv fn spread(mut out: std.bytes.Bytes, label: str, s: Span, unit: Option<str>) {
+    line(mut out, label, "${duration(s.mean(), unit)}, ${duration(s.min, unit)}, ${duration(s.max, unit)}")
 }
 
-priv fn histogram(l: Histogram, mut out: std.bytes.Bytes) {
-    let rows = l.rows(ROWS)
+/// The rows end at the 99th percentile, because one slow response would push all others into the first row. The last one
+/// has the rest.
+priv fn histogram(l: Histogram, unit: Option<str>, mut out: std.bytes.Bytes) {
+    let limit = l.percentile(990_000)
+    // Without a spread there is one row.
+    let (rows, slower) = l.below(limit, if limit > l.min { ROWS } else { 1 })
     let most: u64 = 1
     let wide: u64 = 0
     let count: u64 = 0
     let labels: Vec<str> = []
     for r in rows {
         most = std.num.max(most, r.1)
-        let label = duration(r.0)
+        let label = duration(r.0, unit)
         wide = std.num.max(wide, label.len())
         count = std.num.max(count, digits(r.1))
         labels.push(label)
     }
+    if slower > 0 { labels.push("slower"); rows.push((l.max, slower)); most = std.num.max(most, slower); wide = std.num.max(wide, 6u64); count = std.num.max(count, digits(slower)) }
     for i in 0..rows.len() {
         for _k in labels[i].len()..wide + 2 { out.push_byte(' ') }
         out.push_str("${labels[i]} [${rows[i].1}]")
@@ -121,9 +127,11 @@ priv fn histogram(l: Histogram, mut out: std.bytes.Bytes) {
 
 priv fn digits(n: u64) -> u64 { let d: u64 = 1; let rest = n / 10; while rest > 0 { d += 1; rest = rest / 10 }; d }
 
-/// Four significant decimals in milliseconds, as load generators print latencies; seconds from one on.
-fn duration(ns: u64) -> str {
-    if ns >= 1_000_000_000 { "${std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 4)} s" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 4)} ms" }
+/// Four decimals in milliseconds, as load generators print latencies, and in seconds from one on. `unit` is `--time-unit`.
+fn duration(ns: u64, unit: Option<str>) -> str {
+    let u = unit ?? (if ns >= 1_000_000_000 { "s" } else { "ms" })
+    let one = match u { "ns" => return "$ns ns", "us" => 1e3, "ms" => 1e6, "m" => 6e10, "h" => 3.6e12, _ => 1e9 }
+    "${std.text.fmt_f64_fixed(ns.to_f64() / one, 4)} $u"
 }
 
 fn size(bytes: f64) -> str {

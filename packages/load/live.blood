@@ -1,19 +1,16 @@
 namespace rush.load
 
-/// Rates are taken over the last ten drawings, about a second.
-priv const WINDOW: u64 = 10
 /// The charts need this much of the terminal; a smaller one gets the figures alone.
 priv const CHART_COLS: u64 = 64
 priv const CHART_ROWS: u64 = 20
 /// Rows of the columns, without the two rows of text below them.
 priv const HIGH: u64 = 7
-/// How old a response is on average when it is drawn: the threads report once per frame.
-priv const LATE: u64 = 150_000_000
 
 /// The lines that show a run while it goes on. They are drawn over again in place with cursor movements
 /// alone: no other screen, no hidden cursor and no raw mode, so there is nothing to restore whatever
-/// ends the program. `seconds` has the responses of each second.
-struct Live { target: str, connections: u64, threads: u64, color: bool = false, lines: u64 = 0, marks: Vec<(u64, u64)> = [], drawn: u64 = 0, seconds: Vec<u64> = [], counted: u64 = 0, until: u64 = 0 }
+/// ends the program. `seconds` has the responses of each second. Rates are taken over the last `window` drawings, about a second.
+/// `late` is how old a response is on average when it is drawn.
+struct Live { target: str, connections: u64, threads: u64, streams: u64 = 1, color: bool = false, unit: Option<str> = .None, window: u64 = 10, late: u64 = 150_000_000, lines: u64 = 0, marks: Vec<(u64, u64)> = [], drawn: u64 = 0, seconds: Vec<u64> = [], counted: u64 = 0, until: u64 = 0 }
 
 /// A part of a line, in the color of the terminal if it has no tone.
 priv struct Piece { text: str, tone: Option<Tone> = .None }
@@ -24,14 +21,14 @@ priv fn toned(text: str, tone: Tone) -> Piece { Piece { text: text.clone(), tone
 /// Appends one drawing to `out`; `width` and `height` are those of the terminal.
 fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, width: u64, height: u64, mut out: std.bytes.Bytes) {
     let mark = (elapsed, s.completed)
-    if v.marks.len() < WINDOW { v.marks.push(mark) } else { v.marks[v.drawn % WINDOW] = mark }
+    if v.marks.len() < v.window { v.marks.push(mark) } else { v.marks[v.drawn % v.window] = mark }
     v.drawn += 1
-    let oldest = if v.marks.len() < WINDOW { v.marks[0] } else { v.marks[v.drawn % WINDOW] }
+    let oldest = if v.marks.len() < v.window { v.marks[0] } else { v.marks[v.drawn % v.window] }
     let rate = if elapsed > oldest.0 { (s.completed - oldest.1).to_f64() * 1e9 / (elapsed - oldest.0).to_f64() } else { 0.0 }
     let average = if elapsed == 0 { 0.0 } else { s.completed.to_f64() * 1e9 / elapsed.to_f64() }
     while v.seconds.len() <= elapsed / 1_000_000_000 { v.seconds.push(0) }
     // The new responses came evenly since the last drawing; some may belong to the second before.
-    let to = elapsed.saturating_sub(LATE)
+    let to = elapsed.saturating_sub(v.late)
     let second = to / 1_000_000_000
     let fresh = s.completed - v.counted
     let before = if second > 0 && v.until < second * 1_000_000_000 { (fresh.to_f64() * (second * 1_000_000_000 - v.until).to_f64() / (to - v.until).to_f64()).to_u64() } else { 0u64 }
@@ -42,7 +39,7 @@ fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, widt
 
     let charts = width >= CHART_COLS && height >= CHART_ROWS
     let lines: Vec<Vec<Piece>> = []
-    lines.push([plain("${v.target}  "), toned("${v.connections} ${if v.connections == 1 { "connection" } else { "connections" }}, ${v.threads} ${if v.threads == 1 { "thread" } else { "threads" }}", .Dim)])
+    lines.push([plain("${v.target}  "), toned("${v.connections} ${if v.connections == 1 { "connection" } else { "connections" }}${if v.streams > 1 { " × ${v.streams} requests" } else { "" }}, ${v.threads} ${if v.threads == 1 { "thread" } else { "threads" }}", .Dim)])
     let done = s.completed + s.failed()
     let wide = if charts { std.num.min(width, 100u64) - 34 } else { 24u64 }
     lines.push(match amount {
@@ -52,7 +49,7 @@ fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, widt
     if charts { lines.push([]) }
     lines.push([toned("Requests/sec  ", .Dim), plain("${rate.to_u64()} now, ${average.to_u64()} on average")])
     let l = s.latency
-    lines.push([toned("Latency       ", .Dim), plain("50% ${duration(l.percentile(500_000))}   90% ${duration(l.percentile(900_000))}   99% ${duration(l.percentile(990_000))}   max ${duration(l.max)}")])
+    lines.push([toned("Latency       ", .Dim), plain("50% ${duration(l.percentile(500_000), v.unit)}   90% ${duration(l.percentile(900_000), v.unit)}   99% ${duration(l.percentile(990_000), v.unit)}   max ${duration(l.max, v.unit)}")])
     let answers = [toned("Responses    ", .Dim)].to_vec()
     for c in by_status(s) { answers.push(toned(" ${c.count} × ${c.status}  ", tone_of(c.status))) }
     if s.statuses.is_empty() { answers.push(plain(" none yet")) }
@@ -65,7 +62,7 @@ fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, widt
         lines.push([])
         let half = (std.num.min(width, 100u64) - 4) / 2
         let left = columns(v.seconds, half)
-        let right = times(l, half)
+        let right = times(l, half, v.unit)
         for i in 0..left.len() {
             let both = left[i].clone()
             if i < right.len() { for p in right[i] { both.push(p.clone()) } }
@@ -136,7 +133,7 @@ priv const EIGHTHS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "
 
 /// How many responses took how long. The rows end at the 99th percentile, because one slow response would push all others into
 /// the first row; the last line has the rest.
-priv fn times(l: Histogram, wide: u64) -> Vec<Vec<Piece>> {
+priv fn times(l: Histogram, wide: u64, unit: Option<str>) -> Vec<Vec<Piece>> {
     let out: Vec<Vec<Piece>> = [[plain("Response time")]]
     if l.count == 0 { return out }
     let (rows, slower) = l.below(l.percentile(990_000), HIGH + 1)
@@ -146,7 +143,7 @@ priv fn times(l: Histogram, wide: u64) -> Vec<Vec<Piece>> {
     for r in rows {
         let bar = ""
         for _i in 0..(r.1.to_f64() / most.to_f64() * room.to_f64()).to_u64() { bar.push("█") }
-        let label = duration(r.0)
+        let label = duration(r.0, unit)
         out.push([toned("${padded("", 12u64.saturating_sub(label.len()))}$label ", .Dim), toned(bar, .Good), plain(" ${short(r.1)}")])
     }
     out.push([toned("${padded("", 6)}slower ", .Dim), plain(" ${short(slower)}")])

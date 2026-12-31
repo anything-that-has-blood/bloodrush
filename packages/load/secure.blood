@@ -3,13 +3,15 @@
 namespace rush.load
 
 /// What a thread needs to start handshakes. The trust store behind it is loaded once and shared.
-struct Trust { name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore> }
+struct Trust { name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, http2: bool = false }
 
 /// The TLS half of a connection. Empty while the connection is plain or down.
 linear struct Secure {
     handshake: Option<tls.TlsHandshake>,
     /// None or one. An element of a list can be changed in its place, the content of an `Option` can't.
     session: Vec<tls.Session>,
+    /// The server has chosen HTTP/2.
+    is_h2: bool,
     /// The start of a record whose rest hasn't arrived.
     rest: std.bytes.Bytes,
     /// Sealed bytes for the socket, of which `gone` are out.
@@ -23,7 +25,7 @@ linear struct Secure {
 enum Opened { More, Closed, Bad }
 
 fn Secure.new() -> Secure {
-    Secure { handshake: .None, session: Vec.new_linear<tls.Session>(), rest: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), gone: 0, writes: false }
+    Secure { handshake: .None, session: Vec.new_linear<tls.Session>(), is_h2: false, rest: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), gone: 0, writes: false }
 }
 
 fn Secure.keep(mut s: Secure, move next: Option<tls.TlsHandshake>) {
@@ -65,7 +67,7 @@ fn Secure.step(mut s: Secure, mut rx: std.bytes.Bytes) -> Result<bool, tls.Error
     let stepped = try h.step(mut rx, mut s.out)
     match move stepped {
         .Ok(.NeedMore { hs }) => { s.keep(.Some(hs)); .Ok(false) },
-        .Ok(.Established { session, .. }) => { s.session.push_linear(move session); .Ok(true) },
+        .Ok(.Established { session, peer }) => { s.is_h2 = peer.alpn == .Some("h2"); s.session.push_linear(move session); .Ok(true) },
         .Err(e) => .Err(e),
     }
 }
@@ -114,22 +116,23 @@ fn load_trust(load: rush.core.Load) -> Trust needs { std.sys.TlsRoots, std.sys.F
             found
         }
     }
-    Trust { name, roots: std.sync.Shared.new(move store) }
+    Trust { name, roots: std.sync.Shared.new(move store), http2: load.transport.http2 }
 }
 
 /// A client for one thread, or for the first connection.
-fn Trust.client(t: Trust) -> tls.Client { tls.Client.from_shared(t.name.clone(), t.roots.share(), ["http/1.1"], []) }
+fn Trust.client(t: Trust) -> tls.Client { tls.Client.from_shared(t.name.clone(), t.roots.share(), [if t.http2 { "h2" } else { "http/1.1" }], []) }
 
 /// One handshake over `fd`, so that a server without TLS 1.3 or with a bad certificate is one clear error
 /// and not a report full of failures.
-fn try_handshake(fd: std.os.Fd, client: tls.Client, host: str, limit: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
+fn try_handshake(fd: std.os.Fd, client: tls.Client, host: str, http2: bool, limit: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
     let seed = match fresh_seed() { .Some(v) => v, .None => fail .Tls { detail: "the system gives no random numbers" } }
     let poll = std.sys.Poll.open() catch { _ => fail .Protocol { detail: "the system gives no event queue for the socket" } }
     let secure = Secure.new()
     let result = try handshake_on(fd, mut poll, mut secure, client, seed, limit)
+    let is_h2 = secure.is_h2
     secure.free()
     let _ = try std.sys.Poll.close(mut poll)
-    match result { .Ok(_) => (), .Err(e) => fail name_host(e, host) }
+    match result { .Ok(_) => if http2 && !is_h2 { fail .Protocol { detail: "$host does not offer HTTP/2" } }, .Err(e) => fail name_host(e, host) }
 }
 
 priv fn name_host(e: rush.core.NetError, host: str) -> rush.core.NetError {

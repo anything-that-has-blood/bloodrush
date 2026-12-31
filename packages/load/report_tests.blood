@@ -133,3 +133,15 @@ test "a steady rate gives even columns" {
     }
     for i in 0u64..5 { assert v.seconds[i] >= 995 && v.seconds[i] <= 1005 }
 }
+
+test "the time unit, and one slow response in the histogram" {
+    assert duration(1_500_000, .None) == "1.5000 ms" && duration(1_500_000_000, .None) == "1.5000 s"
+    assert duration(1_500_000, .Some("us")) == "1500.0000 us" && duration(1_500_000, .Some("ns")) == "1500000 ns" && duration(90_000_000_000, .Some("m")) == "1.5000 m"
+    let s = Stats.new()
+    for i in 1u64..=999 { s.latency.record(i * 1000) }
+    s.latency.record(5_000_000_000)
+    s.completed = 1000
+    let t = text_of(s, .Text, false)?
+    assert t.contains("slower [9] ") || t.contains("slower [10] ")
+    assert !t.contains("5.0000 s [")
+}

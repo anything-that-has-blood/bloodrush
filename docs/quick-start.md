@@ -91,7 +91,7 @@ bloodrush --offline DELETE :8080/users/7 X-Team:core
 ```http
 DELETE /users/7 HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.3.0
+User-Agent: bloodrush/0.4.0
 Accept-Encoding: gzip, deflate
 Accept: */*
 Connection: keep-alive

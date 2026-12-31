@@ -1,7 +1,7 @@
 /// The load generator: many connections, one poller per thread, constant memory.
 Package {
     name: "rush.load"
-    deps: [Dep { name: "rush.core" }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    deps: [Dep { name: "rush.core" }, Dep { name: "rush.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
     caps: [.Net, .Scheduler, .Process, .Stdio, .Fs, .Tty, .Clock, .Random]
     test_caps: [.Env, .Db]
     test_deps: [Dep { name: "rush.bench", caps: [.Net, .Scheduler, .Process, .Stdio, .Fs, .Tty, .Clock, .Env, .Random, .Db] }]
