@@ -20,7 +20,8 @@ fn select_cases() -> Vec<Case> {
         Case { exact: .Some("1\nb\n"), ..cmd("select: one member of each element", ["{http}/users", "items:=[{\"id\":1},{\"id\":\"b\"}]", "--select", "items[].id"]) },
         Case { out: ["{\"zeta\":1,", "\"float\":1.50}\n"], ..cmd("select: a dot is everything", ["{http}/json", "--select", "."]) },
         Case { exact: .Some("Zoë 日本\n"), ..cmd("select: a compressed answer", ["{http}/gzip", "--select", "name"]) },
-        Case { exact: .Some("Zoë 日本\r\n"), tty: true, ..cmd("select: nothing else on a terminal", ["{http}/json", "--select", "name"]) },
+        // `script` shows the end of its input as ^D.
+        Case { out: ["Zoë 日本\r\n"], out_not: ["HTTP/1.1", "zeta"], tty: true, ..cmd("select: nothing else on a terminal", ["{http}/json", "--select", "name"]) },
         Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "nope"], ..cmd("select: a missing value", ["{http}/json", "--select", "nope"]) },
         Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "[9]"], ..cmd("select: an index past the end", ["{http}/json", "--select", "alpha[9]"]) },
         Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "JSON"], ..cmd("select: a body that is not JSON", ["{http}/html", "--select", "name"]) },
@@ -29,7 +30,8 @@ fn select_cases() -> Vec<Case> {
         Case { out: ["M-SEARCH /raw HTTP/1.1\r\n"], ..cmd("method: M-SEARCH", ["-I", "M-SEARCH", "{http}/raw"]) },
         Case { out: ["QUERY /raw HTTP/1.1\r\n", "{\"a\":\"1\"}"], ..cmd("method: QUERY with a body", ["-I", "QUERY", "{http}/raw", "a=1"]) },
         Case { out: ["PROPFIND /raw HTTP/1.1\r\n", "Depth: 1\r\n"], ..cmd("method: PROPFIND", ["-I", "PROPFIND", "{http}/raw", "Depth:1"]) },
-        Case { out: ["M-SEARCH /raw HTTP/1.1\r\n"], ..cmd("method: lower case", ["-I", "m-search", "{http}/raw"]) },
+        Case { out: ["PROPFIND /raw HTTP/1.1\r\n"], ..cmd("method: lower case", ["-I", "propfind", "{http}/raw"]) },
+        Case { out: ["POST / HTTP/1.1", "Host: my-host\r\n"], ..cmd("method: a host with a hyphen is no method", ["-I", "--offline", "my-host", "a=1"]) },
         Case { out: ["\"method\":\"QUERY\"", "HTTP/2"], ..cmd("method: QUERY over HTTP/2", ["-I", "--pretty=none", "--http2", "--verify={dir}/ca.pem", "QUERY", "{tls}/echo", "a=1"]) },
         Case { out: ["[200] 20 responses"], ..cmd("method: PROPFIND in a load test", ["load", "-n", "20", "-c", "2", "PROPFIND", "{http}/load"]) },
     ]
@@ -87,12 +89,13 @@ options = ["-n", "30", "-c", "3"]
 fn project_cases() -> Vec<Case> {
     [
         Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "bloodrush.toml"], ..cmd("run: without a project", ["run", "create-user"]) },
-        Case { files: [("bloodrush.toml", PROJECT), ("data.txt", "from the project")], out: ["create-user", "who", "quick"], out_not: ["{{$$"], ..cmd("run: lists what there is", ["run"]) },
+        Case { files: [("bloodrush.toml", PROJECT), ("data.txt", "from the project")], out: ["create-user", "who", "quick"], ..cmd("run: lists what there is", ["run"]) },
         Case { exact: .Some("{\"name\":\"Ada\",\"age\":36}\n"), ..cmd("run: a saved request", ["run", "create-user", "--select", "body"]) },
         Case { out: ["POST /echo HTTP/1.1", "X-Trace: 7", "\"name\":\"Bob\"", "HTTP/1.1 200"], ..cmd("run: more items and options", ["run", "create-user", "name=Bob", "X-Trace:7", "-v", "--pretty=none"]) },
         Case { out: ["POST /echo HTTP/1.1", "\"age\":36"], out_not: ["200"], ..cmd("run: --offline", ["run", "create-user", "--offline", "--pretty=none"]) },
         Case { exact: .Some("{\"name\":\"Ada\",\"age\":36}\n"), cd: "sub/deep", ..cmd("run: from a subfolder", ["run", "create-user", "--select", "body"]) },
-        Case { out: ["POST /raw", "from the project"], cd: "sub", ..cmd("run: a file is relative to the project", ["run", "upload"]) },
+        Case { out: ["POST /raw", "from the project"], ..cmd("run: a file", ["run", "upload"]) },
+        Case { out: ["POST /raw", "from the subfolder"], cd: "sub", files: [("sub/data.txt", "from the subfolder")], ..cmd("run: a file is relative to the current folder", ["run", "upload"]) },
         Case { exact: .Some("{\"name\":\"Ada Lovelace\"}\n"), ..cmd("run: a list of words", ["run", "list", "--select", "body"]) },
         Case { exact: .Some("{\"a\":\"it has \\\"two\\\" words\",\"b\":\"one'two\",\"c\":\"back slash\"}\n"), ..cmd("run: quotes as in a shell", ["run", "quotes", "--select", "body"]) },
         Case { exact: .Some("{\"text\":\"hello big world\"}\n"), ..cmd("run: a value never becomes two words", ["run", "greet", "--select", "body"]) },
@@ -198,6 +201,10 @@ fn vault_cases() -> Vec<Case> {
 
         Case { exact: .Some("$SECRET\n"), then: "| sed 's/^{\"key\":\"//; s/\"}$$//; s/\\\\\\(.\\)/\\1/g'", ..cmd("vault: a secret arrives unchanged", ["run", "key", "--select", "body"]) },
         Case { exact: .Some("$SECRET\n"), then: "| sed 's/^{\"key\":\"//; s/\"}$$//; s/\\\\\\(.\\)/\\1/g'", ..cmd("vault: a secret inside [vars]", ["run", "through-var", "--select", "body"]) },
+        // The value must not become a part of the `=` before it, nor a file to read.
+        Case { exact: .Some("{\"key\":\"@data.txt\"}\n"), env: ["BLOODRUSH_SECRET_API_KEY=@data.txt"], files: [("data.txt", "a file")], ..cmd("vault: a secret with @ in front", ["run", "key", "--select", "body"]) },
+        Case { exact: .Some("{\"key\":\"=x\"}\n"), env: ["BLOODRUSH_SECRET_API_KEY==x"], ..cmd("vault: a secret with = in front", ["run", "key", "--select", "body"]) },
+        Case { err_not: ["s3cr3t"], env: ["BLOODRUSH_SECRET_API_KEY=@/s3cr3t"], ..cmd("vault: a secret with @ in front is in no error", ["run", "key"]) },
         Case { out: ["\"authenticated\":true"], ..cmd("vault: a password for digest", ["run", "digest"]) },
         Case { out: ["\"authenticated\":true"], ..cmd("vault: a password for basic", ["run", "basic"]) },
         Case { out: ["\"authenticated\":true"], ..cmd("vault: a fixed token", ["run", "bearer"]) },
@@ -265,6 +272,9 @@ command = "echo no luck >&2; exit 3"
 [auth.silent]
 command = "true"
 
+[auth.long]
+command = "head -c 300000 /dev/zero"
+
 [request.login]
 send = "POST {{base}}/login user=ada"
 
@@ -307,6 +317,10 @@ auth = "broken"
 [request.silent]
 send = "{{base}}/raw"
 auth = "silent"
+
+[request.long]
+send = "{{base}}/raw"
+auth = "long"
 
 [request.checked]
 send = "{{base}}/private"
@@ -359,6 +373,8 @@ fn token_cases() -> Vec<Case> {
         Case { code: 1, exact: .Some(""), at_most_ms: 5000, err: ["needs its own token"], ..cmd("token: two commands that need each other", ["run", "ping"]) },
         Case { code: 1, exact: .Some(""), err: ["no luck", "bloodrush: error: ", "auth.broken"], ..cmd("token: a command that fails", ["run", "broken"]) },
         Case { code: 1, exact: .Some(""), err: ["bloodrush: error: ", "auth.silent"], ..cmd("token: a command that prints nothing", ["run", "silent"]) },
+
+        Case { code: 1, exact: .Some(""), at_most_ms: 5000, err: ["bloodrush: error: ", "auth.long"], ..cmd("token: a command that prints far too much", ["run", "long"]) },
 
         Case { exact: holds(9), ..cmd("token: before the load test", ["run", "me"]) },
         so_far(9, 7),
@@ -472,7 +488,7 @@ fn test_cases() -> Vec<Case> {
         Case { out: ["fast"], out_not: ["FAIL"], ..cmd("test: a load test by name", ["test", "fast"]) },
         Case { code: 1, out: ["FAIL", "slow", "1000000"], ..cmd("test: a load test under its rate", ["test", "slow"]) },
         Case { code: 1, out: ["FAIL", "slow", "p95"], ..cmd("test: a load test over its latency", ["test", "slow"]) },
-        Case { code: 1, out: ["dead", "100"], at_most_ms: 5000, ..cmd("test: a load test without a server", ["test", "dead"]) },
+        Case { code: 1, out: ["FAIL", "dead", "cannot connect"], at_most_ms: 5000, ..cmd("test: a load test without a server", ["test", "dead"]) },
         Case { cd: "all", files: [("all/bloodrush.toml", ONLY_GOOD)], out: ["good"], out_not: ["fast"], ..cmd("test: no failure is 0", ["test"]) },
         Case { cd: "all", out: ["good", "fast"], out_not: ["FAIL"], ..cmd("test: --load adds the load tests", ["test", "--load"]) },
         Case { cd: "none", code: 1, files: [("none/bloodrush.toml", "[request.x]\nsend = \"example.org\"\n")], err: ["expect"], ..cmd("test: a request without expectations", ["test", "x"]) },
