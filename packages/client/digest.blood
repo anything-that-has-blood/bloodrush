@@ -1,0 +1,141 @@
+/// HTTP Digest authentication, RFC 7616.
+namespace rush.client
+
+@derive(Copy, Eq)
+priv enum Hash { Md5, Sha256 }
+
+/// One `Digest` challenge of a WWW-Authenticate header.
+priv struct Challenge {
+    hash: Hash,
+    /// The algorithm as the server wrote it, or empty.
+    algorithm: str,
+    /// Whether the algorithm is one of the `-sess` ones.
+    sess: bool,
+    realm: str,
+    nonce: str,
+    opaque: Option<str>,
+    /// Whether `qop=auth` is used; without it, the older form of RFC 2069.
+    qop: bool,
+}
+
+/// The value of the Authorization header that answers the 401 in `head`, or `.None` when it has no
+/// Digest challenge that can be answered: MD5 and SHA-256, with their `-sess` forms, and qop `auth`.
+/// Of several challenges the strongest is taken.
+pub fn digest_header(request: rush.core.Request, head: rush.core.Head, user: str, password: str) -> Option<str>
+    needs { std.sys.Random } fails { rush.core.NetError }
+{
+    let best: Option<Challenge> = .None
+    for h in head.headers {
+        if !h.name.eq_ignore_ascii_case("www-authenticate") { continue }
+        for c in move challenges(h.value) {
+            let better = match best { .None => true, .Some(b) => b.hash is .Md5 && c.hash is .Sha256 }
+            if better { best = .Some(c) }
+        }
+    }
+    let .Some(c) = best else { return .None }
+    let random = std.sys.Random.bytes(16) catch { _ => fail .Protocol { detail: "the system gives no random numbers" } }
+    .Some(answer(c, request.method, request.url.target, user, password, std.enc.hex_str(random)))
+}
+
+/// The header for the first use of the server's nonce, so the count is always 1.
+priv fn answer(c: Challenge, method: str, uri: str, user: str, password: str, cnonce: str) -> str {
+    let secret = digest(c.hash, "$user:${c.realm}:$password")
+    if c.sess { secret = digest(c.hash, "$secret:${c.nonce}:$cnonce") }
+    let asked = digest(c.hash, "$method:$uri")
+    let response = digest(c.hash, if c.qop { "$secret:${c.nonce}:00000001:$cnonce:auth:$asked" } else { "$secret:${c.nonce}:$asked" })
+    let out = "Digest username=${quoted(user)}, realm=${quoted(c.realm)}, nonce=${quoted(c.nonce)}, uri=${quoted(uri)}"
+    if !c.algorithm.is_empty() { out.push(", algorithm=${c.algorithm}") }
+    out.push(", response=\"$response\"")
+    if c.opaque is .Some(o) { out.push(", opaque=${quoted(o)}") }
+    if c.qop { out.push(", qop=auth, nc=00000001") }
+    if c.qop || c.sess { out.push(", cnonce=\"$cnonce\"") }
+    out
+}
+
+priv fn digest(hash: Hash, text: str) -> str {
+    match hash {
+        .Md5 => std.enc.hex_str(std.crypto.md5(text)),
+        .Sha256 => std.enc.hex_str(std.crypto.sha256(text)),
+    }
+}
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The Digest challenges of one header value that can be answered. The value is a list of challenges
+/// whose parameters are separated by commas too: a name without `=` begins the next challenge.
+priv fn challenges(value: str) -> Vec<Challenge> {
+    let out: Vec<Challenge> = []
+    let bytes: [u8] = value
+    let at: u64 = 0
+    let digest_here = false
+    let params: Vec<rush.core.Header> = []
+    while true {
+        while at < bytes.len && (bytes[at] == ' ' || bytes[at] == '\t' || bytes[at] == ',') { at += 1 }
+        if at >= bytes.len { break }
+        let start = at
+        while at < bytes.len && is_token_byte(bytes[at]) { at += 1 }
+        if at == start {
+            // Something else, such as the padding of a token68.
+            at += 1
+            continue
+        }
+        let name = text_of(bytes[start..at])
+        let next = at
+        while next < bytes.len && (bytes[next] == ' ' || bytes[next] == '\t') { next += 1 }
+        if next < bytes.len && bytes[next] == '=' {
+            at = next + 1
+            while at < bytes.len && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+            params.push(rush.core.Header { name, value: param_value(bytes, mut at) })
+        } else {
+            if digest_here && challenge(params) is .Some(c) { out.push(c) }
+            digest_here = name.eq_ignore_ascii_case("digest")
+            params.clear()
+        }
+    }
+    if digest_here && challenge(params) is .Some(c) { out.push(c) }
+    out
+}
+
+/// A token or a quoted string at `at`.
+priv fn param_value(bytes: [u8], mut at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if at < bytes.len && bytes[at] == '"' {
+        at += 1
+        while at < bytes.len && bytes[at] != '"' {
+            if bytes[at] == '\\' && at + 1 < bytes.len { at += 1 }
+            out.push_byte(bytes[at])
+            at += 1
+        }
+        if at < bytes.len { at += 1 }
+    } else {
+        while at < bytes.len && bytes[at] != ',' && bytes[at] != ' ' && bytes[at] != '\t' {
+            out.push_byte(bytes[at])
+            at += 1
+        }
+    }
+    text_of(out.view_of())
+}
+
+priv fn challenge(params: Vec<rush.core.Header>) -> Option<Challenge> {
+    let .Some(realm) = rush.core.header(params, "realm") else { return .None }
+    let .Some(nonce) = rush.core.header(params, "nonce") else { return .None }
+    let algorithm = rush.core.header(params, "algorithm") ?? ""
+    let (hash, sess): (Hash, bool) = match std.text.ascii_lower_str(algorithm) {
+        "" | "md5" => (.Md5, false),
+        "md5-sess" => (.Md5, true),
+        "sha-256" => (.Sha256, false),
+        "sha-256-sess" => (.Sha256, true),
+        _ => return .None
+    }
+    let qop = match rush.core.header(params, "qop") {
+        .None => false,
+        .Some(list) => {
+            let auth = false
+            for part in list.split(",") { if part.trim().eq_ignore_ascii_case("auth") { auth = true } }
+            // auth-int alone covers the body, which is not supported.
+            if !auth { return .None }
+            true
+        }
+    }
+    .Some(Challenge { hash, algorithm, sess, realm, nonce, opaque: rush.core.header(params, "opaque"), qop })
+}

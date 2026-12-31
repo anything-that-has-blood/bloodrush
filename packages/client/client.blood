@@ -1,1 +1,162 @@
+/// The client: one request, one response, over a connection of its own.
+///
+/// `send` returns the whole response. `Exchange` hands the body out as it arrives, for downloads and
+/// event streams.
 namespace rush.client
+
+/// Sends `request` and reads the whole response. Redirects are not followed; `redirect` makes the
+/// next request.
+pub fn send(request: rush.core.Request, transport: rush.core.Transport) -> rush.core.Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    fails { rush.core.NetError }
+{
+    let e = Exchange.open(request, transport)?
+    errdefer e.close()
+    let body = std.bytes.Bytes.new()
+    while e.read(mut body)? > 0 { }
+    let timing = e.timing()
+    let head = e.finish()
+    rush.core.Response { head, body: body.into_vec(), timing }
+}
+
+/// A response whose body is still arriving. It holds a socket: `close` it, or `finish` it.
+pub struct Exchange {
+    priv link: Link,
+    priv body: Body,
+    priv h2: Option<Stream2>,
+    priv head: rush.core.Head,
+    priv timing: rush.core.Timing,
+    priv started: u64,
+    priv until: Until,
+    priv received: u64 = 0,
+}
+
+/// Connects, sends `request` and reads the response head. The limits of `transport` count from here;
+/// `timeout` also covers the body. The name lookup of the system cannot be interrupted, so a slow one
+/// is noticed when it returns.
+pub fn Exchange.open(request: rush.core.Request, transport: rush.core.Transport) -> Exchange
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    fails { rush.core.NetError }
+{
+    check_request(request)?
+    let started = std.sys.Clock.now()
+    let until = until_new(started, transport.timeout, .Send)
+    let Dialed { link, timing, http2, form, proxy_auth } = dial(request, transport, started, until)?
+    errdefer link_close(move link)
+    let asked = std.sys.Clock.now()
+    if http2 {
+        let (stream, head) = stream2_open(mut link, request, until)?
+        timing.first_byte = std.sys.Clock.now() - asked
+        let body: Body = if stream2_ended(stream) { .Done } else { .UntilClose }
+        return Exchange { link, body, h2: .Some(stream), head, timing, started, until: until_during(until, .Body) }
+    }
+    let first = std.bytes.Bytes.new()
+    push_head(request, form, mut first)
+    if proxy_auth is .Some(value) {
+        // Behind the last field, in front of the empty line.
+        first.truncate(first.len() - 2)
+        push_field("Proxy-Authorization", value, mut first)
+        first.push_str("\r\n")
+    }
+    let early = write_request(mut link, request, mut first, until)?
+    let head = match move early {
+        .Some(head) => head
+        .None => match link_read_head(mut link, until_during(until, .Response))? {
+            .Some(head) => head
+            .None => fail .Closed
+        }
+    }
+    timing.first_byte = std.sys.Clock.now() - asked
+    let body = framing(head, request.method)?
+    if body is .Done { timing.total = std.sys.Clock.now() - started }
+    Exchange { link, body, h2: .None, head, timing, started, until: until_during(until, .Body) }
+}
+
+/// Sends the request, body by the piece. Returns the response head when the server answers before it
+/// has read everything. A success, such as an echo, lets the sending go on, and what arrives
+/// meanwhile waits in memory; any other answer ends it.
+priv fn write_request(mut l: Link, request: rush.core.Request, mut first: std.bytes.Bytes, until: Until) -> Option<rush.core.Head>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let start = std.bytes.Bytes.new()
+    let end = std.bytes.Bytes.new()
+    push_body_start(request, mut start)
+    push_body_end(request, mut end)
+    let size = request.body.len()
+    let body: [u8] = request.body
+    // Small requests leave in one segment.
+    let at = std.num.min(size, READ_SIZE)
+    first.push_bytes(start.view_of())
+    first.push_bytes(body[0..at])
+    if at == size { first.push_bytes(end.view_of()) }
+    link_queue(mut l, first.view_of())?
+    let searched: u64 = 0
+    let early: Option<rush.core.Head> = .None
+    loop {
+        if !link_flush(mut l) {
+            if link_receive(mut l)? is .Bytes && early is .None {
+                early = link_take_head(mut l, mut searched)?
+                if early is .Some(head) && head.status >= 300 { return early }
+            }
+            if !(l.ending is .Open) { return early }
+            link_wait(mut l, true, until)?
+            continue
+        }
+        if at == size || !(l.ending is .Open) { return early }
+        let _ = until_left(until)?
+        let next = std.num.min(size, at + READ_SIZE)
+        link_queue(mut l, body[at..next])?
+        at = next
+        if at == size { link_queue(mut l, end.view_of())? }
+    }
+}
+
+pub fn Exchange.head(e: Exchange) -> view rush.core.Head from { e } { e.head }
+
+/// `total` is set once the body is complete. `first_byte` counts from the start of sending to the
+/// response head.
+pub fn Exchange.timing(e: Exchange) -> rush.core.Timing { e.timing }
+
+/// Appends the next bytes of the body to `into`, waiting until there are some. Returns how many, and
+/// 0 at the end of the body. A body that ends too early is an error.
+pub fn Exchange.read(mut e: Exchange, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    if e.body is .Done { return 0 }
+    let before = into.len()
+    loop {
+        let taken: Option<Stream2> = std.mem.replace(mut e.h2, .None)
+        if move taken is .Some(stream) {
+            let result = try stream2_take(mut stream, mut e.link, mut into)
+            if stream2_ended(stream) { e.body = .Done }
+            e.h2 = .Some(stream)
+            result?
+        } else {
+            take_body(mut e.link.inbox, mut e.body, mut into)?
+        }
+        if e.body is .Done { e.timing.total = std.sys.Clock.now() - e.started }
+        let n = into.len() - before
+        e.received += n
+        if n > 0 || e.body is .Done { return n }
+        if !link_pull(mut e.link, e.until)? {
+            if e.body is .UntilClose && e.h2 is .None && e.link.ending is .Clean {
+                e.body = .Done
+                e.timing.total = std.sys.Clock.now() - e.started
+                return 0
+            }
+            fail .Protocol { detail: "the connection ended before the body was complete, after ${e.received} bytes" }
+        }
+    }
+}
+
+/// Ends the connection, whether or not the body is complete.
+pub fn Exchange.close(move e: Exchange) needs { std.sys.Net, std.sys.Poll } {
+    let _ = e.finish()
+}
+
+/// `close`, keeping the head.
+pub fn Exchange.finish(move e: Exchange) -> rush.core.Head needs { std.sys.Net, std.sys.Poll } {
+    let Exchange { link, head, .. } = move e
+    link_close(move link)
+    head
+}

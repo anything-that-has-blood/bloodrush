@@ -1,0 +1,310 @@
+/// A connected socket that reads and writes plain bytes, with or without TLS under them.
+namespace rush.client
+
+/// When to give up, on the clock of `std.sys.Clock.now`; 0 is never. `phase` is what was going on.
+@derive(Copy)
+priv struct Until { at: u64, phase: Phase }
+
+@derive(Copy, Eq)
+priv enum Phase { Connect, Proxy, Tls, Send, Response, Body }
+
+priv fn phase_text(p: Phase) -> str {
+    match p {
+        .Connect => "connecting",
+        .Proxy => "waiting for the proxy",
+        .Tls => "the TLS handshake",
+        .Send => "sending the request",
+        .Response => "waiting for the response",
+        .Body => "receiving the body",
+    }
+}
+
+priv fn until_new(now: u64, limit: u64, phase: Phase) -> Until {
+    Until { at: if limit == 0 { 0 } else { now.saturating_add(limit) }, phase }
+}
+
+priv fn until_sooner(a: Until, b: Until) -> Until {
+    if a.at == 0 || (b.at != 0 && b.at < a.at) { Until { at: b.at, phase: a.phase } } else { a }
+}
+
+priv fn until_during(u: Until, phase: Phase) -> Until { Until { at: u.at, phase } }
+
+/// What is left in nanoseconds, or `.None` without a limit.
+priv fn until_left(u: Until) -> Option<u64> needs { std.sys.Clock } fails { rush.core.NetError } {
+    if u.at == 0 { return .None }
+    let now = std.sys.Clock.now()
+    if now >= u.at { fail .Timeout { phase: phase_text(u.phase) } }
+    .Some(u.at - now)
+}
+
+/// How the peer ended the connection. `Cut` is an end without TLS's close_notify, or a reset.
+@derive(Copy, Eq)
+priv enum Ending { Open, Clean, Cut }
+
+priv struct Link {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    /// Whether the poller also waits for room to write.
+    writes: bool = false,
+    session: Option<tls.Session> = .None,
+    /// Ciphertext that is not a whole record yet.
+    sealed: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes for the socket, sent up to `sent`.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    /// Plain bytes that nobody has read yet.
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ending: Ending = .Open,
+}
+
+priv const READ_SIZE: u64 = 65_536
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Takes over `fd`, which must not block.
+priv fn link_new(move fd: std.os.Fd) -> Link needs { std.sys.Net, std.sys.Poll } fails { rush.core.NetError } {
+    let opened: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register_fd(mut p, fd.borrow(), TOKEN, std.sys.Interest.of(.Readable))?
+        .Some(p)
+    } catch { std.sys.IoError { .. } => .None }
+    match move opened {
+        .Some(poller) => Link { fd, poller }
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Protocol { detail: "the system gives no event queue for the socket" }
+        }
+    }
+}
+
+priv fn link_close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, poller, session, out, sent, ending, .. } = move l
+    if move session is .Some(s) {
+        // Told on a best-effort basis: the exchange is over either way.
+        s.close_notify(mut out)
+        if !(ending is .Cut) { let _ = std.sys.Net.send_from(fd, out, sent) ?? 0 }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until the socket can be read, or written when `write` is set, or `until`.
+priv fn link_wait(mut l: Link, write: bool, until: Until) needs { std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    let left = until_left(until)?
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        if write != l.writes {
+            let interest = std.sys.Interest.of(.Readable)
+            std.sys.Poll.modify_fd(mut l.poller, l.fd.borrow(), TOKEN, if write { interest.with(.Writable) } else { interest })?
+            l.writes = write
+        }
+        let _ = std.sys.Poll.wait(mut l.poller, mut events, left)?
+    } catch { e => fail wait_failed(e) }
+}
+
+/// Queues plain bytes, sealing them when the link has TLS.
+priv fn link_queue(mut l: Link, bytes: [u8]) fails { rush.core.NetError } {
+    if bytes.len == 0 { return }
+    // A pattern cannot change what it looks at, so the session leaves its place for the moment.
+    let taken: Option<tls.Session> = move l.session
+    match move taken {
+        .None => {
+            l.session = .None
+            l.out.push_bytes(bytes)
+        }
+        .Some(session) => {
+            l.out.reserve(tls.sealed_len(bytes.len))
+            let sealed = session.seal(bytes, mut l.out)
+            l.session = .Some(session)
+            if sealed is .Err(e) { fail tls_error(e, "") }
+        }
+    }
+}
+
+/// Sends what the socket takes now. True once nothing is left. A connection that the peer has
+/// closed is marked `Cut`, so that a response it sent before can still be read.
+priv fn link_flush(mut l: Link) -> bool needs { std.sys.Net } {
+    while l.sent < l.out.len() {
+        let n = std.sys.Net.send_from(l.fd, l.out, l.sent) catch {
+            e => {
+                if is_idle(e.kind) { return false }
+                0
+            }
+        }
+        if n == 0 {
+            l.ending = .Cut
+            l.out.clear()
+            l.sent = 0
+            return true
+        }
+        l.sent += n
+    }
+    l.out.clear()
+    l.sent = 0
+    true
+}
+
+priv fn is_idle(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Got { Bytes, Nothing, End }
+
+/// Reads once, without waiting, and appends what comes out to `inbox`.
+priv fn link_receive(mut l: Link) -> Got needs { std.sys.Net } fails { rush.core.NetError } {
+    if l.ending is .Clean { return .End }
+    let n: Option<u64> = try {
+        .Some(if l.session is .None {
+            std.sys.Net.recv_upto(l.fd, mut l.inbox, READ_SIZE)?
+        } else {
+            std.sys.Net.recv_upto(l.fd, mut l.sealed, READ_SIZE)?
+        })
+    } catch {
+        e => {
+            if is_idle(e.kind) { return .Nothing }
+            .None
+        }
+    }
+    match n {
+        .None => {
+            l.ending = .Cut
+            .End
+        }
+        .Some(0) => {
+            l.ending = if l.session is .None { .Clean } else { .Cut }
+            .End
+        }
+        .Some(_) => if l.session is .None { .Bytes } else { link_unseal(mut l)? }
+    }
+}
+
+/// Opens the whole records in `sealed`.
+priv fn link_unseal(mut l: Link) -> Got fails { rush.core.NetError } {
+    let taken: Option<tls.Session> = move l.session
+    let .Some(session) = move taken else {
+        l.session = .None
+        return .Nothing
+    }
+    let before = l.inbox.len()
+    let result = open_records(mut session, mut l.sealed, mut l.inbox, mut l.out)
+    l.session = .Some(session)
+    match result {
+        .Ok(closed) => if closed { l.ending = .Clean },
+        .Err(e) => fail tls_error(e, ""),
+    }
+    if l.inbox.len() > before { .Bytes } else if l.ending is .Clean { .End } else { .Nothing }
+}
+
+/// True when the peer has sent its close_notify.
+priv fn open_records(mut session: tls.Session, mut sealed: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Result<bool, tls.Error> {
+    try {
+        loop {
+            match session.open(mut sealed, mut plain, mut out)? {
+                .NeedMore => break .Ok(false),
+                .PeerClosed => break .Ok(true),
+                .Data | .Handled => (),
+            }
+        }
+    } catch { e => .Err(e) }
+}
+
+/// Waits for more bytes in `inbox`, sending what is queued meanwhile. False when the peer has ended
+/// the connection; `ending` says how.
+priv fn link_pull(mut l: Link, until: Until) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    loop {
+        let sent = link_flush(mut l)
+        match link_receive(mut l)? {
+            .Bytes => {
+                // A peer that never stops sending must not outrun the limit.
+                let _ = until_left(until)?
+                return true
+            }
+            .End => return false,
+            .Nothing => link_wait(mut l, !sent, until)?,
+        }
+    }
+}
+
+/// Waits until everything queued is sent, and fails when the peer closes before.
+priv fn link_push(mut l: Link, until: Until) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    while !link_flush(mut l) { link_wait(mut l, true, until)? }
+    if l.ending is .Cut { fail .Closed }
+}
+
+/// Runs the TLS handshake over the link. Returns the protocol chosen by ALPN.
+priv fn link_secure(mut l: Link, move config: tls.ClientConfig, host: str, until: Until) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { rush.core.NetError }
+{
+    let random = std.sys.Random.bytes(32) catch { _ => fail .Tls { detail: "the system gives no random numbers" } }
+    let seed: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { seed[i] = random[i] }
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall())) {
+        let step = try hs.step(mut l.sealed, mut l.out)
+        match move step {
+            .Err(e) => {
+                // The alert for the server, when it still listens.
+                let _ = link_flush(mut l)
+                fail tls_error(e, host)
+            }
+            .Ok(.Established { session, peer }) => {
+                let before = move l.session
+                l.session = .Some(session)
+                if move before is .Some(old) { old.abort() }
+                link_push(mut l, until)?
+                let _ = link_unseal(mut l)?
+                break peer.alpn
+            }
+            .Ok(.NeedMore { hs: waiting }) => {
+                let more = try link_pull_sealed(mut l, until)
+                if !(more is .Ok(true)) {
+                    let _ = waiting.abort()
+                    let _ = more?
+                    fail .Tls { detail: "the server closed the connection during the TLS handshake; it may not support TLS 1.3" }
+                }
+                continue(waiting)
+            }
+        }
+    }
+}
+
+/// `pull` before there is a session: the bytes go to `sealed`.
+priv fn link_pull_sealed(mut l: Link, until: Until) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    let more = link_pull(mut l, until)?
+    l.sealed.push_bytes(l.inbox.view_of())
+    l.inbox.clear()
+    more
+}
+
+priv const ALERT_PROTOCOL_VERSION: u8 = 70
+priv const ALERT_HANDSHAKE_FAILURE: u8 = 40
+
+/// `host` is only used during the handshake.
+priv fn tls_error(e: tls.Error, host: str) -> rush.core.NetError {
+    match e {
+        .Protocol { rule: .VersionDowngrade, .. } => .TlsVersion { host: host.clone() },
+        .Alert { code, .. } if code == ALERT_PROTOCOL_VERSION => .TlsVersion { host: host.clone() },
+        .Alert { code, .. } if code == ALERT_HANDSHAKE_FAILURE => .Tls { detail: "the server refused the TLS handshake; it may not support TLS 1.3" },
+        .Alert { code, .. } => .Tls { detail: "the server ended TLS with alert $code" },
+        .Cert { fault, .. } => .Tls { detail: cert_text(fault) },
+        .Protocol { rule, .. } => .Tls { detail: "the server broke a rule of TLS 1.3 ($rule)" },
+        .Truncated { .. } => .Tls { detail: "the TLS connection ended early" },
+        .Io { fault } => .Tls { detail: "the TLS connection failed: ${fault.kind.message()}" },
+        .Disabled => .Tls { detail: "TLS is not available" },
+    }
+}
+
+priv fn cert_text(fault: tls.CertError) -> str {
+    match fault {
+        .Expired => "the certificate of the server has expired",
+        .NotYetValid => "the certificate of the server is not valid yet",
+        .NameMismatch => "the certificate of the server is for another host",
+        .UnknownIssuer => "the certificate of the server is not signed by a trusted authority",
+        .CaAsLeaf => "the server uses the certificate of an authority as its own, which Blood's TLS does not accept; a self-signed certificate needs CA:FALSE",
+        _ => "the certificate of the server is not valid ($fault)",
+    }
+}
