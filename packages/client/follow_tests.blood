@@ -1,0 +1,154 @@
+/// Redirects, digest authentication and content decoding.
+namespace rush.client
+
+priv fn f_from(method: str, scheme: rush.core.Scheme, port: u16) -> rush.core.Request {
+    rush.core.Request {
+        method: method.clone(),
+        url: rush.core.Url { scheme, host: "a.example", port, target: "/dir/page?q=1" },
+        headers: [w_field("Host", "a.example"), w_field("Authorization", "secret"), w_field("Cookie", "c=1"), w_field("Content-Type", "text/plain"), w_field("Content-Length", "2"), w_field("X-A", "1")],
+        body: std.bytes.of_str("hi"),
+    }
+}
+
+priv fn f_head(status: u16, fields: Vec<rush.core.Header>) -> rush.core.Head {
+    rush.core.Head { version: .Http11, status, reason: "", headers: fields.clone() }
+}
+
+priv fn f_go(method: str, status: u16, location: str) -> str {
+    match redirect(f_from(method, .Https, 443), f_head(status, [w_field("Location", location)])) {
+        .None => "none",
+        .Some(r) => {
+            let names = std.text.join([h.name.clone() for h in r.headers], ",")
+            "${r.method} ${r.url.scheme} ${r.url.host} ${r.url.port} ${r.url.target} $names ${r.body.len()}"
+        }
+    }
+}
+
+test "a redirect changes the method as browsers do" {
+    let kept = "Host,Authorization,Cookie,Content-Type,Content-Length,X-A 2"
+    let get = "Host,Authorization,Cookie,X-A 0"
+    assert f_go("POST", 301, "/n") == "GET Scheme.Https a.example 443 /n $get"
+    assert f_go("POST", 302, "/n") == "GET Scheme.Https a.example 443 /n $get"
+    assert f_go("PUT", 302, "/n") == "PUT Scheme.Https a.example 443 /n $kept"
+    assert f_go("PUT", 303, "/n") == "GET Scheme.Https a.example 443 /n $get"
+    assert f_go("HEAD", 303, "/n") == "HEAD Scheme.Https a.example 443 /n $kept"
+    assert f_go("POST", 307, "/n") == "POST Scheme.Https a.example 443 /n $kept"
+    assert f_go("POST", 308, "/n") == "POST Scheme.Https a.example 443 /n $kept"
+    assert f_go("GET", 200, "/n") == "none"
+    assert f_go("GET", 304, "/n") == "none"
+}
+
+test "another origin gets no credentials" {
+    for to in ["https://b.example/x", "https://a.example:444/x", "//b.example/x", "https://a.example.b.example/x"] {
+        let went = f_go("GET", 307, to)
+        assert !went.contains("Authorization") && !went.contains("Cookie") && went.contains("Host,")
+    }
+    assert f_go("GET", 307, "https://A.EXAMPLE:443/x").contains("Authorization,Cookie")
+    let r = redirect(f_from("GET", .Https, 443), f_head(302, [w_field("location", "https://b.example:8443/x")]))
+    assert r is .Some(next) && rush.core.header(next.headers, "host") == Option.Some("b.example:8443")
+    // http to https is another origin as well.
+    let up = redirect(f_from("GET", .Http, 80), f_head(302, [w_field("location", "https://a.example/")]))
+    assert up is .Some(next) && next.url.port == 443 && rush.core.header(next.headers, "authorization") is .None
+}
+
+test "https never goes on as http" {
+    assert f_go("GET", 302, "http://a.example/x") == "none"
+    assert f_go("GET", 302, "HTTP://b.example/x") == "none"
+}
+
+test "locations of all kinds" {
+    assert f_go("GET", 302, "other#top").contains(" /dir/other ")
+    assert f_go("GET", 302, "../up?x=y").contains(" /up?x=y ")
+    assert f_go("GET", 302, "?z").contains(" /dir/page?z ")
+    assert f_go("GET", 302, "/a b/\u{fc}").contains(" /a%20b/%C3%BC ")
+    assert f_go("GET", 302, "/a\r\nX: 1").contains(" /a%0D%0AX:%201 ")
+    assert f_go("GET", 302, "https://user:pass@b.example").contains(" b.example 443 / ")
+    assert f_go("GET", 302, "https://[::1]:9/x").contains(" ::1 9 /x ")
+    assert f_go("GET", 302, "https://b\u{fc}cher.example/").contains(" xn--bcher-kva.example ")
+    for bad in ["javascript:alert(1)", "ftp://a/", "https://", "https://a:99999/", "https://a:0/"] { assert f_go("GET", 302, bad) == "none" }
+    assert redirect(f_from("GET", .Https, 443), f_head(302, [])) is .None
+}
+
+// RFC 7616 section 3.9.1.
+priv const RFC_CNONCE: str = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"
+
+test "the digests of RFC 7616" {
+    let value = "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\", Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=MD5, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"x\""
+    let all = challenges(value)
+    assert all.len() == 2
+    let sha = answer(all[0], "GET", "/dir/index.html", "Mufasa", "Circle of Life", RFC_CNONCE)
+    assert sha.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"")
+    assert sha.contains("algorithm=SHA-256") && sha.contains("qop=auth, nc=00000001") && sha.contains("opaque=\"FQhe")
+    let md5 = answer(all[1], "GET", "/dir/index.html", "Mufasa", "Circle of Life", RFC_CNONCE)
+    assert md5.contains("response=\"8ca523f5e9506fed4657c9700eebdbec\"")
+}
+
+test "a digest without qop is the one of RFC 2069" {
+    let all = challenges("Basic realm=\"x\", Digest realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\"")
+    assert all.len() == 1
+    // MD5(HA1:nonce:HA2) for the user, password and URI of RFC 2617.
+    let text = answer(all[0], "GET", "/dir/index.html", "Mufasa", "Circle Of Life", "c")
+    assert text.contains("response=\"670fd8c2df070c60b045671b8b24ff02\"") && !text.contains("cnonce") && !text.contains("algorithm")
+}
+
+test "challenges that cannot be answered" {
+    for v in ["", "Basic realm=\"x\"", "Digest", "Digest realm=\"x\"", "Digest realm=x, nonce=y, algorithm=SHA-512-256", "Digest realm=x, nonce=y, qop=auth-int", "Negotiate YII==, Digest realm=\"open", "Digest nonce=\"a\\"] {
+        assert challenges(v).is_empty()
+    }
+    assert challenges("Digest realm=\"a\\\"b\", nonce = n").len() == 1
+    provide { std.sys.Host } {
+        let hs: Vec<rush.core.Header> = [w_field("WWW-Authenticate", "Digest realm=r, nonce=n, qop=auth"), w_field("WWW-Authenticate", "Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256")]
+        let got = digest_header(f_from("GET", .Http, 80), f_head(401, hs), "u\"x", "p")?
+        assert got is .Some(v) && v.contains("algorithm=SHA-256") && v.contains("username=\"u\\\"x\"") && v.contains("uri=\"/dir/page?q=1\"")
+        assert digest_header(f_from("GET", .Http, 80), f_head(401, []), "u", "p")? is .None
+    }
+}
+
+priv fn f_coded(coding: str, body: [u8], max: u64) -> str {
+    match try decode_body(f_head(200, [w_field("Content-Encoding", coding)]), body, max) {
+        .Ok(b) => t_text(b),
+        .Err(.Protocol { detail }) => "error: $detail",
+        .Err(_) => "other",
+    }
+}
+
+test "every content coding is undone" {
+    let text = "hello hello hello hello \u{1F600}".repeat(50)
+    let br = brotli.compress_with(text, brotli.EncodeOptions {})?
+    assert f_coded("gzip", std.compress.gzip.compress(text), 1 << 20) == text
+    assert f_coded("X-GZip", std.compress.gzip.compress(text), 1 << 20) == text
+    assert f_coded("deflate", std.compress.deflate.deflate_zlib(text), 1 << 20) == text
+    let zlib = std.compress.deflate.deflate_zlib(text)
+    assert f_coded("deflate", zlib[2..zlib.len() - 4], 1 << 20) == text
+    assert f_coded("br", br, 1 << 20) == text
+    assert f_coded("zstd", std.compress.zstd.compress(text), 1 << 20) == text
+    assert f_coded("identity", text, 1 << 20) == text
+    assert f_coded("br, gzip", std.compress.gzip.compress(br), 1 << 20) == text
+}
+
+test "damaged, cut and too large bodies are errors" {
+    let text = "a".repeat(100_000)
+    let br = brotli.compress_with(text, brotli.EncodeOptions {})?
+    for (name, body) in [("gzip", std.compress.gzip.compress(text)), ("deflate", std.compress.deflate.deflate_zlib(text)), ("br", br.clone()), ("zstd", std.compress.zstd.compress(text))] {
+        assert f_coded(name, body, 99_999).contains("larger than 99999 bytes")
+        assert f_coded(name, body, 100_000) == text
+        assert f_coded(name, body[0..body.len() - 1], 1 << 20).contains("damaged or cut off")
+        assert f_coded(name, "this is not compressed", 1 << 20).starts_with("error")
+        assert f_coded(name, "", 1 << 20) == ""
+    }
+    assert f_coded("compress", "x", 10).contains("not supported")
+    assert f_coded("gzip,gzip,gzip,gzip,gzip", "x", 10).contains("more than")
+    assert f_coded("identity", "12345678901", 10).contains("larger")
+}
+
+test "a coded body can come byte by byte" {
+    let text = "streaming ".repeat(500)
+    for (name, body) in [("gzip", std.compress.gzip.compress(text)), ("zstd", std.compress.zstd.compress(text)), ("deflate", std.compress.deflate.deflate_zlib(text))] {
+        let d = Decoder.new(f_head(200, [w_field("Content-Encoding", name)]), 1 << 20)?
+        assert !d.is_plain()
+        let out = std.bytes.Bytes.new()
+        for i in 0..body.len() { d.push(body[i..i + 1], mut out)? }
+        d.finish(mut out)?
+        assert t_text(out.view_of()) == text
+    }
+}
