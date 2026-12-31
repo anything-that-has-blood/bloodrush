@@ -1,0 +1,364 @@
+/// `fixture CA_FILE` listens on four free ports of 127.0.0.1, prints them as one line, and stops when its input closes.
+///   http   every path of routes.blood, also for requests with a whole address, as a proxy gets them
+///   other  the same on another port, for what must not follow to another origin
+///   tls    the same over TLS 1.3, with HTTP/2 for who asks for it; CA_FILE gets the certificate to trust
+///   old    a server without TLS 1.3
+namespace fixture
+
+/// How many connections each of the ports can serve at once.
+priv const WORKERS: u64 = 160
+
+@derive(Copy)
+struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0 }
+
+
+@derive(Copy, Eq)
+enum Kind { Plain, Tls, Old }
+
+struct Worker { listener: std.sync.Shared<std.os.Fd>, state: std.sync.Shared<std.sync.Mutex<Counts>>, kind: Kind, identity: Vec<Vec<u8>> }
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    try {
+        let file = std.sys.Env.arg(0) ?? ""
+        let made = identity()?
+        if !file.is_empty() { std.sys.Fs.write(file, made[0].clone())? }
+        let state = std.sync.Shared.new_mutex(Counts {})
+        errdefer state.release_mutex()
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        errdefer { threads.drain_with { move t => std.sys.Thread.join(move t) } }
+        let ports: Vec<u16> = []
+        for kind in [Kind.Plain, Kind.Plain, Kind.Tls, Kind.Old] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 512 })?
+            ports.push(std.sys.Net.local_port(listener) ?? 0)
+            let shared = std.sync.Shared.new(move listener)
+            for _ in 0..(if kind == .Plain { WORKERS } else { 16 }) {
+                let worker = Worker { listener: shared.share(), state: state.share(), kind, identity: made.clone() }
+                let options = std.sys.Thread.Options { stack_bytes: .Some(1024 * 1024) }
+                match move std.sys.Thread.spawn(move worker, options, { move w =>
+                    work(move w)
+                }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move e
+                        release(move arg)
+                        std.sys.Stdio.eprintln("fixture: no thread")
+                        std.sys.Process.exit(1)
+                    }
+                }
+            }
+            std.sync.Shared.release_with(move shared) { move fd => std.sys.Net.close_quiet(move fd) }
+        }
+        std.sys.Stdio.write_out("ready http=${ports[0]} other=${ports[1]} tls=${ports[2]} old=${ports[3]}\n")?
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 { input.clear() }
+        std.sys.Process.exit(0)
+        threads.drain_with { move t => std.sys.Thread.join(move t) }
+        state.release_mutex()
+        0
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("fixture: $path: $kind"); 1 }
+        _ => { std.sys.Stdio.eprintln("fixture: no certificate"); 1 }
+    }
+}
+
+/// The authority, the certificate chain and the key as PEM.
+priv fn identity() -> Vec<Vec<u8>> fails { tls.CertWriteError } {
+    let day = 86_400i64 * 1_000_000_000
+    let from = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000 } // 2026-01-01
+    let validity = tls.CertValidity { not_before: from, not_after: std.time.Timestamp { ns: from.ns + 3650 * day } }
+    let ca_key = [7u8; 32]
+    let key = [9u8; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Bloodrush fixture", key: ca_key, serial: [1u8; 16], validity })?
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca, ca_key, key, [2u8; 16])?
+    [tls.cert_pem(ca), tls.cert_pem(leaf), tls.p256_pkcs8_pem(key)?]
+}
+
+priv fn work(move w: Worker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let Worker { listener, state, kind, identity } = move w
+    if kind == .Tls {
+        provide { tls.Unaudited } { serve_tls(listener, identity) }
+    }
+    while true {
+        let taken = std.sync.Shared.with(listener, { fd => try std.sys.Net.accept(fd) })
+        match move taken {
+            .Ok(fd) => {
+                std.sync.Shared.with_mutex(state, { mut c => c.connections += 1; c.open += 1; c.most_open = std.num.max(c.most_open, c.open) })
+                let _ = match kind {
+                    .Plain | .Tls => try plain(fd, state),
+                    .Old => try old(fd),
+                }
+                std.sys.Net.close_quiet(move fd)
+                std.sync.Shared.with_mutex(state, { mut c => c.open -= 1 })
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+    }
+    release(Worker { listener: move listener, state: move state, kind, identity })
+}
+
+priv fn release(move w: Worker) needs { std.sys.Net } {
+    let Worker { listener, state, .. } = move w
+    std.sync.Shared.release_with(move listener) { move fd => std.sys.Net.close_quiet(move fd) }
+    state.release_mutex()
+}
+
+priv fn serve_tls(listener: std.sync.Shared<std.os.Fd>, identity: [Vec<u8>]) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let opened: Option<tls.Server> = try { tls_server(identity)? }
+    let .Some(server) = move opened else { return }
+    while true {
+        let taken = std.sync.Shared.with(listener, { fd => try std.sys.Net.accept(fd) })
+        if move taken is .Ok(fd) { let _done: Option<()> = try { secure(move fd, server)? } }
+    }
+    tls.Tls.close_server(move server)
+}
+
+priv fn tls_server(identity: [Vec<u8>]) -> tls.Server needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    let own = tls.ServerIdentity.from_pem(identity[1], identity[2], [])?
+    tls.Tls.open_server(tls.ServerConfig { identities: [move own], fallback: .Some(0), alpn: ["h2", "http/1.1"] })?
+}
+
+priv fn secure(move fd: std.os.Fd, server: tls.Server) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { http.FetchError, http.H2Error } {
+    let limit = std.sys.Clock.now() + 60_000_000_000
+    match move http.accept_tls(move fd, server, http.H2Config {}, limit)? {
+        .Http1 { peer } => {
+            let paths = Paths {}
+            http.H1Server.serve(move peer, mut paths, http.Config {})?
+        }
+        .Http2 { peer } => {
+            defer http.H2Socket.close(move peer)
+            while peer.next(limit)? is .Some(event) {
+                if event is .Message { stream, message } {
+                    let s = Seen { method: h2_field(message, ":method"), target: h2_field(message, ":path"), version: "HTTP/2", headers: [], body: message.body.clone(), raw: [] }
+                    for h in message.headers { s.headers.push((lossy(h.name), h.value.clone())) }
+                    let r = answer(s)
+                    let sent = if s.method == "HEAD" { 0 } else { r.body.len() }
+                    let back = http.H2Message.response(r.status, r.body.view_of()[0..sent])
+                    for h in r.headers { back.headers.push(http.H2Field { name: std.bytes.of_str(std.text.ascii_lower_str(h.0)), value: h.1.clone() }) }
+                    peer.respond(stream, move back)?
+                    peer.flush(limit)?
+                }
+            }
+        }
+    }
+}
+
+priv fn h2_field(m: http.H2Message, name: str) -> str {
+    for h in m.headers { if lossy(h.name) == name { return lossy(h.value) } }
+    ""
+}
+
+/// The same answers for HTTP/1.1 over TLS, always with Content-Length.
+struct Paths {}
+
+impl http.Handler for Paths {
+    fn check_head(mut h: Paths, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Paths, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let r = answer(Seen {
+            method: http.method_name(req.head.method), target: http.target(rx, req.head), version: "HTTP/1.${req.head.minor}"
+            headers: fields_of(rx, req.head.headers), body: slice(rx, req.body).to_vec(), raw: []
+        })
+        tx.push_str("HTTP/1.1 ${r.status} ${http.reason(r.status)}\r\n")
+        for h in r.headers { tx.push_str(h.0); tx.push_str(": "); tx.push_bytes(h.1); tx.push_str("\r\n") }
+        tx.push_str("Content-Length: ${r.body.len()}\r\n")
+        if close { tx.push_str("Connection: close\r\n") }
+        tx.push_str("\r\n")
+        if req.head.method != .Head { tx.push_bytes(r.body) }
+    }
+}
+
+priv fn slice(rx: [u8], s: std.bytes.Span) -> [u8] {
+    let from = std.num.min(s.off.to_u64(), rx.len)
+    rx[from..std.num.min(from + s.len.to_u64(), rx.len)]
+}
+
+/// Reads the ClientHello and refuses it as OpenSSL does without TLS 1.3: the alert protocol_version.
+priv fn old(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+    std.sys.Net.send(fd, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])?
+}
+
+/// The paths that need the counters come first.
+priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Reply {
+    let path = s.path()
+    let now = std.sync.Shared.with_mutex(state, { mut c =>
+        if path == "/count/reset" { c = Counts { open: c.open } }
+        c.all += 1
+        if path.starts_with("/load") { c.load += 1 }
+        c
+    })
+    match path {
+        "/count" | "/count/reset" => Reply.new(200, "application/json", std.bytes.of_str("{\"load\":${now.load},\"connections\":${now.connections},\"most_open\":${now.most_open}}")),
+        "/load/mixed" => Reply.new(if now.load % 4 == 0 { 500 } else { 200 }, "text/plain", std.bytes.of_str("ok")),
+        "/load/slow" => {
+            let r = answer(s)
+            r.wait_ms = 100
+            r
+        },
+        _ => answer(s),
+    }
+}
+
+priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let limits = http.ConnLimits { max_head: 64 * 1024, max_headers: 200 }
+    while true {
+        let scan = 0u64
+        let read = loop {
+            match http.next_head(rx, mut scan, limits) {
+                .Whole { head, end } => break Option.Some((head, end)),
+                .More => if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { break Option.None },
+                .Refused { status, .. } => {
+                    std.sys.Net.send(fd, "HTTP/1.1 $status Refused\r\nContent-Length: 8\r\nConnection: close\r\n\r\nrefused\n")?
+                    break Option.None
+                }
+            }
+        }
+        let .Some(got) = read else { return }
+        let (head, end) = got
+        if head.expect_continue { std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")? }
+        let body: Vec<u8> = []
+        let used = end
+        if head.chunked {
+            used = loop {
+                body.clear()
+                if unchunk(rx, end, mut body) is .Some(at) { break at }
+                if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
+            }
+        } else {
+            if head.content_length > 200_000_000 { return }
+            used = end + head.content_length
+            while rx.len() < used { if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return } }
+            body = rx.view_of()[end..used].to_vec()
+        }
+        let seen = Seen {
+            method: method_of(rx), target: http.target(rx, head), version: "HTTP/1.${head.minor}"
+            headers: fields(rx.view_of()[0..end]), body: move body, raw: rx.view_of()[0..used].to_vec()
+        }
+        let rest = rx.view_of()[used..rx.len()].to_vec()
+        rx.clear()
+        rx.push_bytes(rest)
+        if !play(fd, respond(seen, state), seen.method == "HEAD", head.keep_alive)? { return }
+    }
+}
+
+priv fn method_of(rx: [u8]) -> str {
+    let end = 0u64
+    while end < rx.len && rx[end] != 0x20 { end += 1 }
+    lossy(rx[0..end])
+}
+
+/// The header lines as they are, after the request line.
+fn fields(head: [u8]) -> Vec<(str, Vec<u8>)> {
+    let at = 0u64
+    // The request line has no use here.
+    while at < head.len && head[at] != 0x0a { at += 1 }
+    fields_from(head, at + 1)
+}
+
+priv fn fields_of(rx: [u8], lines: std.bytes.Span) -> Vec<(str, Vec<u8>)> { fields_from(slice(rx, lines), 0) }
+
+priv fn fields_from(head: [u8], from: u64) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at = from
+    while at < head.len {
+        let end = at
+        while end < head.len && head[end] != 0x0a { end += 1 }
+        let stop = if end > at && head[end - 1] == 0x0d { end - 1 } else { end }
+        if stop > at {
+            let colon = at
+            while colon < stop && head[colon] != 0x3a { colon += 1 }
+            let start = std.num.min(colon + 1, stop)
+            while start < stop && head[start] == 0x20 { start += 1 }
+            out.push((lossy(head[at..colon]), head[start..stop].to_vec()))
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// Joins the chunks that start at `from`. Gives where the request ends, or None while it is not complete.
+fn unchunk(rx: [u8], from: u64, mut body: Vec<u8>) -> Option<u64> {
+    let at = from
+    while true {
+        let end = at
+        while end + 1 < rx.len && !(rx[end] == 0x0d && rx[end + 1] == 0x0a) { end += 1 }
+        if end + 1 >= rx.len { return .None }
+        let size = 0u64
+        for b in rx[at..end] {
+            let .Some(n) = std.enc.hex_nibble(b) else { break }
+            size = std.num.min(size, 0xffff_ffff) * 16 + n.to_u64()
+        }
+        at = end + 2
+        if size == 0 {
+            // No trailers: the empty line.
+            return if rx.len >= at + 2 { .Some(at + 2) } else { .None }
+        }
+        if rx.len < at + size + 2 { return .None }
+        for b in rx[at..at + size] { body.push(b) }
+        at += size + 2
+    }
+    .None
+}
+
+/// Sends the answer. False ends the connection.
+priv fn play(fd: std.os.Fd, r: Reply, head_only: bool, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if r.style == .Hang {
+        std.sys.Clock.sleep(std.time.seconds(30))
+        return false
+    }
+    if r.wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(r.wait_ms, 60_000).to_i64())) }
+    let out = std.bytes.Bytes.new()
+    let reason = http.reason(r.status)
+    out.push_str("HTTP/1.1 ${r.status} $reason\r\n")
+    for h in r.headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_bytes(h.1)
+        out.push_str("\r\n")
+    }
+    match r.style {
+        .Whole | .Drip { .. } => if r.status != 204 && r.status != 304 { out.push_str("Content-Length: ${r.body.len()}\r\n") },
+        .Chunked { .. } | .CutChunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+        .Cut { missing } => out.push_str("Content-Length: ${r.body.len() + missing}\r\n"),
+        .UntilClose | .Hang => {}
+    }
+    let last = !keep_alive || !(r.style is .Whole | .Chunked { .. } | .Drip { .. })
+    if last { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if head_only { std.sys.Net.send(fd, out)?; return !last }
+    let (size, pause) = match r.style {
+        .Chunked { size, pause_ms } | .Drip { size, pause_ms } => (std.num.max(size, 1), pause_ms),
+        .CutChunked => (4u64, 0u64),
+        .Whole | .Cut { .. } | .UntilClose | .Hang => (std.num.max(r.body.len(), 1), 0u64),
+    }
+    let chunked = r.style is .Chunked { .. } | .CutChunked
+    let at = 0u64
+    while at < r.body.len() {
+        let to = std.num.min(at + size, r.body.len())
+        if chunked { push_size(mut out, to - at) }
+        out.push_bytes(r.body.view_of()[at..to])
+        if chunked { out.push_str("\r\n") }
+        at = to
+        if pause > 0 {
+            std.sys.Net.send(fd, out)?
+            out.clear()
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        }
+    }
+    if r.style is .Chunked { .. } { out.push_str("0\r\n\r\n") }
+    if !out.is_empty() { std.sys.Net.send(fd, out)? }
+    !last
+}
+
+priv fn push_size(mut out: std.bytes.Bytes, n: u64) {
+    let digits: Vec<u8> = []
+    let left = n
+    while left > 0 || digits.is_empty() {
+        digits.push(std.enc.hex_digit_lower(left % 16))
+        left /= 16
+    }
+    for i in 0..digits.len() { out.push_byte(digits[digits.len() - 1 - i]) }
+    out.push_str("\r\n")
+}
