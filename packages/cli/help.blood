@@ -65,7 +65,10 @@ Network:
       --connect-timeout TIME  default 5s
       --verify VALUE          yes, no or the path of a CA bundle
       --insecure              same as --verify=no
-      --proxy PROTOCOL:URL    for example http:http://localhost:3128
+      --proxy PROTOCOL:URL    use a proxy for http, https or all requests, such
+                              as all:socks5://user:password@localhost:1080;
+                              http://, socks5:// or socks5h:// (the proxy looks
+                              up the host name)
       --unix-socket PATH      connect to a Unix socket
       --http2                 use HTTP/2
       --default-scheme SCHEME http (default) or https
