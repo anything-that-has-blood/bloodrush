@@ -1,0 +1,130 @@
+namespace rush.cli
+
+/// The command of curl that sends the same request as `plan`, for a POSIX shell. `plan.curl` must be set.
+pub fn to_curl(plan: rush.core.Send) -> str fails { Usage } {
+    let r = plan.request
+    let t = plan.transport
+    let words: Vec<str> = ["curl"]
+    if plan.follow {
+        words.push("-L")
+        // Both defaults are only there to end a loop.
+        if plan.max_redirects != 30 { words.push("--max-redirs"); words.push("${plan.max_redirects}") }
+    }
+    if plan.check_status { words.push(if plan.output.download { "-f" } else { "--fail-with-body" }) }
+    if t.timeout > 0 { words.push("--max-time"); words.push(seconds(t.timeout)) }
+    if t.connect_timeout > 0 && t.connect_timeout != 5_000_000_000 { words.push("--connect-timeout"); words.push(seconds(t.connect_timeout)) }
+    if !t.verify { words.push("-k") }
+    if t.ca_file is .Some(path) { words.push("--cacert"); words.push(path.clone()) }
+    if t.proxy is .Some(address) { words.push("--proxy"); words.push(address.clone()) }
+    if t.unix_socket is .Some(path) { words.push("--unix-socket"); words.push(path.clone()) }
+    if t.http2 { words.push(if r.url.scheme is .Https { "--http2" } else { "--http2-prior-knowledge" }) }
+    if r.url.target.contains("[") || r.url.target.contains("]") { words.push("-g") }
+    let path = r.url.target[0..r.url.target.find("?") ?? r.url.target.len()].clone()
+    if without_dots(path) != path { words.push("--path-as-is") }
+    if plan.output.file is .Some(path) { words.push("-o"); words.push(path.clone()) } else if plan.output.download { words.push("-OJ") }
+    if plan.output.resume { words.push("-C"); words.push("-") }
+
+    let body = plan.curl.clone() ?? []
+    if body.is_empty() && r.body.len() > 0 {
+        let text = std.text.from_utf8_slice(r.body) catch { std.Malformed { .. } => "\0" }
+        // Linux allows 128 KiB for one argument.
+        if text.contains("\0") || text.len() >= 131_072 {
+            fail .Conflict { message: "--curl cannot write this body into a command, because it is ${if text.contains("\0") { "binary" } else { "too long" }}; save it in a file and send that with @FILE" }
+        }
+        // `-d @x` would read a file.
+        body = [if text.starts_with("@") { "--data-raw" } else { "-d" }, text]
+    }
+    if r.method == "HEAD" && !body.is_empty() { fail .Conflict { message: "--curl cannot be used for HEAD with a body: curl would wait for a body in the response" } }
+    // Without data curl sends no Content-Length, which some servers want for everything but DELETE.
+    if body.is_empty() && r.method != "DELETE" && rush.core.header(r.headers, "content-length") == .Some("0") { body = ["-d", ""] }
+    if r.method == "HEAD" { words.push("-I") }
+    else if r.method != (if body.is_empty() { "GET" } else { "POST" }) { words.push("-X"); words.push(r.method.clone()) }
+
+    let hidden = ""
+    match plan.auth {
+        .Basic { user, password } => {
+            hidden = "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}"
+            if rush.core.header(r.headers, "authorization") == .Some(hidden.clone()) { words.push("-u"); words.push("$user:$password") }
+        }
+        .Digest { user, password } => {
+            if user.contains(":") { fail .Conflict { message: "--curl cannot be used with a colon in the user name of --auth: curl ends the name there" } }
+            for w in ["--digest", "-u", "$user:$password"] { words.push(w.clone()) }
+        }
+        .Bearer { .. } | .None => {}
+    }
+
+    words.push("${if r.url.scheme is .Https { "https" } else { "http" }}://${host_header(r.url)}${r.url.target}")
+
+    let multipart = body.len() > 0 && (body[0] == "-F" || body[0] == "--form-string")
+    let compressed = false
+    for h in r.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        let value = h.value.clone()
+        // curl makes a boundary of its own.
+        if name == "content-type" && multipart { value = value[0..value.find("; boundary=") ?? value.len()].clone() }
+        let own = match name {
+            "host" => host_header(r.url),
+            "user-agent" => "bloodrush/$VERSION",
+            "accept" => "*/*",
+            "accept-encoding" => { compressed = value != "identity"; if plan.output.download { "identity" } else { "gzip, deflate" } }
+            "connection" => "keep-alive",
+            "content-length" => value.clone(),
+            "authorization" => hidden.clone(),
+            "content-type" => if multipart { "multipart/form-data" } else if body.is_empty() { "" } else { CURL_FORM_TYPE },
+            _ => "",
+        }
+        if value != own || value.is_empty() { words.push("-H"); words.push(if value.is_empty() { "${h.name};" } else { "${h.name}: $value" }) }
+    }
+    // What curl adds by itself.
+    for name in ["Host", "User-Agent", "Accept", "Content-Type"] {
+        if rush.core.header(r.headers, name).is_none() && (name != "Content-Type" || !body.is_empty()) { words.push("-H"); words.push("$name:") }
+    }
+    if compressed { words.push("--compressed") }
+    for w in body { words.push(w.clone()) }
+    shell_line(words)
+}
+
+priv const CURL_FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+/// The arguments of curl for a body out of files or as multipart. Any other is only bytes: then there are none.
+priv fn curl_body(kind: BodyKind, items: Items) -> Vec<str> fails { Usage } {
+    if items.body is .Some(whole) {
+        if whole.file is .Some(f) { if f.path != "-" { return ["--data-binary", "@${f.path}"] } }
+    }
+    let out: Vec<str> = []
+    if kind != .Multipart && !items.fields.any({ f => f.file.is_some() }) { return out }
+    for f in items.fields {
+        if f.name.contains("=") { fail .Conflict { message: "--curl cannot write the field '${f.name}': curl ends the name of a field at '='" } }
+        if f.file is .Some(upload) {
+            let quoted = upload.path.replace("\\", "\\\\").replace("\"", "\\\"")
+            let mime = if upload.mime is .Some(m) { ";type=$m" } else { "" }
+            out.push("-F")
+            out.push("${f.name}=@${if quoted != upload.path || quoted.contains(",") || quoted.contains(";") { "\"$quoted\"" } else { quoted }}$mime")
+        } else {
+            let value = std.text.from_utf8_lossy(f.value)
+            if value.contains("\0") { fail .Conflict { message: "--curl cannot write the field '${f.name}' into a command, because it is binary" } }
+            // -F gives a meaning to some characters.
+            let b: [u8] = value
+            let plain = b.len > 0 && !value.contains(";") && std.text.is_ascii_alnum(b[0]) && std.text.is_ascii_alnum(b[b.len - 1])
+            out.push(if plain { "-F" } else { "--form-string" })
+            out.push("${f.name}=$value")
+        }
+    }
+    out
+}
+
+/// At least a millisecond, because 0 is no limit.
+priv fn seconds(nanoseconds: u64) -> str {
+    let ms = std.num.max(nanoseconds / 1_000_000, 1)
+    if ms % 1000 == 0 { "${ms / 1000}" } else { "${ms / 1000}.${"${1000 + ms % 1000}"[1..]}" }
+}
+
+priv fn shell_line(words: [str]) -> str { std.text.join([shell_word(w) for w in words], " ") }
+
+priv fn shell_word(word: str) -> str {
+    let b: [u8] = word
+    // zsh expands a `=` in front.
+    let plain = b.len > 0 && b[0] != '='
+    for c in b { if !std.text.is_ascii_alnum(c) && !has_byte("-_./:=@%+,", c) { plain = false } }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}

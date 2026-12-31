@@ -31,6 +31,11 @@ fn failure_text(f: Failure) -> str {
 
 priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } fails { Failure } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "curl" {
+        if args.len() == 1 || args[1] == "--help" || args[1] == "-h" { print(rush.cli.help_curl())?; return 0 }
+        print("${rush.cli.from_curl(args[1..]) catch { u => fail .Usage(u) }}\n")?
+        return 0
+    }
     let command = rush.cli.project_command(args) catch { u => fail .Usage(u) }
     let .Some(c) = command else { return act(parse(args, .Any)?, .None)? }
     match c {

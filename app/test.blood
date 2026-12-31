@@ -105,7 +105,7 @@ priv fn attempt(mut work: Work, name: str, ready: Ready, until: u64, busy: Busy,
     match move plan {
         .Send(s) => {
             let own = move s
-            if own.offline { fail refuse("the request has --offline, so there is no response") }
+            if own.offline { fail refuse("the request has ${if own.curl.is_some() { "--curl" } else { "--offline" }}, so there is no response") }
             own.output = rush.core.Output { parts: rush.core.Parts {}, pretty: .None, quiet: 2 }
             own.show_all = false
             if own.transport.timeout == 0 { own.transport.timeout = TIME_LIMIT }

@@ -1,0 +1,389 @@
+namespace rush.cli
+
+/// The options of curl that can be converted: the long and the short name, whether it takes a value, and the option of Bloodrush
+/// that does the same. Without that, `Import.apply` knows what to do, or there is nothing to do.
+priv const CURL: [(str, str, bool, str); 50] = [
+    ("--url", "", true, ""), ("--request", "-X", true, ""), ("--head", "-I", false, ""), ("--get", "-G", false, ""), ("--globoff", "-g", false, ""),
+    ("--header", "-H", true, ""), ("--user-agent", "-A", true, ""), ("--referer", "-e", true, ""), ("--cookie", "-b", true, ""),
+    ("--range", "-r", true, ""), ("--user", "-u", true, ""), ("--oauth2-bearer", "", true, ""), ("--basic", "", false, ""),
+    ("--digest", "", false, ""), ("--data", "-d", true, ""), ("--data-ascii", "", true, ""), ("--data-raw", "", true, ""),
+    ("--data-binary", "", true, ""), ("--data-urlencode", "", true, ""), ("--json", "", true, ""), ("--form", "-F", true, ""),
+    ("--form-string", "", true, ""), ("--http2", "", false, ""), ("--http2-prior-knowledge", "", false, "--http2"), ("--http1.1", "", false, ""), ("--location", "-L", false, "-F"),
+    ("--max-redirs", "", true, "--max-redirects"), ("--max-time", "-m", true, "--timeout"), ("--connect-timeout", "", true, "--connect-timeout"),
+    ("--insecure", "-k", false, "--insecure"), ("--cacert", "", true, "--verify"), ("--proxy", "-x", true, "--proxy"),
+    ("--unix-socket", "", true, "--unix-socket"), ("--path-as-is", "", false, "--path-as-is"), ("--output", "-o", true, "-o"),
+    ("--verbose", "-v", false, "-v"), ("--no-buffer", "-N", false, "-S"), ("--fail", "-f", false, "--check-status"),
+    ("--fail-with-body", "", false, "--check-status"),
+    // Bloodrush does this anyway, or it changes only what curl prints.
+    ("--silent", "-s", false, ""), ("--show-error", "-S", false, ""), ("--include", "-i", false, ""), ("--compressed", "", false, ""),
+    ("--progress-bar", "-#", false, ""), ("--no-progress-meter", "", false, ""), ("--netrc", "-n", false, ""), ("--netrc-optional", "", false, ""),
+    ("--disable", "-q", false, ""), ("--tlsv1.2", "", false, ""), ("--tlsv1.3", "", false, ""),
+]
+
+priv fn curl_option(name: str) -> (str, str, bool, str) fails { Usage } {
+    for o in CURL { if o.0 == name || o.1 == name { return o.clone() } }
+    let advice = match name {
+        "-O" | "--remote-name" | "-J" | "--remote-header-name" => "; use -o FILE, or --download of Bloodrush",
+        "-T" | "--upload-file" => "; use -X PUT --data-binary @FILE",
+        "-c" | "--cookie-jar" => "; use --session of Bloodrush to keep cookies",
+        "-w" | "--write-out" => "; use --headers or --meta of Bloodrush",
+        _ => "",
+    }
+    fail .Conflict { message: "the curl option $name cannot be converted$advice" }
+}
+
+/// What the arguments of curl say.
+priv struct Import {
+    options: Vec<str> = [],
+    method: Option<str> = .None,
+    url: Option<str> = .None,
+    head: bool = false,
+    get: bool = false,
+    literal_url: bool = false,
+    http2: bool = false,
+    headers: Vec<Given> = [],
+    cookies: Vec<str> = [],
+    user: Option<str> = .None,
+    auth_type: str = "",
+    /// Joined as curl does it.
+    data: Option<str> = .None,
+    json: bool = false,
+    file: Option<str> = .None,
+    /// `-d @file` leaves out the line breaks of the file.
+    joined_lines: bool = false,
+    /// -F as arguments of Bloodrush.
+    form: Vec<str> = [],
+    upload: bool = false,
+}
+
+/// The command of Bloodrush that sends what `curl` would send with these arguments.
+pub fn from_curl(args: [str]) -> str fails { Usage } { "bloodrush ${shell_line(words_of_curl(args)?)}" }
+
+priv fn words_of_curl(args: [str]) -> Vec<str> fails { Usage } {
+    let c = Import {}
+    let i = 0u64
+    let options = true
+    while i < args.len {
+        let arg = args[i].clone()
+        i += 1
+        if options && arg == "--" { options = false; continue }
+        if !options || !arg.starts_with("-") || arg == "-" { c.set_url(arg)?; continue }
+        // Letters behind one dash stand together, and the first that takes a value has the rest of the word.
+        let at = if arg.starts_with("--") { 0u64 } else { 1u64 }
+        while at < arg.len() {
+            let next = if at == 0 { arg.len() } else { at + 1 }
+            while !arg.is_char_boundary(next) { next += 1 }
+            let name = if at == 0 { arg.clone() } else { "-${arg[at..next]}" }
+            let o = curl_option(name)?
+            let value = ""
+            if o.2 && next < arg.len() {
+                value = arg[next..].clone()
+                next = arg.len()
+            } else if o.2 {
+                if i >= args.len { fail .MissingValue { option: name } }
+                value = args[i].clone()
+                i += 1
+            }
+            c.apply(o.0, o.3, value)?
+            at = next
+        }
+    }
+    let words = c.command()?
+    // Whatever Bloodrush would refuse, such as a wrong time, is refused now.
+    let s = Settings {}
+    let rest: Vec<str> = []
+    read_options(words, .Send, false, mut s, mut rest)?
+    let line = read_words(rest, .Send)?
+    let address = parse_address(line.url, "http", s.path_as_is)?
+    let _ = read_auth(s, address.user)?
+    let _ = pick_proxy(s.proxies, address.url.scheme)?
+    words
+}
+
+priv fn Import.set_url(mut c: Import, url: str) fails { Usage } {
+    if c.url.is_some() { fail .Conflict { message: "curl gets two URLs, '${hide_password(c.url ?? "")}' and '${hide_password(url)}'; convert one at a time" } }
+    c.url = .Some(url.clone())
+}
+
+priv fn Import.apply(mut c: Import, option: str, to: str, value: str) fails { Usage } {
+    match option {
+        "--url" => c.set_url(value)?,
+        "--request" => c.method = .Some(value.clone()),
+        "--head" => c.head = true,
+        "--get" => c.get = true,
+        "--globoff" => c.literal_url = true,
+        "--http2" => c.http2 = true,
+        "--header" => c.headers.push(curl_header(value)?),
+        "--user-agent" => c.headers.push(curl_header("User-Agent:$value")?),
+        "--referer" => {
+            if value.contains(";auto") { fail .Conflict { message: "-e with ;auto cannot be converted" } }
+            c.headers.push(curl_header("Referer:$value")?)
+        }
+        "--range" => c.headers.push(curl_header("Range:bytes=$value")?),
+        "--cookie" => {
+            if !value.contains("=") { fail .Conflict { message: "-b $value reads cookies from a file, which cannot be converted; use --session of Bloodrush to keep cookies" } }
+            c.cookies.push(value.clone())
+        }
+        "--user" => {
+            if !value.contains(":") { fail .Conflict { message: "-u has no password, and curl would ask for it; write -u USER:PASSWORD" } }
+            // For Bloodrush this would be a colon in the name.
+            if (value.find("\\:") ?? value.len()) < (value.find(":") ?? 0) { fail .Conflict { message: "-u with a backslash at the end of the user name cannot be converted" } }
+            c.user = .Some(value.clone())
+        }
+        "--digest" => c.auth_type = "digest",
+        "--basic" => c.auth_type = "",
+        "--oauth2-bearer" => { c.user = .Some(value.clone()); c.auth_type = "bearer" }
+        "--form" | "--form-string" => c.add_field(value, option == "--form-string")?,
+        "--data" | "--data-ascii" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--json" => c.add_data(option, value)?,
+        "--output" => { if value != "-" { push_option(mut c.options, to, value) } }
+        "--max-redirs" | "--max-time" | "--connect-timeout" | "--cacert" | "--proxy" | "--unix-socket" => push_option(mut c.options, to, value),
+        _ => { if !to.is_empty() && !c.options.contains(to) { c.options.push(to.clone()) } }
+    }
+}
+
+/// A value with a dash in front has to be in the same word as the option.
+priv fn push_option(mut words: Vec<str>, name: str, value: str) {
+    if !value.starts_with("-") { words.push(name.clone()); words.push(value.clone()) }
+    else { words.push(if name.starts_with("--") { "$name=$value" } else { "$name$value" }) }
+}
+
+priv fn curl_header(text: str) -> Given fails { Usage } {
+    let colon = text.find(":") ?? 0
+    if colon > 0 {
+        let value = text[colon + 1..].trim()
+        return Given { name: text[0..colon].clone(), value: if value.is_empty() { .None } else { .Some(value) } }
+    }
+    if text.starts_with("@") || !text.ends_with(";") { fail .InvalidItem { item: text.clone(), reason: "only a header such as 'Name: value', 'Name:' or 'Name;' can be converted" } }
+    Given { name: text[0..text.len() - 1].clone(), value: .Some("") }
+}
+
+priv fn Import.add_data(mut c: Import, option: str, value: str) fails { Usage } {
+    if option == "--json" { c.json = true }
+    let text = value.clone()
+    if option == "--data-urlencode" {
+        let at = std.text.find_byte_from(value, 0) { b => b == '=' || b == '@' }
+        if at is .Some(n) { if value.byte(n) == '@' { fail .Conflict { message: "--data-urlencode with a file cannot be converted: $value" } } }
+        text = if at is .Some(n) { value[0..if n == 0 { 0 } else { n + 1 }].clone() } else { "" }
+        let encoded = ""
+        std.url.encode_form(mut encoded, if at is .Some(n) { value[n + 1..].clone() } else { value.clone() })
+        // curl leaves this one as it is.
+        text.push(encoded.replace("%7E", "~").replace("*", "%2A"))
+    } else if value.starts_with("@") && option != "--data-raw" {
+        if c.data.is_some() || c.file.is_some() { fail .Conflict { message: "curl joins $value with other data, but Bloodrush sends a file only as the whole body" } }
+        c.file = .Some(value[1..].clone())
+        c.joined_lines = option == "--data" || option == "--data-ascii"
+        return
+    }
+    if c.file is .Some(path) { fail .Conflict { message: "curl joins @$path with other data, but Bloodrush sends a file only as the whole body" } }
+    if text.contains("\u{fffd}") { fail .Conflict { message: "the data is binary, which an argument cannot hold; save it in a file and use --data-binary @FILE" } }
+    c.data = .Some(if c.data is .Some(before) { "$before${if option == "--json" { "" } else { "&" }}$text" } else { text })
+}
+
+priv fn Import.add_field(mut c: Import, given: str, literal: bool) fails { Usage } {
+    let at = given.find("=") ?? { fail .InvalidItem { item: given.clone(), reason: "-F needs name=value" } }
+    let name = given[0..at].clone()
+    let value = given[at + 1..].clone()
+    let is_file = !literal && value.starts_with("@")
+    let is_text = !literal && value.starts_with("<")
+    // `;type=` is all that both can say about a file.
+    let path = if is_file { value[0..value.find(";type=") ?? value.len()].clone() } else { value.clone() }
+    let more = value[path.len()..].clone()
+    if !literal && (path.contains(";") || path.starts_with("\"") || path.starts_with("(") || path.starts_with("@\"") || ((is_file || is_text) && path.contains(",")) || more.contains(";filename=") || more.contains(";headers=") || more.contains(";encoder=")) {
+        fail .InvalidItem { item: given.clone(), reason: "of the options of -F only ;type= behind a file can be converted; for text with ';' use --form-string" }
+    }
+    if is_file { c.upload = true }
+    c.form.push(needed(if is_file { item(name, "@", value[1..].clone()) } else if is_text { item(name, "=@", value[1..].clone()) } else { item(name, "=", value) }, given)?)
+}
+
+priv fn needed(word: Option<str>, given: str) -> str fails { Usage } {
+    word.clone() ?? { fail .InvalidItem { item: given.clone(), reason: "it has a backslash where Bloodrush reads an escape, so it cannot be converted" } }
+}
+
+/// The argument that `parse_item` reads as exactly this name and value, if there is one.
+priv fn item(name: str, separator: str, value: str) -> Option<str> {
+    let text = name.clone()
+    for special in [":", ";", "=", "@"] { text = text.replace(special, "\\$special") }
+    text.push(separator)
+    // `=@` and the like would be another separator.
+    if value.starts_with("=") || value.starts_with("@") { text.push("\\") }
+    text.push(value)
+    let read = parse_item(text) catch { _ => return .None }
+    let same = SEPARATORS.any({ s => s.0 == separator && s.1 == read.kind })
+    if same && read.key == name && read.value == value { .Some(text) } else { .None }
+}
+
+/// The arguments of Bloodrush.
+priv fn Import.command(mut c: Import) -> Vec<str> fails { Usage } {
+    let given = c.url.clone() ?? { fail .Conflict { message: "a URL is needed\nusage: bloodrush curl [OPTIONS OF CURL] URL" } }
+    let url = given[0..given.find("#") ?? given.len()].clone()
+    let address = parse_address(url, "http", true)?
+    let after_host = if address.url.host.contains(":") { (url.find("]") ?? 0) + 1 } else { 0u64 }
+    let pattern = std.text.find_byte_from(url, after_host) { b => has_byte("[]{}", b) }
+    if !c.literal_url && pattern.is_some() {
+        fail .Conflict { message: "curl reads [] and {} in a URL as a pattern for several requests; add -g if they belong to the URL" }
+    }
+    let kinds = (if c.data.is_some() { 1u8 } else { 0u8 }) + (if c.file.is_some() { 1u8 } else { 0u8 }) + (if c.form.is_empty() { 0u8 } else { 1u8 })
+    if kinds > 1 || (c.get && kinds > 0 && c.data.is_none()) || (c.head && kinds > 0 && !c.get) { fail .Conflict { message: "curl cannot send this: use only one of -d, -F and -I, and -G only with text" } }
+    if c.http2 && address.url.scheme is .Https { c.options.push("--http2") }
+    if c.json && !c.headers.any({ h => h.name.eq_ignore_ascii_case("Content-Type") }) { c.headers.push(Given { name: "Content-Type", value: .Some("application/json") }) }
+    if !c.cookies.is_empty() { c.headers.push(Given { name: "Cookie", value: .Some(std.text.join(c.cookies, "; ")) }) }
+
+    // What Bloodrush would send as Accept and Content-Type without being told.
+    let accept = "*/*"
+    let own_type = ""
+    let has_data = kinds > 0 && !c.get
+    let has_items = has_data
+    let items: Vec<str> = []
+    let wanted = CURL_FORM_TYPE.clone()
+    for h in c.headers { if h.name.eq_ignore_ascii_case("Content-Type") { wanted = h.value.clone() ?? "" } }
+    let base = std.text.ascii_lower_str(wanted[0..wanted.find(";") ?? wanted.len()].trim())
+    let is_json = base == "application/json" || base.ends_with("+json")
+    if c.data is .Some(text) {
+        if c.get {
+            if text.is_empty() {} else if parameters(text, "==") is .Some(all) { items = all.clone() } else { url.push("${if url.contains("?") { "&" } else { "?" }}$text") }
+        } else {
+            let form = base == CURL_FORM_TYPE
+            let fields = if is_json { json_fields(text) } else if form { parameters(plain_form(text), "=") } else { parts(text, wanted) }
+            own_type = if form { FORM_TYPE.clone() } else if fields.is_some() && !is_json { wanted.clone() } else { "application/json" }
+            if form { c.options.push("-f") } else if fields.is_some() && !is_json { c.options.push("--multipart") } else { accept = "application/json, */*;q=0.5" }
+            if fields is .Some(all) { items = all.clone(); has_items = !items.is_empty() } else { push_option(mut c.options, "--raw", text) }
+        }
+    } else if c.file is .Some(path) {
+        // In JSON a line break stands only between values, where it means nothing.
+        if c.joined_lines && !is_json { fail .Conflict { message: "-d @$path sends the file without its line breaks, which Bloodrush cannot do; use --data-binary @$path to send it as it is" } }
+        items.push(needed(item("", "@", path), path)?)
+        own_type = std.mime.from_path(path) ?? "application/json"
+        accept = "application/json, */*;q=0.5"
+        if !c.headers.any({ h => h.name.eq_ignore_ascii_case("Content-Type") }) { c.headers.push(Given { name: "Content-Type", value: .Some(wanted) }) }
+    } else if !c.form.is_empty() {
+        items = c.form.clone()
+        c.options.push(if c.upload { "-f" } else { "--multipart" })
+        own_type = "multipart/form-data"
+    }
+
+    let words = c.options.clone()
+    if c.user is .Some(user) {
+        if !c.auth_type.is_empty() { words.push("-A"); words.push(c.auth_type.clone()) }
+        push_option(mut words, "-a", user)
+    }
+    let headers: Vec<str> = []
+    for h in c.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        let text = if h.value is .Some(value) {
+            let same = match name {
+                "content-type" => same_type(value, own_type),
+                "accept" => value == accept,
+                // Bloodrush asks for gzip and deflate, and decodes them.
+                "accept-encoding" => value.contains("gzip"),
+                "connection" => value.eq_ignore_ascii_case("keep-alive"),
+                "content-length" => true,
+                "host" => value.eq_ignore_ascii_case(host_header(address.url)),
+                _ => false,
+            }
+            if same { continue }
+            needed(if value.is_empty() { item(h.name, ";", "") } else { item(h.name, ":", value) }, "${h.name}: $value")?
+        } else {
+            if !is_one_of(["accept", "user-agent", "host", "content-type"], name) { continue }
+            "${h.name}:"
+        }
+        headers.push(text)
+    }
+    if (headers.any({ w => w.starts_with("-") })) || items.any({ w => w.starts_with("-") }) { words.push("--") }
+    let method = c.method.clone() ?? (if c.head { "HEAD" } else if has_data { "POST" } else { "GET" })
+    let first = if headers.len() > 0 { headers[0].clone() } else if items.len() > 0 { items[0].clone() } else { "" }
+    if !method.eq_ignore_ascii_case(if has_items { "POST" } else { "GET" }) {
+        if !is_method(method, url) { fail .Conflict { message: "'$method' cannot be sent as a method" } }
+        words.push(method)
+    } else if !url.contains("://") && is_method(url, first) {
+        // Letters alone would be the method, or a command of Bloodrush.
+        url = "http://$url"
+    }
+    words.push(url)
+    for w in headers { words.push(w.clone()) }
+    for w in items { words.push(w.clone()) }
+    words
+}
+
+/// A form may leave out its charset, because Bloodrush always names it.
+priv fn same_type(given: str, own: str) -> bool {
+    let g = std.text.ascii_lower_str(given).replace(" ", "")
+    let o = std.text.ascii_lower_str(own).replace(" ", "")
+    g == o || "$g;charset=utf-8" == o || (o == "multipart/form-data" && g.starts_with(o))
+}
+
+/// The members of an object, if they are the same JSON as `text`: strings with `=`, everything else with `:=`.
+priv fn json_fields(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    try {
+        if std.json.Doc.parse(text)?.root().kind() != .Object { return .None }
+        let cursor = std.json.Cursor.new(text)
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if seen.contains(key) { return .None }
+            // A bracket would lead into the value.
+            let name = key.replace("[", "\\[").replace("]", "\\]")
+            let path = parse_path(name) catch { _ => return .None }
+            if path.len() != 1 || path[0].step != .Key(key.clone()) { return .None }
+            let word = if field.value.kind()? == .Str { item(name, "=", field.value.as_str()?) } else {
+                let raw = std.bytes.Bytes.new()
+                push_compact(mut raw, std.text.from_utf8_lossy(field.value.raw()?))
+                item(name, ":=", std.text.from_utf8_lossy(raw))
+            }
+            let argument = word ?? { return .None }
+            // Half of a surrogate pair, which is no text.
+            if argument.contains("\u{fffd}") { return .None }
+            out.push(argument)
+            seen.push(key)
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// `a=1&b=2` as arguments, if Bloodrush makes the same text of them.
+priv fn parameters(text: str, separator: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let again = ""
+    if text.is_empty() { return .Some(out) }
+    for pair in text.split("&") {
+        let at = pair.find("=") ?? { return .None }
+        let name = ""
+        let value = ""
+        try {
+            std.enc.push_percent_decode_form(mut name, pair[0..at])?
+            std.enc.push_percent_decode_form(mut value, pair[at + 1..])?
+        } catch { std.Malformed { .. } => return .None }
+        push_param(mut again, name, value)
+        out.push(item(name, separator, value) ?? { return .None })
+    }
+    if again == text { .Some(out) } else { .None }
+}
+
+/// The same form in the one spelling that Bloodrush uses: `+` for a space, and these characters encoded.
+priv fn plain_form(text: str) -> str {
+    let out = ""
+    let b: [u8] = text.replace("%20", "+").replace("%2A", "*")
+    for c in b { if has_byte("@:/,~!$$'()", c) { std.url.encode_form_bytes(mut out, [c]) } else { std.text.push_scalar(mut out, c.to_u32()) } }
+    out
+}
+
+/// The fields of a multipart body without files, if Bloodrush makes the same text of them.
+priv fn parts(text: str, content_type: str) -> Option<Vec<str>> {
+    let at = content_type.find("boundary=") ?? { return .None }
+    let boundary = content_type[at + 9..].clone().replace("\"", "")
+    let end = "--$boundary--\r\n"
+    if boundary.is_empty() || !std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") || !text.ends_with(end) { return .None }
+    let out: Vec<str> = []
+    let fields: Vec<Field> = []
+    for part in text[0..text.len() - end.len()].clone().split("--$boundary\r\n") {
+        if part.is_empty() { continue }
+        let head = "Content-Disposition: form-data; name=\""
+        let name_end = part.find("\"\r\n\r\n") ?? { return .None }
+        if !part.starts_with(head) || name_end < head.len() || part.len() < name_end + 7 { return .None }
+        let name = part[head.len()..name_end].clone()
+        let value = part[name_end + 5..part.len() - 2].clone()
+        out.push(item(name, "=", value) ?? { return .None })
+        fields.push(Field { name, value: std.bytes.of_str(value), file: .None })
+    }
+    if multipart(fields, boundary) == std.bytes.of_str(text) { .Some(out) } else { .None }
+}

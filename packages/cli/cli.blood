@@ -62,6 +62,7 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         url.target.push(items.query)
     }
 
+    let curl: Option<Vec<str>> = if s.curl { .Some(curl_body(kind, items)?) } else { .None }
     let content = if s.raw is .Some(text) {
         plain_content(kind, std.bytes.of_str(text))?
     } else if piped {
@@ -70,6 +71,7 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         item_content(s, mut items)?
     }
     let has_data = has_items || piped || s.raw.is_some()
+    if s.curl && s.compress > 0 && content.body.len() > 0 { fail .Conflict { message: "--curl cannot be combined with --compress: curl sends a body as it is" } }
     let method = line.method ?? (if has_data { "POST" } else { "GET" })
     let headers = build_headers(s, command, method, url, auth, items.headers, has_data, mut content)?
     let transport = rush.core.Transport {
@@ -113,7 +115,8 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
         max_redirects: s.max_redirects,
         show_all: (s.show_all || s.verbose > 0) && s.select.is_none(),
         check_status: s.check_status || (s.download && !s.offline),
-        offline: s.offline,
+        offline: s.offline || s.curl,
+        curl,
     })
 }
 
@@ -162,11 +165,12 @@ priv fn read_words(given: [str], command: Command) -> Line fails { Usage } {
     // Only what comes after the URL has separators that `rush.core.literal` protects.
     if words.len() > 0 { words[0] = rush.core.plain(words[0]) }
     if words.len() == 0 || (words.len() == 1 && is_one_of(METHODS, words[0])) { fail .MissingUrl { load: command == .Load } }
-    if command == .Send && words.len() > 1 && is_one_of(["load", "run", "test", "vault"], words[0]) {
+    if command == .Send && words.len() > 1 && is_one_of(["load", "run", "test", "vault", "curl"], words[0]) {
         let usage = match words[0] {
             "load" => "bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]",
             "run" => "bloodrush run NAME [OPTIONS] [HEADER|PARAMETER|FIELD|FILE...]",
             "test" => "bloodrush test [NAME...]",
+            "curl" => "bloodrush curl [OPTIONS OF CURL] URL",
             _ => "bloodrush vault set|get|remove|list",
         }
         fail .Conflict { message: "`${words[0]}` must be the first word: $usage" }

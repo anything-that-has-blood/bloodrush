@@ -11,7 +11,7 @@ priv enum Opt {
     Help, Version,
     Json, Form, Multipart, Boundary, Raw, Compress, Chunked,
     DefaultScheme, PathAsIs, Auth, AuthType, Timeout, ConnectTimeout, Verify, Insecure, Proxy, UnixSocket, Http2, IgnoreStdin,
-    Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline,
+    Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline, Curl,
     Select, Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
     Requests, Connections, Duration, Rate, LatencyCorrection, DisableKeepalive, NoTui, OutputFormat, WorkerThreads,
 }
@@ -19,7 +19,7 @@ priv enum Opt {
 /// `long` or `short` is empty where there is none. `value` says whether the option takes one.
 priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
 
-priv const SPECS: [Spec; 52] = [
+priv const SPECS: [Spec; 53] = [
     Spec { opt: .Help, long: "--help" },
     Spec { opt: .Help, long: "", short: "-h", scope: .Load },
     Spec { opt: .Version, long: "--version" },
@@ -57,6 +57,7 @@ priv const SPECS: [Spec; 52] = [
     Spec { opt: .Continue, long: "--continue", short: "-c", scope: .Send },
     Spec { opt: .Quiet, long: "--quiet", short: "-q", scope: .Send },
     Spec { opt: .Offline, long: "--offline", scope: .Send },
+    Spec { opt: .Curl, long: "--curl", scope: .Send },
     Spec { opt: .Select, long: "--select", value: true, scope: .Send },
     Spec { opt: .Follow, long: "--follow", short: "-F", scope: .Send },
     Spec { opt: .MaxRedirects, long: "--max-redirects", value: true, scope: .Send },
@@ -158,6 +159,7 @@ priv struct Settings {
     resume: bool = false,
     quiet: u8 = 0,
     offline: bool = false,
+    curl: bool = false,
     select: Option<str> = .None,
     follow: bool = false,
     max_redirects: u32 = 30,
@@ -375,6 +377,7 @@ priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } 
         .Continue => s.resume = true,
         .Quiet => s.quiet = s.quiet.saturating_add(1),
         .Offline => s.offline = true,
+        .Curl => s.curl = true,
         .Select => {
             if value.is_empty() { fail invalid(name, value, "the path of a value, such as user.name or items[0].id") }
             s.select = .Some(value.clone())
@@ -441,6 +444,7 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .Continue => s.resume = false,
         .Quiet => s.quiet = 0,
         .Offline => s.offline = false,
+        .Curl => s.curl = false,
         .Select => s.select = .None,
         .Follow => s.follow = false,
         .MaxRedirects => s.max_redirects = d.max_redirects,

@@ -1,0 +1,163 @@
+namespace rush.cli
+
+/// What `--curl` prints for these arguments, or the message.
+priv fn curl_of(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } {
+    let all: Vec<str> = ["--curl"]
+    for a in args { all.push(a.clone()) }
+    match try { to_curl(send(all)?)? } { .Ok(text) => text, .Err(e) => describe(e) }
+}
+
+priv fn converted(args: Vec<str>) -> str { match try from_curl(args) { .Ok(text) => text, .Err(e) => describe(e) } }
+
+test "requests as commands of curl" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/a.bin", [0u8, 255])?
+        let accept = "-H 'Accept: application/json, */*;q=0.5'"
+        let table: [(Vec<str>, str)] = [
+            (["example.org"], "curl http://example.org/ --compressed"),
+            (["https://example.org:8443/a?b=c&d", "q==1"], "curl 'https://example.org:8443/a?b=c&d&q=1' --compressed"),
+            (["[::1]:3000/x"], "curl 'http://[::1]:3000/x' --compressed"),
+            (["example.org/?a[]=1"], "curl -g 'http://example.org/?a[]=1' --compressed"),
+            (["HEAD", "example.org"], "curl -I http://example.org/ --compressed"),
+            (["POST", "example.org"], "curl http://example.org/ -H Content-Type: --compressed -d ''"),
+            (["DELETE", "example.org"], "curl -X DELETE http://example.org/ --compressed"),
+            (["example.org", "a=it's"], "curl http://example.org/ $accept -H 'Content-Type: application/json' --compressed -d '{\"a\":\"it'\\''s\"}'"),
+            (["example.org", "Accept-Encoding:"], "curl http://example.org/"),
+            (["example.org", "Accept-Encoding:br"], "curl http://example.org/ -H 'Accept-Encoding: br' --compressed"),
+            (["example.org", "X-E;", "Accept:", "User-Agent:me"], "curl http://example.org/ -H 'User-Agent: me' -H 'X-E;' -H Accept: --compressed"),
+            (["-a", "ada:pw", "example.org"], "curl -u ada:pw http://example.org/ --compressed"),
+            (["-A", "digest", "-a", "ada:pw", "example.org"], "curl --digest -u ada:pw http://example.org/ --compressed"),
+            (["-A", "bearer", "-a", "t", "example.org"], "curl http://example.org/ -H 'Authorization: Bearer t' --compressed"),
+            (["-F", "--max-redirects=3", "--timeout=1m", "--connect-timeout=50ms", "--check-status", "example.org"], "curl -L --max-redirs 3 --fail-with-body --max-time 60 --connect-timeout 0.050 http://example.org/ --compressed"),
+            (["--verify=ca.pem", "--proxy=all:socks5h://u:p@h:1", "--http2", "https://example.org"], "curl --cacert ca.pem --proxy socks5h://u:p@h:1 --http2 https://example.org/ --compressed"),
+            (["--unix-socket=/s", "--http2", "--insecure", "x.org"], "curl -k --unix-socket /s --http2-prior-knowledge http://x.org/ --compressed"),
+            (["-d", "example.org/a.zip"], "curl -L -f -OJ http://example.org/a.zip"),
+            (["-dc", "-o", "a.zip", "example.org"], "curl -L -f -o a.zip -C - http://example.org/"),
+            (["--select=a", "example.org"], "curl http://example.org/ $accept --compressed"),
+            (["example.org", "@/h/a.bin"], "curl http://example.org/ $accept -H 'Content-Type: application/octet-stream' --compressed --data-binary @/h/a.bin"),
+            (["-f", "example.org", "a=1;2", "f@/h/a.bin"], "curl http://example.org/ --compressed --form-string 'a=1;2' -F 'f=@/h/a.bin;type=application/octet-stream'"),
+        ]
+        for row in table { assert curl_of(row.0) == row.1 }
+        assert curl_of(["--raw", "x".repeat(200_000), "example.org"]).contains("too long")
+        assert curl_of(["-x", "example.org", "a=1"]).contains("--compress")
+        assert curl_of(["HEAD", "example.org", "a=1"]).contains("HEAD with a body")
+        assert curl_of(["-A", "digest", "-a", "a\\:b:c", "example.org"]).contains("colon")
+        assert curl_of(["-f", "example.org", "a\\=b=1", "f@/h/a.bin"]).contains("'a=b'")
+        assert refused(["load", "--curl", "example.org"]).contains("single request")
+    }
+}
+
+test "a file in the home folder has its whole path" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/a.txt", [65u8])?
+        let plan = parse(Input { args: ["--curl", "example.org", "@~/a.txt"], home: .Some("/h") })?
+        assert plan is .Send(s) && to_curl(s)?.ends_with("--data-binary @/h/a.txt")
+    }
+}
+
+priv const JSON: str = "Content-Type: application/json"
+priv const FORM: str = "Content-Type: application/x-www-form-urlencoded"
+
+test "commands of curl" {
+    let table: [(Vec<str>, str)] = [
+        (["example.org"], "example.org"),
+        (["-sSLi", "--compressed", "--url", "https://example.org/a#b"], "-F https://example.org/a"),
+        (["-I", "example.org"], "HEAD example.org"),
+        (["-XPOST", "example.org"], "POST example.org"),
+        (["-d", "", "example.org"], "-f POST example.org"),
+        (["-X", "GET", "-d", "a=1", "example.org"], "-f GET example.org a=1"),
+        // JSON.
+        (["-H", JSON, "-d", " { \"a\" : \"x\", \"b\": [1, 2.50], \"c\":null } ", "example.org"], "example.org a=x 'b:=[1,2.50]' c:=null"),
+        (["-H", JSON, "-d", "{\"a\":1,\"a\":2}", "example.org"], "--raw '{\"a\":1,\"a\":2}' example.org"),
+        (["-H", JSON, "-d", "[1]", "example.org"], "--raw '[1]' example.org"),
+        (["-H", JSON, "-d", "{}", "example.org"], "--raw '{}' example.org"),
+        (["-H", JSON, "-d", "{\"a\":", "example.org"], "--raw '{\"a\":' example.org"),
+        (["-H", JSON, "-d", "{\"a\":\"\\ud800\"}", "example.org"], "--raw '{\"a\":\"\\ud800\"}' example.org"),
+        (["-H", JSON, "-d", "{\"a[b]\":\"@x\",\"c:d\":\"=\",\"-e\":\"\\u00e9\"}", "example.org"], "-- example.org 'a\\[b\\]=\\@x' 'c\\:d=\\=' '-e=é'"),
+        (["-H", JSON, "-d", "{\"a\":\"\\\\:\"}", "example.org"], "--raw '{\"a\":\"\\\\:\"}' example.org"),
+        (["-H", "Content-Type: application/vnd.api+json", "-d", "{\"a\":1}", "example.org"], "example.org Content-Type:application/vnd.api+json a:=1"),
+        (["-H", "Content-Type: application/json; charset=utf-8", "-H", "Accept: */*", "-d", "{\"a\":1}", "example.org"], "example.org 'Content-Type:application/json; charset=utf-8' 'Accept:*/*' a:=1"),
+        (["-H", JSON, "-d", "@a.json", "example.org"], "example.org @a.json"),
+        // Forms and other text.
+        (["-H", FORM, "--data-raw", "a=x%20y&b=c@d.e", "example.org"], "-f example.org 'a=x y' b=c@d.e"),
+        (["-d", "a&b=1", "example.org"], "-f --raw 'a&b=1' example.org"),
+        (["-d", "-1", "example.org"], "-f --raw=-1 example.org"),
+        (["-H", "Content-Type: text/plain", "-d", "@x", "--data-raw", "y", "example.org"], "curl joins @x with other data, but Bloodrush sends a file only as the whole body"),
+        (["-H", "Content-Type:", "--data-raw", "@x", "example.org"], "--raw @x example.org Content-Type:"),
+        (["--data-urlencode", "=a b", "--data-urlencode", "c d", "example.org"], "-f --raw 'a+b&c+d' example.org"),
+        (["-G", "-d", "a=x%20y", "example.org/?b=1"], "'example.org/?b=1&a=x%20y'"),
+        (["-F", "a=<note.txt", "-F", "b=2", "example.org"], "--multipart example.org a=@note.txt b=2"),
+        (["--form-string", "a=@x;y", "example.org"], "--multipart example.org 'a=\\@x;y'"),
+        // Addresses that alone would be a method or a command.
+        (["run"], "http://run"),
+        (["api/x", "-H", "A: b"], "api/x A:b"),
+        (["api", "-H", "A: b"], "http://api A:b"),
+        (["-g", "example.org/{a}?b[]=1"], "'example.org/{a}?b[]=1'"),
+        (["http://[::1]:80/"], "'http://[::1]:80/'"),
+        // Options.
+        (["-u", "ada:pw", "--digest", "example.org"], "-A digest -a ada:pw example.org"),
+        (["--oauth2-bearer", "t", "example.org"], "-A bearer -a t example.org"),
+        (["-x", "localhost:3128", "--cacert", "c.pem", "-o", "-x", "example.org"], "--proxy localhost:3128 --verify c.pem -o-x example.org"),
+        (["--http2", "https://example.org"], "--http2 https://example.org"),
+        (["-H", "Host: example.org", "-H", "Expect:", "-H", "User-Agent:", "example.org"], "example.org User-Agent:"),
+        (["-b", "a=1", "-b", "b=2", "example.org"], "example.org 'Cookie:a=1; b=2'"),
+    ]
+    for row in table { assert converted(row.0) == row.1 || converted(row.0) == "bloodrush ${row.1}" }
+}
+
+test "what cannot be converted is an error that names it" {
+    let table: [(Vec<str>, str)] = [
+        ([], "a URL is needed"),
+        (["--retry", "3", "a.b"], "--retry"),
+        (["-sZ", "a.b"], "-Z"),
+        (["-O", "a.b"], "use -o FILE"),
+        (["a.b", "-H"], "-H needs a value"),
+        (["a.b", "http://u:pw@c.d"], "'http://u:***@c.d'"),
+        (["ftp://a.b"], "only http and https"),
+        (["a.b/[1-3]"], "add -g"),
+        (["-d", "@x.txt", "a.b"], "use --data-binary @x.txt"),
+        (["-d", "a=1", "-F", "b=2", "a.b"], "only one of"),
+        (["--data-raw", "\u{fffd}", "a.b"], "binary"),
+        (["--data-urlencode", "a@f", "a.b"], "a@f"),
+        (["-F", "f=@a;filename=b", "a.b"], "only ;type="),
+        (["-F", "f=@a,b", "a.b"], "only ;type="),
+        (["-b", "jar.txt", "a.b"], "--session"),
+        (["-u", "ada", "a.b"], "no password"),
+        (["-H", "X", "a.b"], "'Name;'"),
+        (["-H", "X: a\\:b", "a.b"], "backslash"),
+        (["-m", "x", "a.b"], "--timeout"),
+        (["-x", "socks4://h", "a.b"], "socks5h://"),
+        (["-X", "CONNECT", "a.b"], "CONNECT"),
+        (["-X", "a b", "a.b"], "'a b'"),
+    ]
+    for row in table { assert converted(row.0).contains(row.1) && !converted(row.0).starts_with("bloodrush ") }
+}
+
+test "any data and header arrive as they were" (seed: u64, mut t: std.Tape) {
+    let pieces = ["-", "=", ":", "@", ";", "[", "]", "\\", "é", "a", "1", "%", "%41", "+", " ", "&", "\"", "'", "\n", "http://", "~", "{", ",", "\u{1}"]
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for _ in 0..200 {
+            let word = ""
+            for _ in 0..t.pick(7) { word.push(pieces[t.pick(pieces.len())]) }
+            let object = std.bytes.Bytes.new()
+            object.push_str("{")
+            std.json.push_str(mut object, word)
+            object.push_str(":[1],\"x\":")
+            std.json.push_str(mut object, word)
+            object.push_str("}")
+            let object_text = std.text.from_utf8_lossy(object)
+            for given in [(JSON, object_text), ("Content-Type: text/plain", word.clone()), (FORM, "a=$word")] {
+                let s = send(words_of_curl(["-u", "a:$word", "-H", given.0.clone(), "--data-raw", given.1.clone(), "example.org"])?)?
+                let same = body(s.request) == given.1
+                // Each spelling of a form means the same.
+                if given.0 == FORM { same = std.text.from_utf8_lossy(std.enc.percent_decode_form_bytes(body(s.request)) ?? []) == std.text.from_utf8_lossy(std.enc.percent_decode_form_bytes(given.1) ?? []) || same }
+                assert same
+                assert s.auth == .Basic { user: "a", password: word.clone() }
+            }
+            let sent = converted(["-H", "X-A: $word", "example.org"])
+            assert sent.starts_with("bloodrush ") || sent.contains("cannot be converted") || sent.contains("control characters")
+        }
+    }
+}

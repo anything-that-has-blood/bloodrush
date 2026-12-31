@@ -34,8 +34,9 @@ pub fn refusal(args: Vec<str>) -> Option<str> {
             std.sys.write_text(path.before, "{}") catch { std.sys.IoError { kind, .. } => return .Some("${path.before}: ${kind.message()}") }
         }
         let read = try {
-            // `run`, `test` and `vault` have a parser of their own.
+            // `run`, `test`, `vault` and `curl` have a parser of their own.
             if rush.cli.project_command(args)? is .Some(_) { return .None }
+            if args.len() > 0 && args[0] == "curl" { let _ = rush.cli.from_curl(args[1..])?; return .None }
             let _ = rush.cli.parse(rush.cli.Input { args: args.clone() })?
         }
         match read {
@@ -134,5 +135,7 @@ test "commands go through the real parser" {
     assert refusal(["load", "-n", "10", ":/x"]) is .None
     assert refusal(["run", "login", "--env", "staging"]) is .None
     assert refusal(["vault", "drop", "x"]) is .Some(_)
+    assert refusal(["curl", "-H", "X-Token: a", "example.org"]) is .None
+    assert refusal(["curl", "-T", "x", "example.org"]) is .Some(_)
     assert refusal(["--nope", ":/x"]) == .Some("unknown option --nope")
 }

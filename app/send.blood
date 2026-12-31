@@ -85,6 +85,10 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
     }
     let start = plan.request.url.clone()
     let session = complete(mut plan)?
+    if plan.curl.is_some() {
+        print("${rush.cli.to_curl(plan) catch { u => fail .Usage(u) }}\n")?
+        return 0
+    }
     let printer = open_printer(plan.output)?
     defer Printer.close(move printer)
     if plan.offline {

@@ -83,6 +83,7 @@ test "help is a command too" {
     assert project_command(["help"])? == .Some(.Help(help()))
     assert project_command(["help", "load"])? == .Some(.Help(help_load()))
     assert project_command(["help", "vault"])? == .Some(.Help(help_vault()))
+    assert project_command(["help", "curl"])? == .Some(.Help(help_curl()))
     assert read(["help", "a=b"]) == "none"
     assert read(["help/x"]) == "none"
 }

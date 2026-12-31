@@ -1,0 +1,109 @@
+/// `--curl` and `bloodrush curl`: the shell runs what is printed, and the server must get the same from curl and from Bloodrush.
+namespace e2e
+
+/// Makes two answers of /echo comparable: one line for each part, sorted, and without what each program says about itself. A boundary
+/// is a new one every time.
+priv const NORMAL: str = r#"
+test -s "$1" || echo "$1 is empty"
+b=$(sed -n 's/.*boundary=\([A-Za-z0-9-]*\).*/\1/p' "$1")
+if [ -n "$b" ]; then
+    sed -e "s/$b/B/g" -e 's/"hex":"[^"]*"//' -e 's/"bytes":[0-9]*//' -e 's/"[Cc]ontent-[Ll]ength":"[0-9]*"//' "$1"
+else
+    cat "$1"
+fi | sed -E -e 's/"content-type"/"Content-Type"/' -e 's/"(User-Agent":"(curl|bloodrush)\/|[Aa]ccept-[Ee]ncoding":"|[Cc]onnection":"|Proxy-Connection":"|Content-Length":"0)[^"]*"//g' $2 | tr ',{}' '\n\n\n' | sed '/^$/d' | sort
+"#
+
+priv fn inputs_of_curl() -> Vec<(str, str)> {
+    [("normal.sh", NORMAL), ("note.txt", "a note\nof two lines\n"), ("up,1.json", "{\"in\": [1, 2]}"), ("data.json", "{\"in\": [1, 2]}"),
+        ("bloodrush.toml", "[request.create]\nsend = \"PUT {http}/echo name='Ada L' X-Key:a:b\"\n")]
+}
+
+priv fn joined(words: [str]) -> str { std.text.join([shell_word(w) for w in words], " ") }
+
+/// `bloodrush ARGS --curl | sh` against `bloodrush ARGS`.
+priv fn out(name: str, args: Vec<str>) -> Case {
+    let given = args.clone()
+    given.push("--curl")
+    given.push("-I")
+    Case {
+        name: "curl: --curl, $name", args: given, files: inputs_of_curl(),
+        then: "> to.sh && sh to.sh -s > a 2> e; bloodrush ${joined(args)} -I > b && sh normal.sh a > a1 && sh normal.sh b > b1 && diff a1 b1 && cat a1",
+        out: ["method"],
+    }
+}
+
+/// `bloodrush curl ARGS | sh` against `curl ARGS`. The charset of a form is always named by Bloodrush, and Accept is compared
+/// only if the command has it, because Bloodrush prefers JSON when it sends JSON.
+priv fn from(name: str, args: Vec<str>, want: str) -> Case {
+    let given: Vec<str> = ["curl"]
+    for a in args { given.push(a.clone()) }
+    let accept = if args.any({ a => a.contains("ccept:") }) { "" } else { "-e s/\"Accept\":\"[^\"]*\"//" }
+    let more = shell_word("-es/;.charset=utf-8// $accept").replace("' '", " ")
+    Case {
+        name: "curl: from curl, $name", args: given, files: inputs_of_curl(),
+        then: "> from.sh && cat from.sh && sh from.sh < /dev/null > a && curl -s ${joined(args)} > b && sh normal.sh a $more > a1 && sh normal.sh b $more > b1 && diff a1 b1 && cat a1",
+        out: ["bloodrush $want", "\n", "method"],
+    }
+}
+
+fn curl_cases() -> Vec<Case> {
+    [
+        out("GET", ["{http}/echo?a=1", "b==x y", "X-Token:it's \"mine\"", "X-Empty;"]),
+        out("POST with JSON", ["{http}/echo", "name=Zoë's 日本", "age:=36", "text=a\nb\\n$$HOME `x`", "address[city]=Rome"]),
+        out("other methods", ["DELETE", "{http}/echo", "a=1"]),
+        out("no body", ["PUT", "{http}/echo"]),
+        out("a form", ["-f", "{http}/echo", "a=1 &2", "b=@note.txt"]),
+        out("raw text with @", ["--raw", "@x", "{http}/echo", "Content-Type:text/plain"]),
+        out("a form with files", ["-f", "{http}/echo", "a=1", "b=;type=x", "c=@note.txt", "f@note.txt", "g@up,1.json;type=text/x"]),
+        out("--multipart", ["--multipart", "PUT", "{http}/echo", "a= x ", "b=<y"]),
+        out("a file is the body", ["{http}/echo", "@note.txt"]),
+        out("credentials", ["-a", "ada:it's $$1", "{http}/echo"]),
+        out("a token", ["-A", "bearer", "-a", "abc", "{http}/echo"]),
+        out("headers left out", ["{http}/echo", "Accept:", "User-Agent:", "a=1", "Content-Type:"]),
+        out("headers replaced", ["{http}/echo", "Accept:text/html", "User-Agent:me", "Host:other", "X-A:1", "X-A:2"]),
+        out("brackets and dots", ["--path-as-is", "{http}/echo/../a?x[]={1}"]),
+        out("a redirect", ["-F", "{http}/redirect-to", "url=={http}/echo", "status==307", "a=1"]),
+        out("chunked", ["--chunked", "{http}/echo", "a=1"]),
+        out("a proxy and time limits", ["--proxy=all:{other}", "--timeout=2.5", "--connect-timeout=3", "{http}/echo"]),
+        Case { out: ["curl --digest -u ada:secret {http}/digest-auth/ada/secret --compressed\n", "\"authenticated\""],
+            ..out_as("Digest", ["-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret", "--curl"]) },
+        Case { out: ["curl -X PUT {http}/echo -H 'Accept: application/json, */*;q=0.5' -H 'Content-Type: application/json' -H 'X-Key: a:b' --compressed -d '{\"name\":\"Ada L\"}'\n", "\"method\":\"PUT\""],
+            ..out_as("a saved request", ["run", "create", "--curl"]) },
+        Case { name: "curl: --curl keeps -o and leaves the file alone", args: ["-I", "--curl", "-o", "data.json", "{http}/echo"], files: inputs_of_curl(),
+            exact: .Some("curl -o data.json {http}/echo --compressed\n"), after: [("data.json", "={\"in\": [1, 2]}")] },
+        Case { name: "curl: --curl sends nothing", args: ["-I", "--curl", "http://127.0.0.1:1/"], exact: .Some("curl http://127.0.0.1:1/ --compressed\n") },
+        Case { name: "curl: a binary body is refused", args: ["--curl", "{http}/echo"], stdin: .Text("a\0b"), code: 1, err: ["it is binary", "@FILE"] },
+
+        from("a URL", ["{http}/echo?a=1#x"], "'{http}/echo?a=1'"),
+        from("JSON", ["-sS", "--compressed", "{http}/echo", "-H", "Content-Type: application/json", "--data-raw", "{\"name\":\"Ada\",\"age\":36}"], "{http}/echo name=Ada age:=36"),
+        from("--json", ["--json", "{\"a\":[1,2]}", "{http}/echo", "-XPATCH"], "PATCH {http}/echo 'a:=[1,2]'"),
+        from("a form", ["-d", "a=1", "-d", "b=x+y%26", "{http}/echo"], "-f {http}/echo a=1 'b=x y&'"),
+        from("JSON as a form", ["-d", "{\"a\":1}", "{http}/echo"], "-f --raw '{\"a\":1}' {http}/echo"),
+        from("-G", ["-G", "{http}/echo?x=1", "--data-urlencode", "q=a b&c", "-d", "n=2"], "'{http}/echo?x=1' 'q==a b&c' n==2"),
+        from("-F", ["-F", "a=1", "-F", "f=@note.txt;type=text/x", "{http}/echo"], "-f {http}/echo a=1 'f@note.txt;type=text/x'"),
+        from("a file", ["--data-binary", "@note.txt", "{http}/echo", "-X", "PUT"], "PUT {http}/echo Content-Type:application/x-www-form-urlencoded @note.txt"),
+        from("credentials", ["-u", "ada:se cret", "{http}/echo", "-A", "me", "-e", "http://a/", "-b", "a=1; b=2"], "-a 'ada:se cret' {http}/echo User-Agent:me Referer:http://a/ 'Cookie:a=1; b=2'"),
+        from("a redirect", ["-L", "-k", "-m5", "{http}/redirect/2"], "-F --insecure --timeout 5 {http}/redirect/2"),
+        from("special headers", ["-H", "X-A;", "-H", "X-B: =@x", "-H", "X-C: a:b;c=\"d\"", "-H", "Accept: a/b", "{http}/echo"], "{http}/echo 'X-A;' 'X-B:\\=@x' 'X-C:a:b;c=\"d\"' Accept:a/b"),
+        from("a form of Chrome", ["{http}/echo", "-H", "Accept: */*", "-H", "Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryAb1", "--data-raw", "------WebKitFormBoundaryAb1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n------WebKitFormBoundaryAb1\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nx\r\ny\r\n------WebKitFormBoundaryAb1--\r\n"], "--multipart {http}/echo a=1 'b=x\r\ny'"),
+        // Copied from browsers, as the shell gives the words on.
+        from("Chrome, JSON", ["{http}/echo?expand=user", "-H", "accept: application/json, text/plain, */*", "-H", "accept-language: en-GB,en;q=0.9", "-H", "content-type: application/json",
+            "-b", "_ga=GA1.1.1; sid=s%3Aabc.d+e/f=", "-H", "origin: https://app.example.com", "-H", "priority: u=1, i", "-H", "referer: https://app.example.com/users?a=1",
+            "-H", "sec-ch-ua: \"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\"", "-H", "sec-ch-ua-mobile: ?0", "-H", "sec-fetch-site: same-origin",
+            "-H", "user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            "--data-raw", "{\"name\":\"Zoë O'Neil\",\"tags\":[\"a\",\"b\"],\"active\":true,\"note\":\"line\\nbreak\"}"],
+            "'{http}/echo?expand=user' 'accept:application/json, text/plain, */*' 'accept-language:en-GB,en;q=0.9' origin:https://app.example.com"),
+        from("Firefox, a form", ["{http}/echo", "--compressed", "-X", "POST", "-H", "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:143.0) Gecko/20100101 Firefox/143.0",
+            "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "-H", "Accept-Language: en-US,en;q=0.5", "-H", "Accept-Encoding: gzip, deflate, br, zstd",
+            "-H", "Content-Type: application/x-www-form-urlencoded", "-H", "Origin: http://localhost", "-H", "Connection: keep-alive", "-H", "Cookie: sid=1; theme=dark",
+            "-H", "Upgrade-Insecure-Requests: 1", "-H", "Sec-Fetch-User: ?1", "--data-raw", "user=ada%40example.org&pw=a+b%26c&next=%2F"], "-f {http}/echo 'User-Agent:Mozilla/5.0"),
+        from("Safari", ["{http}/echo?q=1", "-X", "GET", "-H", "Accept: */*", "-H", "Sec-Fetch-Site: same-site", "-H", "Accept-Language: en-GB,en;q=0.9", "-H", "Accept-Encoding: gzip, deflate, br",
+            "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "-H", "Connection: keep-alive", "-H", "Priority: u=3, i"],
+            "'{http}/echo?q=1' Sec-Fetch-Site:same-site"),
+        Case { name: "curl: from curl, an unknown option", args: ["curl", "--retry", "3", "{http}/echo"], code: 1, exact: .Some(""), err: ["--retry cannot be converted"] },
+        Case { name: "curl: from curl, help", args: ["curl"], out: ["Copy as cURL"] },
+    ]
+}
+
+/// The command is shown, then the shell runs it.
+priv fn out_as(name: str, args: Vec<str>) -> Case { Case { name: "curl: --curl, $name", args: args.clone(), files: inputs_of_curl(), then: "> to.sh && cat to.sh && sh to.sh" } }

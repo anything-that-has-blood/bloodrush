@@ -36,6 +36,7 @@ priv fn help_for(words: [str]) -> Option<ProjectCommand> {
         "run" => .Some(.Help(help_run())),
         "test" => .Some(.Help(help_test())),
         "vault" => .Some(.Help(help_vault())),
+        "curl" => .Some(.Help(help_curl())),
         _ => .None,
     }
 }

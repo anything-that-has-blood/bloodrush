@@ -85,8 +85,9 @@ pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = fal
 /// `given` names the headers that the command line sets or leaves out: they win over those kept in the session.
 pub struct Session { pub name: str, pub read_only: bool = false, pub given: Vec<str> = [] }
 
-/// `bloodrush [METHOD] URL [ITEM...]`.
-pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false }
+/// `bloodrush [METHOD] URL [ITEM...]`. With `curl` the command of curl is printed and nothing is sent; it holds the arguments
+/// of curl for a body out of files or as multipart, and is empty if `request.body` says it all.
+pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false, pub curl: Option<Vec<str>> = .None }
 
 @derive(Copy, Eq, Show)
 pub enum Amount { Requests(u64), Duration(u64) }
