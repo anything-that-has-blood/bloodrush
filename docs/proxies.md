@@ -1,0 +1,30 @@
+title: Proxies and unix sockets
+lead: `--proxy` sends requests through an HTTP proxy, and `--unix-socket` through a socket file.
+
+## HTTP proxy
+
+Give the scheme of the requests that should use the proxy, a colon, and the address of the proxy:
+
+```sh
+bloodrush --proxy=http:http://localhost:3128 http://example.com
+bloodrush --proxy=https:http://localhost:3128 https://example.com
+```
+
+For HTTPS, Bloodrush opens a tunnel with `CONNECT`, so the proxy sees the host name and not the content.
+
+## Unix sockets
+
+`--unix-socket` connects to a socket file. The URL still supplies the path and the `Host` header.
+
+```sh
+bloodrush --unix-socket=/var/run/docker.sock \
+  http://localhost/v1.45/containers/json
+```
+
+## Timeouts
+
+`--timeout` limits a request, and `--connect-timeout` only the time to open the connection, which defaults to 5 seconds. Both take seconds or a value with a unit, such as `500ms` or `2m`. `--timeout` has no default limit. A timeout exits with status 2.
+
+```sh
+bloodrush --timeout=2.5 :8080/slow
+```

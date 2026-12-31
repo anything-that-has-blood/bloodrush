@@ -1,0 +1,89 @@
+title: Options
+lead: Every option of `bloodrush`. The options of `bloodrush load` are on [their own page](load-options).
+
+```text
+bloodrush [OPTIONS] [METHOD] URL [ITEM...]
+```
+
+Options can stand anywhere before `--`. A long option takes its value after `=` or as the next argument. Short options can be written together, such as `-fv`. `--no-` in front of a long name restores its default.
+
+## Arguments
+
+| Argument | Meaning |
+|---|---|
+| `METHOD` | The HTTP method. Defaults to `GET`, or to `POST` if the request has a body. |
+| `URL` | The address. The scheme defaults to `http://`, and `:8080/path` means `localhost`. |
+| `ITEM` | A header, query parameter, field or file, as [Request items](request-items) describes. |
+
+## Body
+
+| Option | Meaning |
+|---|---|
+| `--json`, `-j` | Sends fields as JSON, the default, and asks for a JSON response |
+| `--form`, `-f` | Sends fields as a form, or as multipart if there is a file |
+| `--multipart` | Sends fields as `multipart/form-data` |
+| `--boundary=TEXT` | Sets the multipart boundary |
+| `--raw=TEXT` | Sends the text as the body |
+| `--compress`, `-x` | Compresses the body with deflate; twice to do so even if it gets larger |
+| `--chunked` | Sends the body with chunked transfer encoding |
+
+## Output
+
+| Option | Meaning |
+|---|---|
+| `--print=PARTS`, `-p` | Prints the parts `H`, `B`, `h`, `b` and `m` |
+| `--headers`, `-h` | Prints only the response headers |
+| `--body`, `-b` | Prints only the response body |
+| `--meta`, `-m` | Prints only the metadata of the response |
+| `--verbose`, `-v` | Prints the request and the response; twice for the metadata too |
+| `--all` | Prints every response of a redirect chain |
+| `--pretty=WHAT` | `all`, `colors`, `format` or `none` |
+| `--stream`, `-S` | Prints the body while it arrives |
+| `--output=PATH`, `-o` | Writes the output to a file |
+| `--download`, `-d` | Saves the body to a file |
+| `--continue`, `-c` | Resumes a download |
+| `--quiet`, `-q` | Prints only errors and warnings; twice for errors only |
+
+## Connection
+
+| Option | Meaning |
+|---|---|
+| `--timeout=TIME` | Limits the request. No limit by default. |
+| `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
+| `--proxy=SCHEME:URL` | Uses a proxy for `http` or `https` URLs |
+| `--unix-socket=PATH` | Connects to a unix socket |
+| `--http2` | Uses HTTP/2 |
+| `--verify=VALUE` | `yes`, `no` or the path of a CA file |
+| `--insecure` | Same as `--verify=no` |
+| `--default-scheme=SCHEME` | The scheme for URLs without one. Defaults to `http`. |
+| `--path-as-is` | Sends `..` and `.` in the path unchanged |
+
+## Authentication and sessions
+
+| Option | Meaning |
+|---|---|
+| `--auth=USER:PASSWORD`, `-a` | The credentials, or the token with `bearer` |
+| `--auth-type=TYPE`, `-A` | `basic`, `digest` or `bearer` |
+| `--session=NAME` | Uses and updates a session |
+| `--session-read-only=NAME` | Uses a session without updating it |
+
+## Redirects and status
+
+| Option | Meaning |
+|---|---|
+| `--follow`, `-F` | Follows redirects |
+| `--max-redirects=N` | Limits the redirects. Defaults to `30`. |
+| `--check-status` | Exits with 3, 4 or 5 for a `3xx`, `4xx` or `5xx` response |
+
+## Other
+
+| Option | Meaning |
+|---|---|
+| `--offline` | Prints the request without sending it |
+| `--ignore-stdin`, `-I` | Does not read the body from standard input |
+| `--help` | Prints the options |
+| `--version` | Prints the version |
+
+## Times
+
+A time is a number of seconds, such as `2.5`, or numbers with the units `ns`, `us`, `ms`, `s`, `m` and `h`, such as `500ms` or `1m30s`.

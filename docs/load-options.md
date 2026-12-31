@@ -1,0 +1,72 @@
+title: Load options
+lead: Every option of `bloodrush load`. Items, methods and URLs are the same as for a single request.
+
+```text
+bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
+```
+
+## Load
+
+| Option | Meaning |
+|---|---|
+| `-n N` | Number of requests. Defaults to `200`. Accepts `k` and `m`, such as `10k`. |
+| `-z TIME` | Runs for a time instead of a number of requests |
+| `-c N` | Number of connections. Defaults to `50`. |
+| `-q N` | Requests per second for the whole test. No limit by default. |
+| `--latency-correction` | Measures from the time a request was due. Needs `-q`. |
+| `--disable-keepalive` | Opens a new connection for each request |
+| `--worker-threads=N` | Number of threads. Chosen automatically by default. |
+
+## Report
+
+| Option | Meaning |
+|---|---|
+| `--output-format=FORMAT` | `text`, `json`, `csv` or `quiet` |
+| `--output=PATH`, `-o` | Writes the report to a file |
+| `--no-tui` | Shows no progress |
+
+## Connection
+
+| Option | Meaning |
+|---|---|
+| `--timeout=TIME`, `-t` | Limits each request. No limit by default. |
+| `--connect-timeout=TIME` | Limits the time to connect. Defaults to `5s`. |
+| `--proxy=SCHEME:URL` | Uses a proxy for `http` or `https` URLs |
+| `--unix-socket=PATH` | Connects to a unix socket |
+| `--http2` | Uses HTTP/2 |
+| `--verify=VALUE` | `yes`, `no` or the path of a CA file |
+| `--insecure` | Same as `--verify=no` |
+| `--default-scheme=SCHEME` | The scheme for URLs without one. Defaults to `http`. |
+| `--path-as-is` | Sends `..` and `.` in the path unchanged |
+
+## Request
+
+| Option | Meaning |
+|---|---|
+| `--json`, `-j` | Sends fields as JSON, the default |
+| `--form`, `-f` | Sends fields as a form, or as multipart if there is a file |
+| `--multipart` | Sends fields as `multipart/form-data` |
+| `--boundary=TEXT` | Sets the multipart boundary |
+| `--raw=TEXT` | Sends the text as the body |
+| `--compress`, `-x` | Compresses the body with deflate |
+| `--chunked` | Sends the body with chunked transfer encoding |
+| `--auth=USER:PASSWORD`, `-a` | The credentials, or the token with `bearer` |
+| `--auth-type=TYPE`, `-A` | `basic` or `bearer` |
+| `--ignore-stdin`, `-I` | Does not read the body from standard input |
+
+## Other
+
+| Option | Meaning |
+|---|---|
+| `--help`, `-h` | Prints the options |
+| `--version`, `-V` | Prints the version |
+
+## Letters with another meaning
+
+Some short options differ from those of a single request, because each command follows the tool that its users know.
+
+| Option | `bloodrush` | `bloodrush load` |
+|---|---|---|
+| `-c` | `--continue` | Connections |
+| `-q` | `--quiet` | Requests per second |
+| `-h` | `--headers` | `--help` |

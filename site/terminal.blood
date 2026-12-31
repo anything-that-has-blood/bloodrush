@@ -1,0 +1,63 @@
+/// Turns recorded terminal output into HTML. It knows the colours and bold of SGR sequences, and drops all others.
+namespace rush.site
+
+pub fn terminal(text: str) -> str {
+    let out = ""
+    let color: Option<u64> = .None
+    let bold = false
+    let parts = text.split("\u{1b}[")
+    out.push(escape_text(parts[0]))
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let end: u64 = 0
+        while end < part.len() && !is_letter(part.byte(end)) { end += 1 }
+        if end == part.len() { continue }
+        if part.byte(end) == 109 {
+            let codes = part[..end].clone().split(";")
+            let at: u64 = 0
+            while at < codes.len() {
+                let code = number(codes[at])
+                if code == 0 { color = .None; bold = false }
+                else if code == 1 { bold = true }
+                else if code == 22 { bold = false }
+                else if code == 2 { color = .Some(8) }
+                else if code == 39 { color = .None }
+                else if code >= 30 && code <= 37 { color = .Some(code - 30) }
+                else if code >= 90 && code <= 97 { color = .Some(if code == 90 { 8 } else { code - 90 }) }
+                else if code == 38 || code == 48 { break }
+                at += 1
+            }
+        }
+        let shown = escape_text(part[end + 1..])
+        if shown.is_empty() { continue }
+        let class = ""
+        // 0 and 7 are black and white, which are the text itself.
+        if color is .Some(n) { if n != 0 && n != 7 { class = "a$n" } }
+        if bold { class = if class == "" { "ab" } else { "$class ab" } }
+        out.push(if class == "" { shown } else { "<span class=\"$class\">$shown</span>" })
+    }
+    out
+}
+
+/// A colour code. Nothing is 0, and what is no colour gets a number that means none.
+priv fn number(text: str) -> u64 {
+    if text.len() > 3 { return 999 }
+    let out: u64 = 0
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { return 999 }
+        out = out * 10 + (text.byte(i) - 48).to_u64()
+    }
+    out
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+test "colours become classes" {
+    assert terminal("a \u{1b}[32m<b>\u{1b}[0m c") == "a <span class=\"a2\">&lt;b&gt;</span> c"
+    assert terminal("\u{1b}[1;31mx\u{1b}[39my\u{1b}[mz") == "<span class=\"a1 ab\">x</span><span class=\"ab\">y</span>z"
+    assert terminal("\u{1b}[90mx\u{1b}[0m") == "<span class=\"a8\">x</span>"
+}
+
+test "other sequences are dropped" {
+    assert terminal("a\u{1b}[2Kb\u{1b}[38;5;200mc\u{1b}[") == "abc"
+}

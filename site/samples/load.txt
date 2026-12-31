@@ -1,0 +1,13 @@
+Summary
+  Success rate:  100.00%
+  Total:         0.4000 s
+  Requests/sec:  5000.00
+
+Latency distribution
+  50.00%   9.00 ms
+  90.00%  14.00 ms
+  99.00%  21.00 ms
+  99.90%  30.00 ms
+
+Status codes
+  [32m201[0m  2000 responses

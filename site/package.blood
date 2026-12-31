@@ -1,0 +1,6 @@
+/// Builds the website: `docs/*.md` and `site/theme` become `site/dist`.
+Package {
+    name: "rush.site"
+    version: "0.1.0"
+    entry: "rush.site.main"
+}
