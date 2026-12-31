@@ -1,12 +1,13 @@
 namespace rush.cli
 
-/// The commands that need `bloodrush.toml`. `env` is `--env`; the caller falls back to `BLOODRUSH_ENV`.
+/// The commands that need `bloodrush.toml`. `env` is `--env`; the caller falls back to `BLOODRUSH_ENV`. `vars` has each name of
+/// `--var` once.
 @derive(Eq, Show)
 pub enum ProjectCommand {
     /// `rest` is added to the saved command line. Without a name: list what there is.
-    Run { name: Option<str>, env: Option<str>, refresh: bool, rest: Vec<str> },
-    /// Without names: every request that has expectations, and with `load` the load tests too.
-    Test { names: Vec<str>, env: Option<str>, load: bool, refresh: bool },
+    Run { name: Option<str>, env: Option<str>, vars: Vec<(str, str)>, refresh: bool, rest: Vec<str> },
+    /// Without names: every request that has expectations or captures something, and with `load` the load tests too.
+    Test { names: Vec<str>, env: Option<str>, vars: Vec<(str, str)>, load: bool, refresh: bool },
     VaultSet { name: str, env: Option<str> },
     VaultGet { name: str, env: Option<str> },
     VaultRemove { name: str, env: Option<str> },
@@ -39,7 +40,7 @@ priv fn help_for(words: [str]) -> Option<ProjectCommand> {
     }
 }
 
-priv struct Flags { env: Option<str> = .None, refresh: bool = false, load: bool = false, help: bool = false }
+priv struct Flags { env: Option<str> = .None, vars: Vec<(str, str)> = [], refresh: bool = false, load: bool = false, help: bool = false }
 
 /// Reads the option at `i` if it is `--help` or one of `known`.
 priv fn take_flag(args: [str], mut i: u64, known: [str], mut f: Flags) -> bool fails { Usage } {
@@ -48,11 +49,19 @@ priv fn take_flag(args: [str], mut i: u64, known: [str], mut f: Flags) -> bool f
     if name != "--help" && !is_one_of(known, name) { return false }
     let given: Option<str> = if eq < args[i].len() { .Some(args[i][eq + 1..].clone()) } else { .None }
     i += 1
-    if name == "--env" {
+    if name == "--env" || name == "--var" {
         let value = given ?? {
             if i >= args.len || args[i].starts_with("-") { fail .MissingValue { option: name } }
             i += 1
             args[i - 1].clone()
+        }
+        if name == "--var" {
+            let at = value.find("=") ?? 0
+            if at == 0 { fail invalid(name, value, "NAME=VALUE") }
+            let variable = value[0..at].clone()
+            f.vars.retain { v => v.0 != variable }
+            f.vars.push((variable, value[at + 1..].clone()))
+            return true
         }
         if value.is_empty() { fail invalid(name, value, "the name of an environment") }
         f.env = .Some(value)
@@ -80,7 +89,7 @@ priv fn read_run(args: [str]) -> ProjectCommand fails { Usage } {
             break
         }
         if name.is_none() && args[i] == "-h" { return .Help(help_run()) }
-        if take_flag(args, mut i, ["--env", "--refresh"], mut f)? { continue }
+        if take_flag(args, mut i, ["--env", "--var", "--refresh"], mut f)? { continue }
         if name.is_some() {
             rest.push(args[i].clone())
         } else if args[i].starts_with("-") {
@@ -91,7 +100,7 @@ priv fn read_run(args: [str]) -> ProjectCommand fails { Usage } {
         i += 1
     }
     if f.help { return .Help(help_run()) }
-    .Run { name, env: f.env, refresh: f.refresh, rest }
+    .Run { name, env: f.env, vars: f.vars, refresh: f.refresh, rest }
 }
 
 priv fn read_test(args: [str]) -> ProjectCommand fails { Usage } {
@@ -103,14 +112,14 @@ priv fn read_test(args: [str]) -> ProjectCommand fails { Usage } {
         if options && args[i] == "--" { options = false; i += 1; continue }
         if options && args[i] == "-h" { return .Help(help_test()) }
         if options && args[i].starts_with("-") {
-            if !take_flag(args, mut i, ["--env", "--load", "--refresh"], mut f)? { fail not_for_test(args[i]) }
+            if !take_flag(args, mut i, ["--env", "--var", "--load", "--refresh"], mut f)? { fail not_for_test(args[i]) }
             continue
         }
         names.push(args[i].clone())
         i += 1
     }
     if f.help { return .Help(help_test()) }
-    .Test { names, env: f.env, load: f.load, refresh: f.refresh }
+    .Test { names, env: f.env, vars: f.vars, load: f.load, refresh: f.refresh }
 }
 
 /// No message repeats a word behind the name of `vault set`: it may be the secret.
@@ -163,7 +172,7 @@ priv fn not_for_test(arg: str) -> Usage {
     let name = option_name(arg)
     // `-vF` is `-v` and more.
     let first = if name.starts_with("--") { name } else { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..std.num.min(name.len(), 2)]) }
-    if spec_index(first, .Send) is .None { return unknown_flag(arg, ["--env", "--load", "--refresh", "--help"]) }
+    if spec_index(first, .Send) is .None { return unknown_flag(arg, ["--env", "--var", "--load", "--refresh", "--help"]) }
     .Conflict { message: "$name is an option of a request: add it to `send` in bloodrush.toml, or use it with bloodrush run NAME" }
 }
 

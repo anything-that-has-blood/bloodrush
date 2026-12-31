@@ -574,3 +574,127 @@ fn test_cases() -> Vec<Case> {
         Case { cd: "none", code: 1, files: [("none/bloodrush.toml", "[request.x]\nsend = \"example.org\"\n")], err: ["expect"], ..cmd("test: a request without expectations", ["test", "x"]) },
     ]
 }
+
+priv const FLOW: str = r#"
+[vars]
+people = "{http}/people"
+
+[env.old]
+id = "999"
+
+[request.create]
+send = "POST {{people}} name=Ada"
+expect.status = 201
+capture.id = "id"
+capture.who = "person"
+
+[request.read]
+send = "{{people}}/{{id}}"
+expect = { status = 200, body.person.name = "Ada" }
+
+[request.update]
+send = "PUT {{people}}/{{id}} name=Grace"
+expect = { status = 200, body.person.name = "Grace" }
+
+[request.delete]
+send = "DELETE {{people}}/{{id}}"
+expect.status = 204
+
+[request.gone]
+send = "{{people}}/{{id}}"
+expect.status = 404
+
+[request.show]
+send = "POST {http}/echo id={{id}}"
+
+[load.reads]
+request = "read"
+options = "-n 20 -c 2"
+expect.success = 100
+"#
+
+priv const BROKEN: str = r#"
+[env.old]
+id = "1"
+
+[request.create]
+send = "POST {http}/status/500"
+expect.status = 201
+capture.id = "id"
+
+[request.delete]
+send = "DELETE {http}/people/{{id}}"
+expect.status = 204
+
+[request.other]
+send = "{http}/json"
+expect.status = 200
+"#
+
+priv const WAITS: str = r#"
+[request.third]
+send = "{http}/third"
+expect = { status = 200, within = "20s" }
+
+[request.never]
+send = "{http}/status/503"
+expect = { status = 200, within = "900ms" }
+
+[request.closed]
+send = "http://127.0.0.1:1/"
+expect.within = "600ms"
+
+[request.hangs]
+send = "{http}/hang"
+expect.within = "700ms"
+
+[request.slow-chain]
+send = "--follow {http}/delay/500?url=/delay/500"
+expect.within = "800ms"
+
+[request.wrong]
+send = "{http}/delay/600"
+expect = { status = 201, within = "900ms" }
+
+[request.unread]
+send = "{http}/json --nonsense"
+expect.within = "20s"
+
+[request.late]
+send = "{http}/late"
+capture.port = "port"
+
+[request.opens]
+send = "http://127.0.0.1:{{port}}/"
+expect = { status = 200, within = "20s" }
+"#
+
+fn flow_cases() -> Vec<Case> {
+    [
+        Case { files: [("bloodrush.toml", FLOW)], out: ["ok    create  201", "ok    read    200", "ok    update  200", "ok    delete  204", "ok    gone    404", "5 passed, 0 failed"], ..cmd("capture: create, read, update, delete", ["test"]) },
+        Case { out: ["ok    reads", "6 passed"], ..cmd("capture: a load test after them has the value too", ["test", "create", "read", "update", "create", "reads", "delete"]) },
+        Case { code: 1, out: ["ok    create", "FAIL  gone    200", "ok    delete", "FAIL  delete  404"], ..cmd("capture: the command line gives the order", ["test", "create", "gone", "delete", "delete"]) },
+        Case { code: 1, out: ["FAIL  delete", "{{id}} is captured by `create`, which did not run before; set it with --var id=VALUE"], ..cmd("capture: without the request that captures", ["test", "delete"]) },
+        Case { code: 1, exact: .Some(""), err: ["{{id}} is captured by `create`", "--var id=VALUE"], ..cmd("capture: run has no value", ["run", "show"]) },
+        Case { exact: .Some("{\"id\":\"999\"}\n"), ..cmd("capture: the environment is enough for run", ["run", "show", "--env", "old", "--select", "body"]) },
+        Case { exact: .Some("{\"id\":\"1\",\"x\":\"2\"}\n"), ..cmd("var: wins over the environment", ["run", "show", "--env", "old", "--var", "id=1", "x=2", "--select", "body"]) },
+        Case { exact: .Some("{\"id\":\"@a.txt :={{people}}\"}\n"), ..cmd("var: is plain text", ["run", "show", "--var=id=@a.txt :={{people}}", "--select", "body"]) },
+        Case { code: 1, out: ["ok    create", "FAIL  read", "404"], ..cmd("var: wins over what was captured", ["test", "create", "read", "--var", "id=77777"]) },
+        Case { code: 1, exact: .Some(""), err: ["no request here uses {{idd}}; did you mean \"id\"?"], ..cmd("var: a name that nothing uses", ["test", "--var", "idd=1"]) },
+        Case { code: 1, exact: .Some(""), err: ["no request here uses {{id}}"], ..cmd("var: a name that only another request uses", ["run", "create", "--var", "id=1"]) },
+
+        // The value of the environment must not be used: it is another person.
+        Case { cd: "broken", files: [("broken/bloodrush.toml", BROKEN)], code: 1, out: ["FAIL  create  500", "status is 500, expected 201", "FAIL  delete\n", "{{id}} is captured by `create`, which failed\n", "ok    other", "1 passed, 2 failed"], ..cmd("capture: after a create that failed", ["test", "--env", "old"]) },
+        Case { cd: "none", files: [("none/bloodrush.toml", "[request.a]\nsend = \"{http}/json\"\ncapture.id = \"id\"\ncapture.each = \"alpha[]\"\n")], code: 1, out: ["FAIL  a  200", "cannot capture id: the response has no 'id'", "cannot capture each: 'alpha[]' gives 3 values, not one"], ..cmd("capture: not exactly one value", ["test"]) },
+
+        Case { cd: "wait", files: [("wait/bloodrush.toml", WAITS)], out: ["ok    third  200"], at_least_ms: 500, ..cmd("within: until the third call succeeds", ["test", "third"]) },
+        Case { cd: "wait", code: 1, out: ["FAIL  never  503", "status is 503, expected 200", "tried for "], at_least_ms: 600, at_most_ms: 3000, ..cmd("within: the time is over", ["test", "never"]) },
+        Case { cd: "wait", code: 1, out: ["FAIL  closed", "cannot connect", "tried for "], at_least_ms: 300, at_most_ms: 3000, ..cmd("within: a port that stays closed", ["test", "closed"]) },
+        Case { cd: "wait", code: 1, out: ["no complete response", "tried for "], out_not: ["--timeout"], at_least_ms: 700, at_most_ms: 3000, ..cmd("within: one attempt does not outlive the limit", ["test", "hangs"]) },
+        Case { cd: "wait", code: 1, out: ["no complete response", "tried for "], ..cmd("within: nor does a redirect", ["test", "slow-chain"]) },
+        Case { cd: "wait", code: 1, out: ["status is 200, expected 201", "tried for "], out_not: ["no complete"], ..cmd("within: an attempt that was cut off does not hide the last difference", ["test", "wrong"]) },
+        Case { cd: "wait", code: 1, out: ["--nonsense"], out_not: ["tried"], at_most_ms: 3000, ..cmd("within: a mistake in the request is not repeated", ["test", "unread"]) },
+        Case { cd: "wait", out: ["ok    late", "ok    opens  200"], at_least_ms: 500, ..cmd("within: until the port opens", ["test", "late", "opens"]) },
+        Case { cd: "wait", code: 1, tty: true, out: ["Waiting for never to be as expected, 0 s", "FAIL"], ..cmd("within: the animation says that it waits", ["test", "never"]) },
+    ]
+}

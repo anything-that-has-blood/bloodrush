@@ -24,6 +24,18 @@ test "every path answers, also with nonsense" {
     }
 }
 
+test "a person lives until it is deleted" {
+    let all: Vec<str> = []
+    for (method, path, body, status, answer) in [
+        ("GET", "/people/1", "", 404u16, "{\"error\":\"nobody\"}"), ("POST", "/people", "{}", 201, "{\"id\":1,\"person\":{}}"),
+        ("PUT", "/people/1", "[1]", 200, "{\"id\":1,\"person\":[1]}"), ("GET", "/people/1", "", 200, "{\"id\":1,\"person\":[1]}"),
+        ("DELETE", "/people/1", "", 204, ""), ("GET", "/people/1", "", 404, "{\"error\":\"nobody\"}"),
+    ] {
+        let r = people(mut all, Seen { method: method.clone(), body: std.bytes.of_str(body), ..get(path) })
+        assert r.status == status && lossy(r.body) == answer
+    }
+}
+
 test "ranges" {
     for (value, status, len) in [("bytes=4-", 206u16, 6u64), ("bytes=0-0", 206, 1), ("bytes=10-", 416, 14), ("bytes=5-2", 416, 14), ("lines=1-", 200, 10)] {
         let s = get("/range/10")

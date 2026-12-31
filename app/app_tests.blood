@@ -59,7 +59,7 @@ test "columns line up" {
     assert table([("login", "POST /login"), ("me", "GET /me"), ("x", "")]) == "login  POST /login\nme     GET /me\nx\n"
 }
 
-priv fn listed(name: str, kind: rush.project.Kind, has_expect: bool) -> rush.project.Listed { rush.project.Listed { name: name.clone(), kind, send: "", has_expect } }
+priv fn listed(name: str, kind: rush.project.Kind, is_test: bool) -> rush.project.Listed { rush.project.Listed { name: name.clone(), kind, send: "", is_test } }
 
 test "load tests run only when they are asked for" {
     let all = [listed("login", .Request, false), listed("create", .Request, true), listed("busy", .Load, true)]
