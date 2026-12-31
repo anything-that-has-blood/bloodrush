@@ -31,6 +31,11 @@ pub fn Busy.start(task: str, tty: bool) -> Busy needs { std.sys.Threads, std.sys
     let options = std.sys.Thread.Options { name: .Some("busy"), stack_bytes: .Some(131_072) }
     let ended = std.sync.Channel.new<u8>(1)
     let alive = ended.sink()
+    // Without a terminal only stdin, which has no task, gets a word.
+    if !tty && !task.is_empty() {
+        std.sync.Channel.release(move ended)
+        return Busy { state: move state, thread: .None, alive: move alive }
+    }
     match move std.sys.Thread.spawn(Watch { state: state.share(), alive: move ended, tty }, options, { move w => watch(move w) }) {
         .Ok(t) => Busy { state: move state, thread: .Some(move t), alive: move alive },
         .Err(e) => {
