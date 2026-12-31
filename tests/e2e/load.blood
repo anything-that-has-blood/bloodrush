@@ -22,6 +22,7 @@ fn load_cases() -> Vec<Case> {
         Case { code: 1, ..many("https with an unknown certificate", ["-n", "2", "-c", "1", "{tls}/load"]) },
         Case { out: ["[200] 20 responses"], ..many("an http proxy", ["-n", "20", "-c", "2", "--proxy=http:{http}", "http://nowhere.invalid/load"]) },
         Case { code: 1, err: ["only http:// proxies"], ..many("SOCKS5 is refused with a reason", ["-n", "20", "-c", "2", "--proxy=all:socks5h://ada:secret@{socks}", "http://nowhere.invalid/load"]) },
+        Case { out: ["[200] 10 responses"], stdin: .Open, at_most_ms: 3000, ..many("does not wait for an open pipe", ["-n", "10", "-c", "1", "{http}/load"]) },
         Case { out: ["\u{1b}[J", "[200] 100 responses"], env: ["NO_COLOR=1"], tty: true, ..many("the live view on a terminal", ["-n", "100", "-c", "2", "-q", "100", "{http}/load"]) },
     ]
 }

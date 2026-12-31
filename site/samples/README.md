@@ -1,6 +1,6 @@
 # Terminal output on the homepage
 
-`request.txt` and `offline.txt` were recorded from version 0.2.0, and `load.txt` from version 0.3.0, against `tests/fixture` on port 8080. `load.txt` is the slowest of three runs on a busy Apple M4 Pro: it shows the format and is not a benchmark.
+`request.txt` was recorded from version 0.2.0, and `offline.txt` and `load.txt` from version 0.3.0, against `tests/fixture` on port 8080. `load.txt` is the slowest of three runs on a busy Apple M4 Pro: it shows the format and is not a benchmark.
 
 To record them again, run the real program against a local server and keep the colour sequences:
 

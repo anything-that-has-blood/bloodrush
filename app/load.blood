@@ -2,7 +2,7 @@
 namespace bloodrush
 
 fn load(plan: rush.core.Load) -> u8 needs { std.sys.Host, std.sys.Threads } fails { Failure } {
-    let stats = rush.load.run(plan) catch { e => fail .Net(e) }
+    let stats = rush.load.run(rush.core.Load { color: !is_no_color(), ..plan.clone() }) catch { e => fail .Net(e) }
     let out = std.bytes.Bytes.new()
     let color = plan.file.is_none() && std.sys.Stdio.is_tty(1) && !is_no_color()
     rush.load.report(stats, plan, color, mut out)

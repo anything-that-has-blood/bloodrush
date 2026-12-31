@@ -49,7 +49,7 @@ priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std
     }
 }
 
-/// When stdin is read: whenever it could be the body, only for `@-`, or never.
+/// When stdin is read: whenever it could be the body (but never for `load`, which would only hang without an end), only for `@-`, or never.
 @derive(Copy, Eq)
 enum Stdin { Any, Named, Never }
 
@@ -57,7 +57,7 @@ enum Stdin { Any, Named, Never }
 fn parse(args: Vec<str>, from: Stdin) -> rush.core.Plan needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     let defaults = rush.store.default_options() catch { e => fail .Store(e) }
     let stdin: Option<Vec<u8>> = .None
-    if from != .Never && rush.cli.wants_stdin(args, defaults, from == .Any && !std.sys.Stdio.is_tty(0)) { stdin = .Some(read_input()?) }
+    if from != .Never && rush.cli.wants_stdin(args, defaults, from == .Any && !(args.len() > 0 && args[0] == "load") && !std.sys.Stdio.is_tty(0)) { stdin = .Some(read_input()?) }
     let input = rush.cli.Input {
         args: args.clone(), stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
     }

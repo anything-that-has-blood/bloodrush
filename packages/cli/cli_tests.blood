@@ -41,7 +41,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
-            rush.core.Header { name: "User-Agent", value: "bloodrush/0.2.0" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.3.0" },
             rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },

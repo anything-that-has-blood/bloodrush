@@ -46,7 +46,7 @@ priv fn report_text(s: Stats, load: rush.core.Load, color: bool, mut out: std.by
     if s.statuses.len() > 0 { out.push_str("\nStatus code distribution:\n") }
     for c in by_status(s) {
         out.push_str("  ")
-        paint(mut out, color, if c.status < 400 { Tone.Good } else if c.status < 500 { Tone.Warn } else { Tone.Bad }, "[${c.status}]")
+        paint(mut out, color, tone_of(c.status), "[${c.status}]")
         out.push_str(" ${c.count} ${if c.count == 1 { "response" } else { "responses" }}\n")
     }
     if s.failed() == 0 && s.aborted == 0 { return }
@@ -74,6 +74,8 @@ priv fn success_rate(s: Stats) -> f64 {
 }
 
 priv fn per_second(n: u64, elapsed: u64) -> f64 { if elapsed == 0 { 0.0 } else { n.to_f64() * 1e9 / elapsed.to_f64() } }
+
+priv fn tone_of(status: u16) -> Tone { if status < 400 { .Good } else if status < 500 { .Warn } else { .Bad } }
 
 priv fn by_status(s: Stats) -> Vec<StatusCount> {
     let list = s.statuses.clone()

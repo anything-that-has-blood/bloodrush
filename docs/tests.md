@@ -162,3 +162,22 @@ jobs:
 ```
 
 For another environment, add `BLOODRUSH_ENV: staging` to `env`, or `--env staging` to the command.
+
+## Results as JSON
+
+```sh
+bloodrush test --output-format json
+```
+
+```json
+{
+  "passed": 1,
+  "failed": 1,
+  "tests": [
+    {"name": "create-user", "kind": "request", "passed": true, "status": 201, "seconds": 0.012300, "problems": []},
+    {"name": "delete-user", "kind": "request", "passed": false, "status": 404, "seconds": 0.004100, "problems": ["status is 404, expected 200 or 204"]}
+  ]
+}
+```
+
+`status` and `seconds` are `null` if no response arrived. A load test has `requestsPerSec` instead of `status`. The exit status is the same as without this option.

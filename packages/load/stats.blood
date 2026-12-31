@@ -114,6 +114,22 @@ pub fn Histogram.rows(h: Histogram, parts: u64) -> Vec<(u64, u64)> {
     rows
 }
 
+/// `parts` rows from the fastest value to `limit`: an upper bound and how many values lie below it and above the previous row.
+/// The number is of those above `limit`.
+fn Histogram.below(h: Histogram, limit: u64, parts: u64) -> (Vec<(u64, u64)>, u64) {
+    if h.count == 0 || parts == 0 || limit < h.min { return ([], h.count) }
+    let span = limit - h.min
+    let rows = [(h.min + (span.to_f64() / parts.to_f64() * (k + 1).to_f64()).to_u64(), 0u64) for k in 0..parts]
+    let slower: u64 = 0
+    for i in bucket_of(h.min)..=bucket_of(h.max) {
+        if h.buckets[i] == 0 { continue }
+        let at = std.num.clamp(bucket_value(i), h.min, h.max)
+        if at > limit { slower += h.buckets[i]; continue }
+        rows[std.num.min(((at - h.min).to_f64() / (span + 1).to_f64() * parts.to_f64()).to_u64(), parts - 1)].1 += h.buckets[i]
+    }
+    (rows, slower)
+}
+
 /// Count, sum and extremes of a phase that isn't worth a histogram.
 @derive(Copy, Eq, Show)
 pub struct Span { pub count: u64 = 0, pub sum: u64 = 0, pub min: u64 = 0, pub max: u64 = 0 }

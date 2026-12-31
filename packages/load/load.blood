@@ -21,7 +21,7 @@ pub fn run(load: rush.core.Load) -> Stats
     let rows: Option<std.os.Fd> = if load.report == .Csv { open_rows(load.file)? } else { .None }
     defer { if move rows is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let show = load.live && std.sys.Stdio.is_tty(2)
-    let view = Live { target: show_target(load.request), connections, threads }
+    let view = Live { target: show_target(load.request), connections, threads, color: load.color }
     // Before the threads start, so that they inherit the blocked signals on Linux.
     let watch: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([.Int, .Term])) { .Ok(s) => .Some(move s), .Err(_) => .None }
     let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
@@ -62,7 +62,8 @@ pub fn run(load: rush.core.Load) -> Stats
         if show && now >= next_frame {
             next_frame = now + FRAME
             screen.clear()
-            view.draw(total, load.amount, now - start, screen_width(), mut screen)
+            let (width, height) = screen_size()
+            view.draw(total, load.amount, now - start, width, height, mut screen)
             let _ = try std.sys.Stdio.write_err_bytes(screen.view_of())
         }
         if messages.recv_timeout(FRAME) is .Ok(m) {
@@ -103,11 +104,11 @@ priv fn show_target(r: rush.core.Request) -> str {
     "${r.method} ${if r.url.scheme == .Https { "https" } else { "http" }}://$host:${r.url.port}${r.url.target}"
 }
 
-priv fn screen_width() -> u64 needs { std.sys.Tty } {
+priv fn screen_size() -> (u64, u64) needs { std.sys.Tty } {
     let err = std.os.from_raw(2)
     let size = try std.sys.Tty.winsize(err)
     let _ = std.os.into_raw(move err)
-    match size { .Ok(s) => if s.cols == 0 { 80 } else { s.cols.to_u64() }, .Err(_) => 80 }
+    match size { .Ok(s) => (if s.cols == 0 { 80 } else { s.cols.to_u64() }, s.rows.to_u64()), .Err(_) => (80, 0) }
 }
 
 priv const CSV_HEAD: str = "request-start,DNS,DNS+dialup,Response-delay,request-duration,bytes,status,error\n"

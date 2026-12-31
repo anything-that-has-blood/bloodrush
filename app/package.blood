@@ -1,7 +1,7 @@
 /// The program: reads the command line, asks the other packages to do the work, and prints.
 Package {
     name: "bloodrush"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bloodrush.main"
     deps: [
         Dep { name: "rush.core", caps: [] }

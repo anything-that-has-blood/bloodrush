@@ -64,6 +64,7 @@ Bloodrush uses the first `bloodrush.toml` that it finds in the current folder or
 | `--var NAME=VALUE` | Sets a [variable for one command](environments#set-a-variable-for-one-command). Can be repeated. For `run` and `test`. |
 | `--refresh` | Makes a new token first. For `run` and `test`. |
 | `--load` | Includes all load tests. For `test`. |
+| `--output-format json` | Prints the [results as JSON](tests#results-as-json). For `test`, and for `run` without a name. |
 
 ## Variables
 

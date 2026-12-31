@@ -58,8 +58,7 @@ cat user.json | bloodrush POST :8080/users
 | Command | Reads standard input |
 |---|---|
 | `bloodrush` | If it is not a terminal, and there is no field, no file and no `--raw`. Or with `@-`. |
-| `bloodrush load` | The same |
-| `bloodrush run` | Only with `@-` |
+| `bloodrush load`, `bloodrush run` | Only with `@-` |
 | `bloodrush test` | Never |
 
 `@-` names standard input as the body, as `@user.json` names a file:
@@ -74,7 +73,7 @@ In a cron job or a container, standard input may stay open and never end, and a 
 bloodrush --ignore-stdin :8080/jobs/cleanup
 ```
 
-`bloodrush run` needs no such option, also in a loop that reads a file:
+`bloodrush load` and `bloodrush run` need no such option, also in a loop that reads a file:
 
 ```sh
 while read -r id; do

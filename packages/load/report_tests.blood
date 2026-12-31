@@ -65,19 +65,71 @@ test "the live view keeps to the width and goes back up by as many lines" {
     for k in 0u64..30 {
         out.clear()
         s.completed += 10
-        v.draw(s, .Requests(100_000), k * 100_000_000, 40, mut out)
+        v.draw(s, .Requests(100_000), k * 100_000_000, 40, 50, mut out)
         let text = out.to_str()?
         let lines: u64 = 0
         for l in text.lines() {
             let n: u64 = 0
             for _c in l.chars() { n += 1 }
-            assert n <= 39 + 8
+            assert n <= 39 + 9
             lines += 1
         }
         assert lines == 6
-        assert k == 0 || text.starts_with("\r\u{1b}[6A\u{1b}[J")
+        assert k == 0 || text.starts_with("\r\u{1b}[6A")
         assert !text.contains("[31m") || !text.contains("\u{1b}[31m")
         if k > 12 { assert text.contains("Requests/sec  100 now") }
     }
-    v.draw(s, .Duration(0), 0, 0, mut out)
+    v.draw(s, .Duration(0), 0, 0, 0, mut out)
+}
+
+test "the live view has charts if there is room" {
+    let v = Live { target: "GET http://a/", connections: 5, threads: 1 }
+    let out = std.bytes.Bytes.new()
+    let s = filled()
+    s.completed = 0
+    for k in 0u64..=35 {
+        out.clear()
+        s.completed += if k < 20 { 1000 } else { 500 }
+        v.draw(s, .Duration(6_000_000_000), k * 100_000_000, 80, 24, mut out)
+    }
+    let text = out.to_str()?
+    assert text.lines().len() == 18
+    for want in ["Responses per second", "Response time", "█████ ", "8750  5000  1750", "0s    1s    2s    3s", "slower  ", "990 × 200"] { assert text.contains(want) }
+    for l in text.lines() {
+        let n: u64 = 0
+        for _c in l.chars() { n += 1 }
+        assert n <= 79 + 9
+    }
+    // A smaller terminal takes the charts away, and what is left of them.
+    out.clear()
+    v.draw(s, .Duration(6_000_000_000), 3_600_000_000, 80, 10, mut out)
+    assert out.to_str()?.starts_with("\r\u{1b}[18A\u{1b}[J") && out.to_str()?.lines().len() == 6
+}
+
+test "rows up to a limit" {
+    let h = Histogram.new()
+    for i in 1u64..=100 { h.record(i) }
+    h.record(1_000_000)
+    let (rows, slower) = h.below(100, 4)
+    assert slower == 1 && rows.len() == 4 && rows[3].0 == 100
+    let sum: u64 = 0
+    for r in rows { sum += r.1 }
+    assert sum == 100
+    let one = Histogram.new()
+    one.record(5)
+    let (few, none) = one.below(5, 2)
+    assert few.len() == 2 && few[0].1 == 1 && few[1].1 == 0 && none == 0
+}
+
+test "a steady rate gives even columns" {
+    let v = Live { target: "GET http://a/", connections: 1, threads: 1 }
+    let out = std.bytes.Bytes.new()
+    let s = Stats.new()
+    // Drawn every 130 ms, with what arrived 150 ms before.
+    for k in 0u64..=40 {
+        out.clear()
+        s.completed = (k * 130).saturating_sub(150)
+        v.draw(s, .Requests(10_000), k * 130_000_000, 80, 24, mut out)
+    }
+    for i in 0u64..5 { assert v.seconds[i] >= 995 && v.seconds[i] <= 1005 }
 }

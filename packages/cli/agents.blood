@@ -9,7 +9,7 @@ pub fn guide_agents() -> str {
 
 - Add `--check-status` when the result matters. Without it, a `404` or `500` also exits with 0.
 - Add `--timeout=30`. By default only connecting has a limit, of 5 seconds.
-- Add `-I` to a single request unless you pipe a body in. Otherwise it can wait for standard input that never ends. `run` and `test` do not need it.
+- Add `-I` to a single request unless you pipe a body in. Otherwise it can wait for standard input that never ends. `load`, `run` and `test` do not need it.
 - In a pipe, only the body is printed, without colors. Add `--print=hb` for the status and headers too. Errors and warnings go to standard error.
 - `--offline` prints a request without sending it. Use it to check what you wrote.
 - Do not run `bloodrush vault get`, because it prints a secret. Write `{{secret.NAME}}` in `bloodrush.toml` instead, and ask the user to run `bloodrush vault set NAME`.

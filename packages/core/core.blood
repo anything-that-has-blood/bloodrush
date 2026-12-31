@@ -96,7 +96,7 @@ pub enum Amount { Requests(u64), Duration(u64) }
 pub enum Report { Text, Json, Csv, Quiet }
 
 /// `bloodrush load [OPTIONS] [METHOD] URL [ITEM...]`. `rate` is requests per second over all connections, 0 is no limit.
-pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub live: bool = true, pub report: Report, pub file: Option<str> = .None }
+pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub live: bool = true, pub color: bool = false, pub report: Report, pub file: Option<str> = .None }
 
 pub enum Plan { Send(Send), Load(Load), Help(str), Version }
 

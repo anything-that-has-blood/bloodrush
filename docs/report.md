@@ -51,7 +51,7 @@ This report is from `bloodrush load -n 5000 -q 1000 --latency-correction POST :8
 
 ## While the test runs
 
-In a terminal, Bloodrush shows the current rate, latency, responses and errors on standard error. `--no-tui` turns this off. The report itself is printed at the end.
+In a terminal, Bloodrush shows the current rate, latency, responses and errors on standard error. In a terminal of at least 64 columns and 20 rows, two charts show the responses of each second and how the response times are spread. The last column is the current second, which is not over yet. `--no-tui` turns this off. The report itself is printed at the end.
 
 Press Ctrl-C to stop early. The report then covers the requests that were completed, and says that the run was stopped.
 
