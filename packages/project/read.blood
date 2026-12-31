@@ -38,7 +38,7 @@ priv fn read_vars(s: Source, value: toml.Value, at: str) -> Vec<Var> fails { Pro
     let vars: Vec<Var> = []
     for e in table(s, value, at)? {
         let here = under(at, e.key)
-        if !is_name(e.key) || e.key.starts_with("secret.") { fail bad(s, here, "\"${e.key}\" can't be the name of a variable") }
+        if !is_variable(e.key) { fail bad(s, here, "\"${e.key}\" can't be the name of a variable") }
         let text = match e.value {
             .Str { v } => v.clone(),
             .Int { v } => "$v",
@@ -98,14 +98,28 @@ priv fn read_auth(s: Source, v: toml.Value, name: str) -> Auth fails { ProjectEr
 
 priv fn read_request(s: Source, auths: [Auth], v: toml.Value, name: str) -> Saved fails { ProjectError } {
     let at = under("request", name)
-    let entries = only(s, v, at, ["send", "auth", "expect"])?
+    let entries = only(s, v, at, ["send", "auth", "expect", "capture"])?
     let given = find(entries, "send") ?? { fail bad(s, at, "${title(at)} needs send") }
     let (send, shown) = read_send(s, given, at)?
     Saved {
         name: name.clone(), kind: .Request, line: line_of(s, at), send, shown, options: [],
         auth: read_auth_name(s, auths, entries, at)?,
         expect: if find(entries, "expect") is .Some(e) { .Some(read_expect(s, e, under(at, "expect"))?) } else { .None },
+        capture: if find(entries, "capture") is .Some(c) { read_capture(s, c, under(at, "capture"))? } else { [] },
     }
+}
+
+/// A wrong path shows now, and not after a request has created something.
+priv fn read_capture(s: Source, value: toml.Value, at: str) -> Vec<(str, str)> fails { ProjectError } {
+    let out: Vec<(str, str)> = []
+    for e in table(s, value, at)? {
+        let here = under(at, e.key)
+        if !is_variable(e.key) { fail bad(s, here, "\"${e.key}\" can't be the name of a variable") }
+        let .Str { v } = e.value else { fail bad(s, here, "${show(at, e.key)} must be a path such as \"user.id\"") }
+        if (try rush.render.select("null", v, true)) is .Err(x) && x is .Path { .. } { fail bad(s, here, rush.render.select_message(x)) }
+        out.push((e.key.clone(), v.clone()))
+    }
+    out
 }
 
 /// `p` has the requests already: a load test may take over what one of them sends.
@@ -186,7 +200,7 @@ priv fn quoted(word: str) -> str {
 
 priv fn read_expect(s: Source, value: toml.Value, at: str) -> Expect fails { ProjectError } {
     let out = Expect {}
-    for e in only(s, value, at, ["status", "time", "headers", "body"])? {
+    for e in only(s, value, at, ["status", "time", "headers", "body", "within"])? {
         let here = under(at, e.key)
         match e.key {
             "status" => {
@@ -200,6 +214,7 @@ priv fn read_expect(s: Source, value: toml.Value, at: str) -> Expect fails { Pro
                 if out.status.is_empty() { fail bad(s, here, wrong) }
             }
             "time" => out.time = .Some(time(s, e.value, here)?),
+            "within" => out.within = .Some(time(s, e.value, here)?),
             "headers" => for h in table(s, e.value, here)? {
                 let .Str { v } = h.value else { fail bad(s, under(here, h.key), "the header \"${h.key}\" must be a string") }
                 out.headers.push((h.key.clone(), v.clone()))

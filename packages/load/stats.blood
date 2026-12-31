@@ -82,6 +82,7 @@ pub fn Histogram.percentile(h: Histogram, millionths: u64) -> u64 {
     // Rank rounded up, without an overflow for large counts.
     let part = std.num.min(millionths, 1_000_000u64)
     let rank = std.num.max(h.count / 1_000_000 * part + (h.count % 1_000_000 * part + 999_999) / 1_000_000, 1)
+    if rank == h.count { return h.max }
     let seen: u64 = 0
     for i in 0..BUCKETS {
         seen += h.buckets[i]

@@ -13,13 +13,18 @@ pub enum ProjectError {
     Unknown { kind: str, name: str, suggestion: Option<str> },
     /// `{{name}}` without a value. `reason` says what to do.
     Placeholder { name: str, reason: str },
+    /// `{{name}}` would come from the request `by`. `state` completes "which ...".
+    NotCaptured { name: str, by: str, state: str },
+    /// A variable of the command line that no request uses.
+    Unused { name: str, suggestion: Option<str> },
 }
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Request, Load }
 
+/// `is_test` says that `bloodrush test` runs it: it has expectations or captures something.
 @derive(Eq, Show)
-pub struct Listed { pub name: str, pub kind: Kind, pub send: str, pub has_expect: bool }
+pub struct Listed { pub name: str, pub kind: Kind, pub send: str, pub is_test: bool }
 
 /// `[auth.NAME]` with a `command`: its standard output, trimmed, is the token. `lifetime` is nanoseconds.
 @derive(Eq, Show)
@@ -29,6 +34,8 @@ pub struct TokenCommand { pub name: str, pub command: str, pub lifetime: Option<
 /// a path for `rush.render.select` and the JSON text of the value.
 pub struct Expect {
     pub status: Vec<u16> = [], pub time: Option<u64> = .None, pub headers: Vec<(str, str)> = [], pub body: Vec<(str, str)> = [],
+    /// How long to repeat the request until everything else holds.
+    pub within: Option<u64> = .None,
     /// For load tests: the lowest share of successful requests in percent, the lowest rate, and percentiles in millionths.
     pub success: Option<f64> = .None, pub rate: Option<f64> = .None, pub latency: Vec<(u64, u64)> = [],
 }
@@ -44,7 +51,14 @@ pub struct Project {
     priv vars: Vec<Var>, priv envs: Vec<Environment>, priv auths: Vec<Auth>,
     /// Requests and load tests in the order of the file.
     priv saved: Vec<Saved>,
+    /// Variables of the command line. They win over all others.
+    priv given: Vec<(str, str)> = [],
+    /// Variables from responses. They win over those of the file.
+    priv captured: Vec<Captured> = [],
 }
+
+/// Without a value if the request `by` failed.
+priv struct Captured { name: str, by: str, value: Option<str> }
 
 priv struct Var { name: str, value: Vec<Piece> }
 
@@ -56,7 +70,7 @@ priv enum Way { Command(TokenCommand), Options { words: Vec<Vec<Piece>>, user: V
 priv struct Auth { name: str, way: Way }
 
 /// `shown` is the command line as written. A load test that names a request has the words of that request.
-priv struct Saved { name: str, kind: Kind, line: u64, send: Vec<Vec<Piece>>, shown: str, options: Vec<Vec<Piece>>, auth: Option<str>, expect: Option<Expect> }
+priv struct Saved { name: str, kind: Kind, line: u64, send: Vec<Vec<Piece>>, shown: str, options: Vec<Vec<Piece>>, auth: Option<str>, expect: Option<Expect>, capture: Vec<(str, str)> = [] }
 
 priv const FILE: str = "bloodrush.toml"
 /// People write this file by hand; anything larger is a mistake.
@@ -87,11 +101,42 @@ priv fn io_error(path: str, e: std.sys.IoError) -> ProjectError {
 
 /// Everything in the file, in its order.
 pub fn Project.list(p: Project) -> Vec<Listed> {
-    [Listed { name: s.name.clone(), kind: s.kind, send: s.shown.clone(), has_expect: s.expect.is_some() } for s in p.saved]
+    [Listed { name: s.name.clone(), kind: s.kind, send: s.shown.clone(), is_test: s.expect.is_some() || !s.capture.is_empty() } for s in p.saved]
 }
 
 /// Fails if there is no `[env.NAME]` for it.
 pub fn Project.check_env(p: Project, env: Option<str>) fails { ProjectError } { let _ = variables(p, env)? }
+
+/// Sets variables for all requests. Each must be used by one of `requests`, or it is a typing error.
+pub fn Project.give(mut p: Project, given: [(str, str)], requests: [str]) fails { ProjectError } {
+    let used: Vec<str> = []
+    for r in requests { for word in command_line(p, saved(p, r)?) { for piece in word { if piece is .Name(n) { add_once(mut used, n) } } } }
+    for g in given { if !contains(used, g.0) { fail .Unused { name: g.0.clone(), suggestion: closest(g.0, used) } } }
+    p.given = given.to_vec()
+}
+
+/// Keeps what `[request.NAME.capture]` takes from the body of the response, or gives the reasons why that is not possible.
+pub fn Project.capture(mut p: Project, name: str, body: [u8]) -> Vec<str> fails { ProjectError } {
+    let wrong: Vec<str> = []
+    let found: Vec<Captured> = []
+    for c in saved(p, name)?.capture {
+        let values = rush.render.select(body, c.1, true) catch { e => { wrong.push("cannot capture ${c.0}: ${printable(rush.render.select_message(e))}"); continue } }
+        if values.len() == 1 { found.push(Captured { name: c.0.clone(), by: name.clone(), value: .Some(values[0].clone()) }) }
+        else { wrong.push("cannot capture ${c.0}: '${printable(c.1)}' gives ${values.len()} values, not one") }
+    }
+    if wrong.is_empty() { p.keep(found) }
+    wrong
+}
+
+/// The request failed, so what it captures has no value, also no earlier one.
+pub fn Project.capture_nothing(mut p: Project, name: str) fails { ProjectError } {
+    p.keep([Captured { name: c.0.clone(), by: name.clone(), value: .None } for c in saved(p, name)?.capture])
+}
+
+priv fn Project.keep(mut p: Project, new: Vec<Captured>) {
+    p.captured.retain { old => !new.any({ c => c.name == old.name }) }
+    p.captured.append_cloned(new)
+}
 
 /// The names of the `{{secret.NAME}}` that `expand` will need, each once.
 pub fn Project.secrets(p: Project, name: str, env: Option<str>) -> Vec<str> fails { ProjectError } {
@@ -180,7 +225,14 @@ priv fn variables(p: Project, env: Option<str>) -> Vec<Var> fails { ProjectError
 }
 
 priv fn variable(p: Project, vars: [Var], name: str) -> Vec<Piece> fails { ProjectError } {
+    for g in p.given { if g.0 == name { return [.Text(g.1.clone())] } }
+    for c in p.captured {
+        if c.name == name { return [.Text(c.value.clone() ?? { fail .NotCaptured { name: name.clone(), by: c.by.clone(), state: "failed" } })] }
+    }
     for v in vars { if v.name == name { return v.value.clone() } }
+    for s in p.saved {
+        if s.capture.any({ c => c.0 == name }) { fail .NotCaptured { name: name.clone(), by: s.name.clone(), state: "did not run before; set it with --var $name=VALUE" } }
+    }
     // It may exist, but only in an environment that was not chosen.
     for e in p.envs {
         for v in e.vars { if v.name == name { fail .Placeholder { name: name.clone(), reason: "add it to [vars], or choose an environment that has it, such as --env ${e.name}" } } }
@@ -208,6 +260,8 @@ pub fn message(e: ProjectError) -> str {
             let near = if suggestion is .Some(n) { "; did you mean \"$n\"?" } else { "" }
             "there is no $kind \"${printable(name)}\"$near"
         }
+        .NotCaptured { name, by, state } => "{{$name}} is captured by `$by`, which $state",
+        .Unused { name, suggestion } => "--var: no request here uses {{${printable(name)}}}${if suggestion is .Some(n) { "; did you mean \"$n\"?" } else { "" }}",
         .Placeholder { name, reason } => "no value for {{$name}}: $reason",
     }
 }

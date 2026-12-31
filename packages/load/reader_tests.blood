@@ -22,6 +22,16 @@ fn read(text: str, step: u64, bodyless: bool = false) -> Seen {
 
 fn check_read(text: str, want: Seen) {
     for step in [1u64, 2, 3, 7, 16, 100_000] { assert read(text, step) == want }
+    // Two pieces, divided at every place.
+    let all = std.bytes.of_str(text)
+    for cut in 0..=all.len() {
+        let r = Reader.new(false)
+        let at: u64 = 0
+        let fed = r.feed(all.view_of()[0..cut], mut at)
+        if fed == .More { fed = r.feed(all.view_of(), mut at) }
+        if fed == .More { fed = r.closed() }
+        assert Seen { fed, status: r.status, body: r.body, close: r.close, left: all.len() - at } == want
+    }
 }
 
 test "content length, and the next response is left alone" {
