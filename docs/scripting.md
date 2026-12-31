@@ -1,5 +1,16 @@
-title: Scripting and exit status
-lead: Bloodrush exits with 0 when it got a response, whatever its status code. `--check-status` turns error responses into exit statuses.
+title: Scripts and exit status
+lead: Use a value from a response in a script, and let the script stop when a request fails.
+
+```sh
+TOKEN=$(bloodrush --select access_token POST :8080/login user=ada password=secret)
+bloodrush --check-status -A bearer -a "$TOKEN" :8080/account
+```
+
+`--select` prints [one value](output#print-one-value) of a JSON response. `--check-status` turns an error response into an exit status.
+
+## Exit status
+
+Without `--check-status`, every response is a success, also `404` or `500`. With it, the status depends on the response:
 
 ```sh
 if bloodrush --check-status --quiet :8080/health; then
@@ -7,11 +18,9 @@ if bloodrush --check-status --quiet :8080/health; then
 fi
 ```
 
-## Exit status
-
 | Status | Meaning |
 |---|---|
-| `0` | A response was received |
+| `0` | Bloodrush received a response |
 | `1` | The request failed, or an argument is not valid |
 | `2` | The request timed out |
 | `3` | `3xx` response, with `--check-status` and without `--follow` |
@@ -19,32 +28,41 @@ fi
 | `5` | `5xx` response, with `--check-status` |
 | `6` | Too many redirects |
 
+## The body in a pipe
+
+In a pipe or a file, Bloodrush prints only the body, without colors or indentation:
+
+```sh
+bloodrush :8080/users | jq '.items[].name'
+```
+
+```text
+"Ada"
+"Grace"
+```
+
+Errors and warnings go to standard error, so they do not mix with the body. With `--check-status`, an error response also prints a warning, which `-qq` hides:
+
+```text
+bloodrush: warning: HTTP 404 Not Found
+```
+
 ## Standard input
 
-If standard input is not a terminal, Bloodrush reads it as the body of the request. In a cron job, a container or a loop, nothing may ever arrive there. Add `--ignore-stdin` in scripts, so that the program does not wait for it. Empty input counts as no body.
+If standard input is not a terminal, Bloodrush reads it as the body of the request. In a cron job or a container, input may never arrive, and Bloodrush waits for it. Add `--ignore-stdin` there:
 
 ```sh
 bloodrush --ignore-stdin POST :8080/jobs name=cleanup
 ```
 
-## Use the body
+## Load tests
 
-When the output is redirected, only the body is printed, without colors or formatting. It can go directly into another program:
-
-```sh
-bloodrush :8080/users | jq '.[].name'
-```
-
-Errors go to standard error and do not mix with the body. With `--check-status`, so does a warning with the status, such as `HTTP 404 Not Found`; `-qq` hides it.
-
-## Load tests in CI
-
-`bloodrush load` has a [JSON report](report-formats) for thresholds in a pipeline. It exits with:
+`bloodrush load` exits with:
 
 | Status | Meaning |
 |---|---|
-| `0` | At least one response was completed |
-| `1` | No response was completed, or the test could not start |
-| `130` | The test was stopped with Ctrl-C |
+| `0` | At least one response arrived |
+| `1` | No response arrived, or the test could not start |
+| `130` | You stopped the test with Ctrl-C |
 
-Error responses do not change the exit status. Read them from the report.
+Error responses do not change this status. To fail a build when a server is too slow, write the limits into a [test](tests), or read the [JSON report](report-formats).

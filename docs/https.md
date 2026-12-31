@@ -9,11 +9,11 @@ bloodrush https://example.com
 
 ## TLS implementation
 
-Bloodrush uses the TLS implementation of Blood's own `tls` package. It is written in Blood, and it has not had an independent security audit. Consider this before you send credentials or personal data over untrusted networks with it.
+Bloodrush uses the TLS implementation of Blood's own `tls` package. It is written in Blood, and it has not had an independent security audit. Consider this before you send credentials or personal data over untrusted networks.
 
 ## TLS 1.3 only
 
-A server that offers only TLS 1.2 or older cannot be reached. The error says that the server does not offer TLS 1.3. Bloodrush never falls back to an older version or to plain HTTP.
+A server that offers only TLS 1.2 or older cannot be reached. Bloodrush never falls back to an older version or to plain HTTP.
 
 ## Load tests
 

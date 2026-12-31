@@ -2,7 +2,7 @@ title: Options
 lead: Every option of `bloodrush`. The options of `bloodrush load` are on [their own page](load-options).
 
 ```text
-bloodrush [OPTIONS] [METHOD] URL [ITEM...]
+bloodrush [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 ```
 
 Options can stand anywhere before `--`. A long option takes its value after `=` or as the next argument. Short options can be written together, such as `-fv`. `--no-` in front of a long name restores its default.
@@ -11,9 +11,15 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 
 | Argument | Meaning |
 |---|---|
-| `METHOD` | The HTTP method. Defaults to `GET`, or to `POST` if the request has a body. |
+| `METHOD` | The [HTTP method](methods). Defaults to `GET`, or to `POST` if the request has a body. |
 | `URL` | The address. The scheme defaults to `http://`, and `:8080/path` means `localhost`. |
-| `ITEM` | A header, query parameter, field or file, as [Request items](request-items) describes. |
+| `Name:value` | A header |
+| `name==value` | A URL parameter |
+| `name=value`, `name:=json` | A field with a string, or with any JSON value |
+| `name@path` | A file to upload, with `--form` or `--multipart` |
+| `@path` | A file as the whole body |
+
+[Headers, parameters and data](request-data) has examples of each.
 
 ## Body
 
@@ -37,6 +43,7 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--meta`, `-m` | Prints only the metadata of the response |
 | `--verbose`, `-v` | Same as `--all --print=HBhb`; twice for the metadata too |
 | `--all` | Prints every response of a redirect chain |
+| `--select=PATH` | Prints only the value at a [path](output#print-one-value) of the JSON response |
 | `--pretty=WHAT` | `all`, `colors`, `format` or `none` |
 | `--stream`, `-S` | Prints the body while it arrives |
 | `--output=PATH`, `-o` | Writes the output to a file |
@@ -83,6 +90,16 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--ignore-stdin`, `-I` | Does not read the body from standard input |
 | `--help` | Prints the options |
 | `--version` | Prints the version |
+
+## Projects
+
+| Command | Meaning |
+|---|---|
+| `bloodrush run NAME` | Sends a [saved request](saved-requests) |
+| `bloodrush test` | [Checks](tests) the responses of saved requests |
+| `bloodrush vault` | Stores [secrets](secrets) |
+
+[bloodrush.toml](project-file) lists their options.
 
 ## Times
 

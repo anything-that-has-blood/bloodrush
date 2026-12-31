@@ -94,6 +94,9 @@ main .note { max-width: none; margin: 1.5rem 0; padding: 0.875rem 1.125rem; bord
 .k { color: var(--red); }
 .s, .n { color: var(--value); }
 .c { color: var(--soft); }
+.t { font-weight: 600; }
+/* What a copied command must not contain. */
+.label { user-select: none; -webkit-user-select: none; }
 
 /* tables */
 .table { margin: 1.25rem 0 1.75rem; overflow-x: auto; }

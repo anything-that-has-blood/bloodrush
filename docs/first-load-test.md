@@ -5,7 +5,7 @@ lead: `bloodrush load` repeats one request over many connections and reports thr
 
 ## Prepare the request
 
-A load test takes the same method, URL and [items](request-items) as a single request. Send it once first and check the response:
+A load test takes the same method, URL, [headers and data](request-data) as a single request. Send it once first and check the response:
 
 ```sh
 bloodrush POST :8080/users name=Ada age:=36
@@ -17,6 +17,26 @@ Add `load`. Without options, Bloodrush sends 200 requests over 50 connections. I
 
 ```sh
 bloodrush load POST :8080/users name=Ada age:=36
+```
+
+The report begins with a summary and the latency, and ends with the status codes. This one is shortened:
+
+```text
+Summary:
+  Success rate:  100.00%
+  Total:         9.5606 ms
+  Slowest:       4.8392 ms
+  Fastest:       1.2356 ms
+  Average:       2.2683 ms
+  Requests/sec:  20919.1345
+
+Response time distribution:
+  50.00% in 1.7490 ms
+  90.00% in 4.3418 ms
+  99.00% in 4.7677 ms
+
+Status code distribution:
+  [201] 200 responses
 ```
 
 ## Set the size

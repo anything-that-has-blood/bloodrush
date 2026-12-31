@@ -1,6 +1,55 @@
 title: Reading the report
 lead: The text report has a summary, a histogram and percentiles of the latency, connection times, and the number of responses for each status code.
 
+```text
+Summary:
+  Success rate:  100.00%
+  Total:         4.9997 s
+  Slowest:       10.5626 ms
+  Fastest:       0.0755 ms
+  Average:       0.7240 ms
+  Requests/sec:  1000.0637
+
+  Total data:    415.04 KiB
+  Size/request:  85 B
+  Size/sec:      83.01 KiB
+
+Response time histogram:
+   0.0755 ms [1]    |
+   1.1242 ms [4883] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+   2.1729 ms [57]   |
+   3.2216 ms [17]   |
+   4.2703 ms [12]   |
+   5.3191 ms [13]   |
+   6.3678 ms [7]    |
+   7.4165 ms [5]    |
+   8.4652 ms [4]    |
+   9.5139 ms [0]    |
+  10.5626 ms [1]    |
+
+Response time distribution:
+  10.00% in 0.6492 ms
+  25.00% in 0.6656 ms
+  50.00% in 0.6738 ms
+  75.00% in 0.6779 ms
+  90.00% in 0.6984 ms
+  95.00% in 0.7598 ms
+  99.00% in 2.8590 ms
+  99.90% in 7.3892 ms
+  99.99% in 10.5626 ms
+
+Details (average, fastest, slowest):
+  Connect:       0.1434 ms, 0.0669 ms, 0.3714 ms
+  First byte:    0.7240 ms, 0.0755 ms, 10.5626 ms
+  DNS lookup:    1.3000 ms
+
+Status code distribution:
+  [200] 5000 responses
+
+```
+
+This report is from `bloodrush load -n 5000 -q 1000 --latency-correction :8080/users` against a server on the same machine.
+
 ## While the test runs
 
 In a terminal, Bloodrush shows the current rate, latency, responses and errors on standard error. `--no-tui` turns this off. The report itself is printed at the end.

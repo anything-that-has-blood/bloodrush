@@ -65,6 +65,7 @@ h1 { max-width: 744px; font-size: 24px; line-height: 36px; font-weight: 500; tex
 .shown { display: flex; flex-direction: column; gap: 16px; }
 .framed { border: 1px solid var(--line); border-radius: 8px; padding: 32px; }
 pre.framed { align-self: start; font: 14px/24px var(--mono); }
+.shown > pre.framed { align-self: stretch; }
 .items { display: grid; gap: 12px; font: 15px/24px var(--mono); }
 .items li { display: grid; grid-template-columns: 16ch 1fr 22ch 14ch; gap: 16px; align-items: center; }
 .items i { height: 2px; border-radius: 1px; background: var(--accent); }

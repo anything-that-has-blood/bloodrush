@@ -1,21 +1,40 @@
 title: Offline mode
-lead: `--offline` builds a request and prints it without opening a connection.
+lead: `--offline` prints a request without sending it.
 
 ```sh
-bloodrush --offline POST :8080/users name=Ada age:=36
+bloodrush --offline POST :8080/users name=Ada 'address[city]=Rome'
 ```
 
-The output has the headers and the body as they would be sent. Use it to check quoting and nested JSON, or to look at a request before a [load test](first-load-test) repeats it.
+```http
+POST /users HTTP/1.1
+Host: localhost:8080
+User-Agent: bloodrush/0.2.0
+Accept-Encoding: gzip, deflate
+Accept: application/json, */*;q=0.5
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 40
 
-## Print a part
+{
+    "name": "Ada",
+    "address": {
+        "city": "Rome"
+    }
+}
+```
 
-`--print=B` prints only the body, for example to a file:
+Use it to check quotes and nested JSON, or to look at a request before a [load test](first-load-test) repeats it. In a pipe or a file, the body is not indented; it has exactly the bytes that would be sent.
+
+## Only the body
+
+`--print=B` prints the body alone, for example to write a file:
 
 ```sh
-bloodrush --offline --print=B POST :8080/users name=Ada 'tags[]=admin' \
-  > user.json
+bloodrush --offline --print=B POST :8080/users name=Ada 'tags[]=admin' > user.json
 ```
 
-## Files and standard input
+`user.json` then contains `{"name":"Ada","tags":["admin"]}`.
 
-Offline mode reads files and standard input as usual, because they are part of the request. Sessions are read as well. Nothing needs the network, so host names are not resolved and a Digest challenge cannot be answered.
+## What still happens
+
+Bloodrush reads files, standard input and [sessions](sessions), because they are part of the request. It opens no connection and does not look up the host name. A Digest login needs a response of the server, so the printed request is the first one, without credentials.

@@ -14,11 +14,15 @@ priv struct Group { name: str, pages: Vec<str> }
 priv fn groups() -> Vec<Group> {
     [
         Group { name: "Getting started", pages: ["installation", "quick-start"] }
-        Group { name: "Requests", pages: ["request-items", "json", "forms", "headers", "authentication", "redirects", "https", "proxies", "output", "downloads", "sessions", "configuration", "offline", "scripting"] }
+        Group { name: "Requests", pages: ["request-data", "methods", "json", "forms", "headers", "authentication", "output", "offline", "redirects", "downloads", "sessions", "https", "proxies", "configuration", "scripting"] }
         Group { name: "Load testing", pages: ["first-load-test", "rate", "latency", "report", "report-formats", "load-limits"] }
-        Group { name: "Reference", pages: ["options", "load-options", "from-httpie", "from-oha"] }
+        Group { name: "Projects", pages: ["saved-requests", "environments", "secrets", "tokens", "tests"] }
+        Group { name: "Reference", pages: ["options", "load-options", "project-file", "from-httpie", "from-oha"] }
     ]
 }
+
+/// Pages that have a new address, and where they are now.
+priv const MOVED: [(str, str); 1] = [("request-items", "request-data")]
 
 priv struct Source { slug: str, title: str, lead: str, text: str }
 
@@ -53,7 +57,7 @@ priv fn navigation(sources: Vec<Source>, current: str) -> str {
         }
         out.push("</ul>")
     }
-    out.push("<p>Project</p><ul aria-label=\"Project\"><li><a href=\"$REPO\">Source on GitHub</a></li></ul>")
+    out.push("<p>Source</p><ul aria-label=\"Source\"><li><a href=\"$REPO\">GitHub</a></li></ul>")
     out
 }
 
@@ -194,6 +198,7 @@ priv fn build(prefix: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.
     }
     anchors.insert("index", [])
     write("index.html", at_prefix(home(mut book)?, prefix))?
+    for (old, new) in MOVED { write("$old.html", "<!doctype html>\n<title>This page has moved</title>\n<meta http-equiv=\"refresh\" content=\"0; url=$prefix/$new\">\n<a href=\"$prefix/$new\">This page has moved</a>\n")? }
     write("search.json", "[${std.text.join(search, ",")}]")?
     for name in ["style.css", "home.css", "home.js", "site.js", "icon.svg", "fonts/figtree.woff2", "fonts/plex-mono.woff2", "fonts/plex-mono-600.woff2", "fonts/figtree-OFL.txt", "fonts/plex-mono-OFL.txt"] { put(name, std.sys.Fs.read("$THEME/$name")?)? }
 
@@ -228,7 +233,7 @@ priv fn home_commands() -> str needs { std.sys.Fs } fails { std.sys.IoError, std
         let pieces = code.before.split("<")
         let text = pieces[0].clone()
         for j in 1..pieces.len() { if (try std.text.split_once(pieces[j], ">")) is .Ok(tag) { text.push(tag.after) } }
-        if text.starts_with("bloodrush") || text.starts_with("#") { out.push("${text.replace("\nPOST", " POST")}\n") }
+        if !text.starts_with("# bloodrush.toml") && (text.starts_with("bloodrush") || text.starts_with("#")) { out.push("${text.replace("\nPOST", " POST")}\n") }
     }
     out.push("```\n")
     out

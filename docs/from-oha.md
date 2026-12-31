@@ -14,7 +14,7 @@ bloodrush load -z 30s -c 100 -q 500 --latency-correction :8080/users
 
 ## The request
 
-Options that describe the request are replaced by a method and [items](request-items):
+Options that describe the request are replaced by a method, [headers and data](request-data):
 
 | oha | Bloodrush |
 |---|---|

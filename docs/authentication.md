@@ -1,47 +1,57 @@
 title: Authentication
-lead: `--auth` adds credentials to a request, with the Basic scheme unless `--auth-type` selects another one.
+lead: `--auth` sends a user name and a password, or a token.
 
 ```sh
 bloodrush --auth ada:secret :8080/account
 ```
 
-`-a` is short for `--auth`, and `-A` for `--auth-type`.
+```http
+GET /account HTTP/1.1
+Authorization: Basic YWRhOnNlY3JldA==
+```
+
+`-a` is short for `--auth`. This is the Basic scheme; `--auth-type`, or `-A`, selects another one.
+
+## Tokens
+
+With `-A bearer`, the value of `--auth` is the token:
+
+```sh
+bloodrush -A bearer -a "$TOKEN" :8080/account
+```
+
+```http
+GET /account HTTP/1.1
+Authorization: Bearer 9f2c71d4e8
+```
+
+Bloodrush can also get the token itself and renew it when it expires. See [Tokens that refresh](tokens).
 
 ## Basic
 
-Basic is the default. The first colon separates the user name from the password. A user name without a colon is an error, and `ada:` sends an empty password.
+The first colon separates the user name from the password. For an empty password, end with the colon:
 
 ```sh
-bloodrush --auth=ada: :8080/account
+bloodrush -a ada: :8080/account
 ```
 
-## Digest
-
-Digest answers a challenge of the server. Bloodrush sends the request without credentials first, and repeats it with the response to the challenge. The algorithms are MD5 and SHA-256. `qop=auth-int`, which also signs the body, is not supported.
-
-```sh
-bloodrush -A digest -a ada:secret :8080/account
-```
-
-## Bearer
-
-The value of `--auth` is the token:
-
-```sh
-bloodrush -A bearer -a "$TOKEN" https://api.example.com/account
-```
-
-## Credentials in the URL
-
-A user name and password in the URL are sent as Basic credentials. `--auth` takes precedence.
+A user name and password in the URL are sent in the same way. `--auth` has precedence.
 
 ```sh
 bloodrush http://ada:secret@localhost:8080/account
 ```
 
-## Credentials from .netrc
+## Digest
 
-If a request has no credentials, Bloodrush looks for the host in `~/.netrc`, or in the file that the environment variable `NETRC` names. The entry `default` applies to all other hosts. The credentials are sent with the Basic scheme and are never saved in a [session](sessions).
+```sh
+bloodrush -A digest -a ada:secret :8080/account
+```
+
+Bloodrush first sends the request without credentials. The server refuses it with `401` and a random value, and Bloodrush repeats the request with a hash of that value and the password. `-v` shows both requests. MD5 and SHA-256 are supported; `qop=auth-int`, which also signs the body, is not.
+
+## Passwords from .netrc
+
+If a request has no credentials, Bloodrush looks for the host in `~/.netrc`:
 
 ```text
 machine api.example.com
@@ -49,6 +59,14 @@ machine api.example.com
   password secret
 ```
 
-`--auth`, credentials in the URL and an `Authorization` header take precedence. `bloodrush load` does not read the file.
+This request is then sent with the user `ada`:
 
-> Bloodrush does not ask for a password. Arguments are visible to other processes of the same machine and stay in the history of the shell, so take a password from an environment variable instead of typing it.
+```sh
+bloodrush https://api.example.com/account
+```
+
+An entry `default` is for all other hosts. The environment variable `NETRC` sets the path of another file. `--auth`, credentials in the URL and an `Authorization` header have precedence. The credentials are not saved in a [session](sessions), and `bloodrush load` does not read the file.
+
+## Keep passwords out of the command
+
+Other processes on the same machine can see the arguments of a command, and the shell keeps them in its history. Take the password from an environment variable, as with `"$TOKEN"` above, or keep it in the [vault](secrets) of a project.

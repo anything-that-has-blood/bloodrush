@@ -1,8 +1,8 @@
 title: Load options
-lead: Every option of `bloodrush load`. Items, methods and URLs are the same as for a single request.
+lead: Every option of `bloodrush load`. The method, the URL, headers and data are the same as for a single request.
 
 ```text
-bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
+bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 ```
 
 ## Load

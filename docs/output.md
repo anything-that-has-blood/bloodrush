@@ -1,56 +1,148 @@
 title: Output and formatting
-lead: In a terminal, Bloodrush prints the response headers and the formatted body in color. In a pipe or a file, it prints the body unchanged.
+lead: Choose which parts of the request and the response Bloodrush prints, or print a single value of a JSON body.
 
-## Choose what is printed
+```sh
+bloodrush --verbose PATCH :8080/users/7 age:=37
+```
 
-`--print`, or `-p`, takes any combination of these letters:
+`--verbose`, or `-v`, prints the request and the response:
 
-| Letter | Prints |
+```http
+PATCH /users/7 HTTP/1.1
+Host: localhost:8080
+User-Agent: bloodrush/0.2.0
+Accept-Encoding: gzip, deflate
+Accept: application/json, */*;q=0.5
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 10
+
+{
+    "age": 37
+}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 17
+
+{
+    "id": 7,
+    "age": 37
+}
+```
+
+Without an option, Bloodrush prints the response headers and the body in a terminal, and only the body in a pipe or a file.
+
+## Choose the parts
+
+| Option | Prints |
+|---|---|
+| `--headers`, `-h` | Response headers |
+| `--body`, `-b` | Response body |
+| `--meta`, `-m` | Times of the response |
+| `--verbose`, `-v` | Request and response, also of redirects |
+| `-vv` | The same, and the times |
+
+For any other combination, give the letters of the parts to `--print`, or `-p`:
+
+| Letter | Part |
 |---|---|
 | `H` | Request headers |
 | `B` | Request body |
 | `h` | Response headers |
 | `b` | Response body |
-| `m` | Metadata of the response, such as the time it took |
+| `m` | Times of the response |
+
+This prints the headers of both and no body:
 
 ```sh
-bloodrush --print=Hh :8080/users
+bloodrush --print=Hh :8080/users/7
 ```
 
-These options are short forms:
+The times look like this:
 
-| Option | Same as |
+```text
+DNS lookup: 0.000762s
+Connect: 0.000166459s
+First byte: 0.000092s
+Elapsed time: 0.001033209s
+```
+
+## Print one value
+
+`--select` prints a value of a JSON response and nothing else:
+
+```sh
+bloodrush --select name :8080/users/7
+```
+
+```text
+Ada
+```
+
+Strings are printed without quotes, so the value can go straight into a variable:
+
+```sh
+TOKEN=$(bloodrush --select access_token POST :8080/login user=ada password=secret)
+```
+
+The path describes where the value is. These paths belong to this response of `:8080/users`:
+
+```json
+{
+    "items": [
+        {
+            "id": 7,
+            "name": "Ada",
+            "age": 36
+        },
+        {
+            "id": 8,
+            "name": "Grace",
+            "age": 45
+        }
+    ],
+    "total": 2
+}
+```
+
+| Path | Prints |
 |---|---|
-| `--headers`, `-h` | `--print=h` |
-| `--body`, `-b` | `--print=b` |
-| `--meta`, `-m` | `--print=m` |
-| `--verbose`, `-v` | `--print=HBhb`, and shows redirects |
-| `-vv` | `--print=HBhbm` |
+| `total` | `2` |
+| `items[0].name` | `Ada` |
+| `items[-1].name` | `Grace`, from the last element |
+| `items[].name` | `Ada` and `Grace`, each on its own line |
+| `items[0]` | `{"id":7,"name":"Ada","age":36}` |
+| `.` | The whole body, on one line |
 
-The default is `hb` in a terminal, `b` when the output is redirected, and `HB` with `--offline`.
+Quote a name that has a dot or a bracket: `limits."api.read"`. Quote the whole path as well if your shell treats square brackets specially:
+
+```sh
+bloodrush --select 'items[].name' :8080/users
+```
+
+If a value is missing, Bloodrush prints an error and exits with status 1. With `[]`, every element must have the value; an empty array prints nothing. `--select` cannot be combined with `--offline`, `--download` or options that print something else, such as `-v`.
 
 ## Colors and formatting
 
-`--pretty` sets how the output is processed:
+`--pretty` controls colors and the indentation of JSON:
 
 | Value | Result |
 |---|---|
-| `all` | Colors and formatting, the default in a terminal |
-| `colors` | Colors only |
-| `format` | Formatting only |
-| `none` | Neither, the default when the output is redirected |
-
-Formatting indents JSON by four spaces. Headers and JSON keys keep the order in which the server sent them, and numbers keep their text: `1.10` stays `1.10`.
+| `all` | Both, the default in a terminal |
+| `colors` | Only colors |
+| `format` | Only indentation |
+| `none` | Neither, the default in a pipe or a file |
 
 ```sh
 bloodrush --pretty=format :8080/users > users.json
 ```
 
-If the environment variable `NO_COLOR` is set to any text, no colors are printed.
+Headers and JSON keys stay in the order of the server, and numbers keep their digits: `1.10` stays `1.10`. If the environment variable `NO_COLOR` is set, no colors are printed.
 
-## Quiet
+## Print nothing
 
-`--quiet`, or `-q`, prints nothing except errors and warnings. Given twice, it hides warnings too. The exit status still reports [the result](scripting).
+`--quiet`, or `-q`, prints only errors and warnings, and `-qq` only errors. The [exit status](scripting) still tells you the result.
 
 ```sh
 bloodrush --quiet --check-status :8080/health
@@ -58,4 +150,12 @@ bloodrush --quiet --check-status :8080/health
 
 ## Binary data and control characters
 
-A binary body is not written to a terminal. Bloodrush prints a notice instead, and you can save it with [`--download`](downloads) or a redirection. A body that is formatted or shown in a terminal can have at most 1 GiB. Control characters in headers and text are escaped, so that a response cannot change the state of your terminal.
+A terminal cannot show binary data, so Bloodrush prints a notice instead:
+
+```text
++-----------------------------------------+
+| NOTE: binary data not shown in terminal |
++-----------------------------------------+
+```
+
+Save such a body with [`--download`](downloads) or `>`. Control characters in a response are escaped, so that it cannot change the state of your terminal. A body that is formatted or shown in a terminal can have at most 1 GiB.
