@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 mkdir -p dist
 
 make() {
-  blood build bloodrush.main --release --target "$1" -o "dist/$2"
+  blood build bloodrush.main --release --opt=z --lto=full --target "$1" -o "dist/$2"
   ls -l "dist/$2"
 }
 

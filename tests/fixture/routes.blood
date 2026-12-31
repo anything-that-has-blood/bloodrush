@@ -225,6 +225,11 @@ pub fn answer(s: Seen) -> Reply {
         },
         "bytes" => Reply.new(200, "application/octet-stream", pattern(std.num.min(number(second, 100), 100_000_000))),
         "json" => json(200, SAMPLE),
+        // Creates a user from a JSON object, for the samples of the website.
+        "users" => {
+            let given = lossy(s.body)
+            json(201, if given.starts_with("{") && given.len() > 2 { "{\"id\":7,${given[1..].clone()}" } else { "{\"id\":7}" }).with("Location", "/users/7")
+        },
         "json-as-text" => text(200, SAMPLE),
         "bad-json" => json(200, "{\"open\": [1, 2"),
         "html" => Reply.new(200, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html><title>Hi</title><p>é</p>\n")),

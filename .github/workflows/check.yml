@@ -26,7 +26,7 @@ jobs:
       - run: blood test
       - name: Build the program and the end-to-end tests
         run: |
-          blood build bloodrush.main --release -o "$RUNNER_TEMP/bloodrush"
+          blood build bloodrush.main --release --opt=z --lto=full -o "$RUNNER_TEMP/bloodrush"
           blood build fixture.main -o "$RUNNER_TEMP/fixture"
           blood build e2e.main -o "$RUNNER_TEMP/e2e"
           echo "The release build of bloodrush has $(stat -c %s "$RUNNER_TEMP/bloodrush") bytes." | tee -a "$GITHUB_STEP_SUMMARY"
