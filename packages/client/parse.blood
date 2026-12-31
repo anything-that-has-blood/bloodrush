@@ -1,0 +1,248 @@
+/// Reads HTTP/1.1 responses out of a buffer: the head, and the framing of the body.
+namespace rush.client
+
+/// The largest response head that is accepted, all fields together.
+pub const MAX_HEAD: u64 = 131_072
+priv const MAX_FIELDS: u64 = 1_000
+/// The longest chunk-size line, extensions included.
+priv const MAX_CHUNK_LINE: u64 = 16_384
+
+/// How a body ends.
+@derive(Copy, Eq, Show)
+priv enum Body { Done, Length(u64), Chunked(ChunkAt), UntilClose }
+
+@derive(Copy, Eq, Show)
+priv enum ChunkAt {
+    Size,
+    /// Inside a chunk, with this many bytes to come.
+    Data(u64),
+    /// Behind the data of a chunk, where a line break has to be.
+    Gap,
+    /// In the trailer, after this many bytes of it.
+    Trailer(u64),
+}
+
+/// Where the empty line that ends a head stops, looking from `from`.
+priv fn head_end(buf: [u8], from: u64) -> Option<u64> {
+    loop (i: u64 = from) {
+        if i >= buf.len { break .None }
+        if buf[i] == '\n' {
+            if i + 1 < buf.len && buf[i + 1] == '\n' { break .Some(i + 2) }
+            if i + 2 < buf.len && buf[i + 1] == '\r' && buf[i + 2] == '\n' { break .Some(i + 3) }
+        }
+        continue(i + 1)
+    }
+}
+
+/// The response head at the start of `buf` and its length in bytes, or `.None` while it is not
+/// complete. An informational (1xx) head is returned like any other.
+pub fn parse_head(buf: [u8]) -> Option<(rush.core.Head, u64)> fails { rush.core.NetError } {
+    parse_head_from(buf, 0)?
+}
+
+/// `from` is how much of `buf` an earlier call has searched already.
+priv fn parse_head_from(buf: [u8], from: u64) -> Option<(rush.core.Head, u64)> fails { rush.core.NetError } {
+    let magic: [u8] = "HTTP/1."
+    for i: u64 in 0..std.num.min(magic.len, buf.len) {
+        if buf[i] != magic[i] { fail .Protocol { detail: "the server did not answer with HTTP/1.1" } }
+    }
+    let .Some(end) = head_end(buf, if from > 3 { from - 3 } else { 0 }) else {
+        if buf.len > MAX_HEAD { fail .Protocol { detail: "the response head is larger than $MAX_HEAD bytes" } }
+        return .None
+    }
+    if end > MAX_HEAD { fail .Protocol { detail: "the response head is larger than $MAX_HEAD bytes" } }
+    let at: u64 = 0
+    let (status, reason) = status_line(next_line(buf, mut at))?
+    let headers: Vec<rush.core.Header> = []
+    while at < end {
+        let line = next_line(buf, mut at)
+        if line.len == 0 { break }
+        if headers.len() >= MAX_FIELDS { fail .Protocol { detail: "the response has more than $MAX_FIELDS header fields" } }
+        for b in line { if b == 0 || b == '\r' { fail .Protocol { detail: "a response header contains a control character" } } }
+        if line[0] == ' ' || line[0] == '\t' {
+            // A value folded over two lines, which RFC 9112 section 5.2 lets a client join.
+            let last = headers.len()
+            if last == 0 { fail .Protocol { detail: "the first response header starts with a space" } }
+            let more = text_of(trim(line))
+            headers[last - 1].value.push(" ")
+            headers[last - 1].value.push(more)
+            continue
+        }
+        headers.push(field_line(line)?)
+    }
+    .Some((rush.core.Head { version: .Http11, status, reason, headers }, end))
+}
+
+/// The line at `at` without its line break, and moves `at` behind it.
+priv fn next_line(buf: [u8], mut at: u64) -> [u8] from { buf } {
+    let start = at
+    while at < buf.len && buf[at] != '\n' { at += 1 }
+    let stop = if at > start && buf[at - 1] == '\r' { at - 1 } else { at }
+    if at < buf.len { at += 1 }
+    buf[start..stop]
+}
+
+priv fn status_line(line: [u8]) -> (u16, str) fails { rush.core.NetError } {
+    // HTTP/1.x SP 3DIGIT [SP reason]
+    let ok = line.len >= 12 && line[7] >= '0' && line[7] <= '9' && line[8] == ' ' && (line.len == 12 || line[12] == ' ')
+    if !ok { fail .Protocol { detail: "the status line of the response is malformed" } }
+    let status: u16 = 0
+    for b in line[9..12] {
+        if b < '0' || b > '9' { fail .Protocol { detail: "the status code of the response is not a number" } }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    if status < 100 { fail .Protocol { detail: "the status code of the response is below 100" } }
+    (status, if line.len > 13 { text_of(trim(line[13..line.len])) } else { "" })
+}
+
+priv fn field_line(line: [u8]) -> rush.core.Header fails { rush.core.NetError } {
+    let colon: u64 = 0
+    while colon < line.len && line[colon] != ':' { colon += 1 }
+    if colon == line.len || colon == 0 { fail .Protocol { detail: "a response header has no name" } }
+    for b in line[0..colon] {
+        if !is_token_byte(b) { fail .Protocol { detail: "a response header has an invalid name" } }
+    }
+    rush.core.Header { name: text_of(line[0..colon]), value: text_of(trim(line[colon + 1..line.len])) }
+}
+
+priv fn trim(line: [u8]) -> [u8] from { line } {
+    let a: u64 = 0
+    let b = line.len
+    while a < b && (line[a] == ' ' || line[a] == '\t') { a += 1 }
+    while b > a && (line[b - 1] == ' ' || line[b - 1] == '\t') { b -= 1 }
+    line[a..b]
+}
+
+/// Header text as UTF-8, or read as ISO-8859-1 when it is not UTF-8.
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+            for b in bytes { let _ = out.push_scalar(b.to_u32()) }
+            out.into_str_lossy()
+        }
+    }
+}
+
+/// How the body behind `head` is framed, by RFC 9112 section 6.3.
+priv fn framing(head: rush.core.Head, method: str) -> Body fails { rush.core.NetError } {
+    if method == "HEAD" || head.status < 200 || head.status == 204 || head.status == 304 { return .Done }
+    let coded = false
+    let chunked = false
+    let length: Option<u64> = .None
+    for h in head.headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            for part in h.value.split(",") {
+                let coding = std.text.ascii_lower_str(part.trim())
+                if coding.is_empty() || coding == "identity" { continue }
+                if chunked || coding != "chunked" { fail .Protocol { detail: "the transfer coding \"${printable(h.value)}\" is not supported" } }
+                chunked = true
+            }
+            coded = true
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            for part in h.value.split(",") {
+                let n = content_length(part.trim())?
+                if length is .Some(before) && before != n { fail .Protocol { detail: "the response has two different Content-Length values" } }
+                length = .Some(n)
+            }
+        }
+    }
+    if chunked { return .Chunked(.Size) }
+    if coded { return .UntilClose }
+    match length {
+        .Some(0) => .Done,
+        .Some(n) => .Length(n),
+        .None => .UntilClose,
+    }
+}
+
+priv fn content_length(text: str) -> u64 fails { rush.core.NetError } {
+    let bytes: [u8] = text
+    let digits = bytes.len > 0
+    for b in bytes { if b < '0' || b > '9' { digits = false } }
+    if !digits { fail .Protocol { detail: "the Content-Length of the response is not a number" } }
+    std.num.parse_u64(text) catch { _ => fail .Protocol { detail: "the Content-Length of the response is too large" } }
+}
+
+/// Moves body bytes from the front of `inbox` to `into`, and `body` along with them. It takes all it
+/// can use; bytes that stay in `inbox` are an incomplete line, or lie behind the end of the body.
+priv fn take_body(mut inbox: std.bytes.Bytes, mut body: Body, mut into: std.bytes.Bytes) fails { rush.core.NetError } {
+    match body {
+        .Done => (),
+        .UntilClose => {
+            into.push_bytes(inbox.view_of())
+            inbox.clear()
+        }
+        .Length(left) => {
+            let n = std.num.min(left, inbox.len())
+            into.push_bytes(inbox.view_range(0, n))
+            inbox.consume(n)
+            body = if n == left { .Done } else { .Length(left - n) }
+        }
+        .Chunked(start) => {
+            let at: u64 = 0
+            let next = take_chunks(inbox.view_of(), mut at, start, mut into)?
+            inbox.consume(at)
+            body = match next { .Some(s) => .Chunked(s), .None => .Done }
+        }
+    }
+}
+
+/// `.None` once the last chunk and the trailer are read.
+priv fn take_chunks(buf: [u8], mut at: u64, start: ChunkAt, mut into: std.bytes.Bytes) -> Option<ChunkAt> fails { rush.core.NetError } {
+    loop (state: ChunkAt = start) {
+        match state {
+            .Data(left) => {
+                let n = std.num.min(left, buf.len - at)
+                into.push_bytes(buf[at..at + n])
+                at += n
+                if n < left { return .Some(.Data(left - n)) }
+                continue(.Gap)
+            }
+            .Gap => {
+                if at == buf.len || (buf[at] == '\r' && at + 1 == buf.len) { return .Some(.Gap) }
+                if buf[at] == '\r' { at += 1 }
+                if buf[at] != '\n' { fail .Protocol { detail: "a chunk of the response is longer than its size" } }
+                at += 1
+                continue(.Size)
+            }
+            .Size => {
+                let .Some(line) = whole_line(buf, mut at)? else { return .Some(.Size) }
+                let size = chunk_size(line)?
+                continue(if size == 0 { .Trailer(0) } else { .Data(size) })
+            }
+            .Trailer(seen) => {
+                let before = at
+                let .Some(line) = whole_line(buf, mut at)? else { return .Some(.Trailer(seen)) }
+                if line.len == 0 { return .None }
+                let total = seen + (at - before)
+                if total > MAX_HEAD { fail .Protocol { detail: "the trailer of the response is too large" } }
+                continue(.Trailer(total))
+            }
+        }
+    }
+}
+
+priv fn whole_line(buf: [u8], mut at: u64) -> Option<[u8]> from { buf } fails { rush.core.NetError } {
+    let i = at
+    while i < buf.len && buf[i] != '\n' { i += 1 }
+    if i - at > MAX_CHUNK_LINE { fail .Protocol { detail: "a line between two chunks of the response is too long" } }
+    if i == buf.len { return .None }
+    .Some(next_line(buf, mut at))
+}
+
+priv fn chunk_size(line: [u8]) -> u64 fails { rush.core.NetError } {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        let .Some(v) = std.enc.hex_nibble(b) else {
+            if digits > 0 && (b == ';' || b == ' ' || b == '\t') { break }
+            fail .Protocol { detail: "a chunk size of the response is malformed" }
+        }
+        digits += 1
+        if size > 0x0fff_ffff_ffff_ffff { fail .Protocol { detail: "a chunk size of the response is too large" } }
+        size = size * 16 + v.to_u64()
+    }
+    if digits == 0 { fail .Protocol { detail: "a chunk size of the response is missing" } }
+    size
+}

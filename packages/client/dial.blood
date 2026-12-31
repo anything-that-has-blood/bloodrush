@@ -1,0 +1,352 @@
+/// Reaches the server of a request: name lookup, TCP or a Unix socket, proxies and TLS.
+namespace rush.client
+
+priv enum ProxyKind { Http, Socks { remote_dns: bool } }
+
+priv struct Proxy { kind: ProxyKind, host: str, port: u16, user: str, password: str }
+
+/// `http://`, `socks5://` and `socks5h://`, with user and password if need be. Without a scheme it is
+/// an HTTP proxy.
+priv fn parse_proxy(text: str) -> Proxy fails { rush.core.NetError } {
+    let full = if text.contains("://") { text.clone() } else { "http://$text" }
+    let url = std.url.parse(full) catch { _ => fail .Protocol { detail: "the proxy address is not a valid URL" } }
+    let kind: ProxyKind = match std.text.ascii_lower_str(url.scheme) {
+        "http" => .Http,
+        // As in curl: with socks5h the proxy looks the name up.
+        "socks5" => .Socks { remote_dns: false },
+        "socks5h" => .Socks { remote_dns: true },
+        _ => fail .Protocol { detail: "a proxy must be an http://, socks5:// or socks5h:// address" }
+    }
+    let host = bare_host(url.host)
+    if host.is_empty() { fail .Protocol { detail: "the proxy address has no host" } }
+    let port = url.port ?? (if kind is .Http { 80 } else { 1080 })
+    Proxy { kind, host, port, user: decoded(url.username().to_owned()), password: decoded(url.password().to_owned()) }
+}
+
+priv fn bare_host(host: str) -> str {
+    let n = host.len()
+    if n >= 2 && host.starts_with("[") && host.ends_with("]") { host[1..n - 1].clone() } else { host.clone() }
+}
+
+priv fn decoded(text: str) -> str {
+    let out = ""
+    try { std.url.decode_component(text, mut out)?; out } catch { _ => text.clone() }
+}
+
+priv struct Dialed { link: Link, timing: rush.core.Timing, http2: bool, form: TargetForm, proxy_auth: Option<str> }
+
+priv fn dial(request: rush.core.Request, transport: rush.core.Transport, started: u64, total: Until) -> Dialed
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Unix }
+    fails { rush.core.NetError }
+{
+    let url = request.url
+    let https = url.scheme is .Https
+    // Everything that can be refused without a connection is refused first.
+    let config: Option<tls.ClientConfig> = if https { .Some(tls_config(url, transport)?) } else { .None }
+    let proxy: Option<Proxy> = match transport.proxy {
+        .Some(text) if transport.unix_socket is .None => .Some(parse_proxy(text)?),
+        _ => .None
+    }
+    let until = until_sooner(until_new(started, transport.connect_timeout, .Connect), total)
+    let timing = rush.core.Timing {}
+
+    let link = match transport.unix_socket {
+        .Some(path) => {
+            let from = std.sys.Clock.now()
+            let link = connect_unix(path)?
+            timing.connect = std.sys.Clock.now() - from
+            link
+        }
+        .None => match proxy {
+            .Some(p) => connect_tcp(p.host, p.port, until, mut timing)?,
+            .None => connect_tcp(url.host, url.port, until, mut timing)?,
+        }
+    }
+    errdefer link_close(move link)
+
+    let form: TargetForm = .Path
+    let proxy_auth: Option<str> = .None
+    if proxy is .Some(p) {
+        let from = std.sys.Clock.now()
+        match p.kind {
+            .Http => {
+                if !p.user.is_empty() || !p.password.is_empty() {
+                    let pair = "${p.user}:${p.password}"
+                    proxy_auth = .Some("Basic ${std.enc.base64_str(pair, .Standard)}")
+                }
+                if https { tunnel_http(mut link, url, proxy_auth, until_during(until, .Proxy))? } else { form = .Absolute }
+            }
+            .Socks { remote_dns } => tunnel_socks(mut link, url, p, remote_dns, until_during(until, .Proxy))?,
+        }
+        timing.connect += std.sys.Clock.now() - from
+    }
+
+    let http2 = transport.http2 && !https && form is .Path
+    if move config is .Some(c) {
+        let from = std.sys.Clock.now()
+        let alpn = link_secure(mut link, move c, url.host, until_during(until, .Tls))?
+        timing.tls = std.sys.Clock.now() - from
+        http2 = alpn is .Some(name) && name == "h2"
+    }
+    if https { form = .Path }
+    Dialed { link, timing, http2, form, proxy_auth: if https { .None } else { proxy_auth } }
+}
+
+priv fn tls_config(url: rush.core.Url, transport: rush.core.Transport) -> tls.ClientConfig
+    needs { std.sys.TlsRoots, std.sys.Fs } fails { rush.core.NetError }
+{
+    if !transport.verify {
+        // The `tls` package has no way to accept a certificate it did not verify, and going on with
+        // verification would do something else than was asked for.
+        fail .Tls { detail: "certificate verification cannot be turned off: Blood's TLS always verifies. Trust the certificate authority of the server with a CA file instead" }
+    }
+    let name = if url.host.ends_with(".") { url.host[0..url.host.len() - 1].clone() } else { url.host.clone() }
+    let server_name = tls.ServerName.parse(name) catch { _ => fail .Tls { detail: "the host name cannot be used with TLS" } }
+    let roots: tls.TrustStore = match transport.ca_file {
+        .None => tls.TrustStore.system() catch { _ => fail .Tls { detail: "the trusted certificates of the system cannot be read" } }
+        .Some(path) => {
+            let pem = std.sys.Fs.read(path) catch { e => fail .Tls { detail: "the CA file $path cannot be read: ${e.kind.message()}" } }
+            let store = tls.TrustStore.from_pem(pem) catch { _ => fail .Tls { detail: "the CA file $path is not a PEM file with certificates" } }
+            if store.len() == 0 { fail .Tls { detail: "the CA file $path has no certificate authority that can be used" } }
+            store
+        }
+    }
+    let alpn: Vec<str> = if transport.http2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+    tls.ClientConfig { server_name, roots, alpn }
+}
+
+priv fn connect_unix(path: str) -> Link needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { rush.core.NetError } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail .Connect { address: path.clone(), detail: e.kind.message() } }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Connect { address: path.clone(), detail: e.kind.message() }
+    }
+    link_new(move fd)?
+}
+
+/// How long an address may take while there are others to try.
+priv const NEXT_ADDRESS_AFTER: u64 = 1_000_000_000
+
+/// Tries the addresses of `host` one after the other.
+priv fn connect_tcp(host: str, port: u16, until: Until, mut timing: rush.core.Timing) -> Link
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let from = std.sys.Clock.now()
+    let addresses = lookup(host, port)?
+    let looked_up = std.sys.Clock.now()
+    timing.dns = looked_up - from
+    let last: rush.core.NetError = .Dns { host: host.clone() }
+    let n = addresses.len()
+    for i in 0..n {
+        let part = if i + 1 < n { until_sooner(until_new(std.sys.Clock.now(), NEXT_ADDRESS_AFTER, .Connect), until) } else { until }
+        let made = try connect_one(addresses[i], part)
+        match move made {
+            .Ok(link) => {
+                timing.connect = std.sys.Clock.now() - looked_up
+                return link
+            }
+            .Err(e) => last = e
+        }
+        // The whole limit, unlike the part of one address, ends the attempts.
+        let _ = until_left(until)?
+    }
+    fail last
+}
+
+priv fn lookup(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { rush.core.NetError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(a) { return [a] }
+    let names = std.sys.Dns.resolve(host) catch { _ => fail .Dns { host: host.clone() } }
+    let found: Vec<std.sys.SocketAddr> = []
+    for name in names { if (try std.sys.SocketAddr.parse_ip(name, port)) is .Ok(a) { found.push(a) } }
+    if found.is_empty() { fail .Dns { host: host.clone() } }
+    alternate(found)
+}
+
+/// The families in turn, beginning with the one the resolver put first, so that a network without
+/// working IPv6 costs one attempt.
+priv fn alternate(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    if found.is_empty() { return [] }
+    let v6 = found[0].is_v6()
+    let first = [a for a in found if a.is_v6() == v6]
+    let second = [a for a in found if a.is_v6() != v6]
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
+    }
+    out
+}
+
+priv fn connect_one(address: std.sys.SocketAddr, until: Until) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let start = std.sys.Net.connect_start(address) catch { e => fail .Connect { address: address.text(), detail: e.kind.message() } }
+    match move start {
+        .Connected { fd } => link_new(move fd)?
+        .InProgress { fd } => {
+            let link = link_new(move fd)?
+            errdefer link_close(move link)
+            link_wait_connected(mut link, until)?
+            std.sys.Net.connect_finish(link.fd) catch { e => fail .Connect { address: address.text(), detail: e.kind.message() } }
+            link
+        }
+    }
+}
+
+/// Until a connection is made or refused, the socket is not writable.
+priv fn link_wait_connected(mut l: Link, until: Until) needs { std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    let events: Vec<std.sys.PollEvent> = []
+    try { std.sys.Poll.modify_fd(mut l.poller, l.fd.borrow(), TOKEN, std.sys.Interest.of(.Writable))? }
+    catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
+    loop {
+        let left = until_left(until)?
+        events.clear()
+        let n = std.sys.Poll.wait(mut l.poller, mut events, left) catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
+        if n > 0 { break }
+    }
+    try { std.sys.Poll.modify_fd(mut l.poller, l.fd.borrow(), TOKEN, std.sys.Interest.of(.Readable))? }
+    catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
+}
+
+/// Asks an HTTP proxy for a connection to the server of `url`.
+priv fn tunnel_http(mut l: Link, url: rush.core.Url, auth: Option<str>, until: Until)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let to = "${url_host(url.host)}:${url.port}"
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("CONNECT ")
+    push_target(to, mut ask)
+    ask.push_str(" HTTP/1.1\r\n")
+    push_field("Host", to, mut ask)
+    if auth is .Some(value) { push_field("Proxy-Authorization", value, mut ask) }
+    ask.push_str("\r\n")
+    link_queue(mut l, ask.view_of())?
+    link_push(mut l, until)?
+    let .Some(head) = link_read_head(mut l, until)? else { fail .Connect { address: to, detail: "the proxy closed the connection" } }
+    if head.status < 200 || head.status > 299 {
+        fail .Connect { address: to, detail: "the proxy answered ${head.status} ${printable(head.reason)}" }
+    }
+    l.sealed.push_bytes(l.inbox.view_of())
+    l.inbox.clear()
+}
+
+/// The next final response head, or `.None` when the connection ends before any byte of it.
+priv fn link_read_head(mut l: Link, until: Until) -> Option<rush.core.Head>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let searched: u64 = 0
+    loop {
+        if link_take_head(mut l, mut searched)? is .Some(head) { return .Some(head) }
+        if !link_pull(mut l, until)? {
+            if l.inbox.is_empty() { return .None }
+            fail .Protocol { detail: "the connection ended inside the response head" }
+        }
+    }
+}
+
+/// Takes a final head out of `inbox` when it is complete there, dropping 1xx heads before it.
+priv fn link_take_head(mut l: Link, mut searched: u64) -> Option<rush.core.Head> fails { rush.core.NetError } {
+    loop {
+        let found = parse_head_from(l.inbox.view_of(), searched)?
+        match move found {
+            .None => {
+                searched = l.inbox.len()
+                return .None
+            }
+            .Some((head, size)) => {
+                l.inbox.consume(size)
+                searched = 0
+                if head.status >= 200 || head.status == 101 { return .Some(head) }
+            }
+        }
+    }
+}
+
+/// RFC 1928, with the user name and password of RFC 1929.
+priv fn tunnel_socks(mut l: Link, url: rush.core.Url, proxy: Proxy, remote_dns: bool, until: Until)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let to = "${url_host(url.host)}:${url.port}"
+    let known = !proxy.user.is_empty()
+    if proxy.user.len() > 255 || proxy.password.len() > 255 { fail .Protocol { detail: "the user or password for the proxy is too long" } }
+    if known { link_queue(mut l, b"\x05\x02\x00\x02")? } else { link_queue(mut l, b"\x05\x01\x00")? }
+    let chosen = link_take(mut l, 2, until)?
+    if chosen[0] != 5 { fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" } }
+    match chosen[1] {
+        0 => (),
+        2 if known => {
+            let login = std.bytes.Bytes.new()
+            login.push_byte(1)
+            login.push_byte(proxy.user.len().to_u8())
+            login.push_str(proxy.user)
+            login.push_byte(proxy.password.len().to_u8())
+            login.push_str(proxy.password)
+            link_queue(mut l, login.view_of())?
+            let answer = link_take(mut l, 2, until)?
+            if answer[1] != 0 { fail .Connect { address: to, detail: "the proxy refused the user or password" } }
+        }
+        _ => fail .Connect { address: to, detail: "the proxy asks for a login that was not given" }
+    }
+    let ask = std.bytes.Bytes.new()
+    ask.push_bytes(b"\x05\x01\x00")
+    let ip: Option<std.sys.SocketAddr> = match (try std.sys.SocketAddr.parse_ip(url.host, url.port)) {
+        .Ok(a) => .Some(a),
+        .Err(_) => if remote_dns { .None } else { .Some(lookup(url.host, url.port)?[0]) }
+    }
+    match ip {
+        .Some(a) => match a.ip() {
+            .V4(v4) => {
+                ask.push_byte(1)
+                ask.push_bytes(v4.octets())
+            }
+            .V6(v6) => {
+                ask.push_byte(4)
+                ask.push_bytes(v6.octets())
+            }
+        }
+        .None => {
+            if url.host.len() > 255 { fail .Protocol { detail: "the host name is too long for SOCKS5" } }
+            ask.push_byte(3)
+            ask.push_byte(url.host.len().to_u8())
+            ask.push_str(url.host)
+        }
+    }
+    ask.push_u16_be(url.port)
+    link_queue(mut l, ask.view_of())?
+    let answer = link_take(mut l, 4, until)?
+    if answer[0] != 5 { fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" } }
+    if answer[1] != 0 { fail .Connect { address: to, detail: socks_text(answer[1]) } }
+    // The address the proxy uses, which is of no interest here.
+    let rest: u64 = match answer[3] {
+        1 => 4,
+        4 => 16,
+        3 => link_take(mut l, 1, until)?[0].to_u64(),
+        _ => fail .Connect { address: to, detail: "the proxy does not speak SOCKS5" }
+    }
+    let _ = link_take(mut l, rest + 2, until)?
+    if url.scheme is .Https {
+        l.sealed.push_bytes(l.inbox.view_of())
+        l.inbox.clear()
+    }
+}
+
+priv fn socks_text(code: u8) -> str {
+    match code {
+        2 => "the proxy does not allow this connection",
+        3 => "the proxy cannot reach the network",
+        4 => "the proxy cannot reach the host",
+        5 => "the server refused the connection of the proxy",
+        6 => "the connection of the proxy took too long",
+        _ => "the proxy could not connect (SOCKS5 error $code)",
+    }
+}
+
+/// Exactly `n` bytes, sending what is queued before.
+priv fn link_take(mut l: Link, n: u64, until: Until) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
+    while l.inbox.len() < n {
+        if !link_pull(mut l, until)? { fail .Protocol { detail: "the proxy closed the connection" } }
+    }
+    let out = l.inbox.view_range(0, n).to_vec()
+    l.inbox.consume(n)
+    out
+}

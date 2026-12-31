@@ -1,0 +1,133 @@
+/// Turns a request into HTTP/1.1 bytes. Everything that leaves the process passes through here, so
+/// this is where a line break in a header is kept from starting a header of its own.
+namespace rush.client
+
+priv enum TargetForm { Path, Absolute }
+
+/// The request as it goes over the wire. A body is framed as one chunk when the request has
+/// `Transfer-Encoding: chunked`. A missing Host, and a missing Content-Length of a request with a
+/// body, are added. Bytes that would break the framing are replaced; `check_request` reports them.
+pub fn encode_request(request: rush.core.Request, mut out: std.bytes.Bytes) {
+    push_head(request, .Path, mut out)
+    push_body_start(request, mut out)
+    out.push_bytes(request.body)
+    push_body_end(request, mut out)
+}
+
+/// Refuses a request that `encode_request` could only send in a changed form.
+pub fn check_request(request: rush.core.Request) fails { rush.core.NetError } {
+    if !is_token(request.method) { fail .Protocol { detail: "the method is not a valid HTTP token" } }
+    if request.url.host.is_empty() { fail .Protocol { detail: "the URL has no host" } }
+    for h in request.headers {
+        if !is_token(h.name) { fail .Protocol { detail: "\"${printable(h.name)}\" is not a valid header name" } }
+        let value: [u8] = h.value
+        for b in value {
+            if b == '\r' || b == '\n' || b == 0 { fail .Protocol { detail: "the value of the header ${h.name} contains a line break or a NUL" } }
+        }
+    }
+}
+
+/// `text` with control characters shown as `?`, for messages.
+priv fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for b in bytes { out.push_byte(if b < 0x20 || b == 0x7f { '?' } else { b }) }
+    out.into_str_lossy()
+}
+
+/// RFC 9110 section 5.6.2.
+priv fn is_token(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len == 0 { return false }
+    for b in bytes { if !is_token_byte(b) { return false } }
+    true
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'),
+    }
+}
+
+/// The host as it stands in a URL: an IPv6 address in brackets.
+priv fn url_host(host: str) -> str {
+    if host.contains(":") { "[$host]" } else { host.clone() }
+}
+
+priv fn default_port(scheme: rush.core.Scheme) -> u16 {
+    match scheme { .Http => 80, .Https => 443 }
+}
+
+/// Host and port as in the Host header, without the default port.
+priv fn authority(url: rush.core.Url) -> str {
+    if url.port == default_port(url.scheme) { url_host(url.host) } else { "${url_host(url.host)}:${url.port}" }
+}
+
+priv fn is_chunked(request: rush.core.Request) -> bool {
+    match rush.core.header(request.headers, "transfer-encoding") {
+        .Some(v) => std.text.ascii_lower_str(v).trim().ends_with("chunked"),
+        .None => false,
+    }
+}
+
+priv fn push_head(request: rush.core.Request, form: TargetForm, mut out: std.bytes.Bytes) {
+    push_token(request.method, mut out)
+    out.push_byte(' ')
+    if form is .Absolute {
+        out.push_str("http://")
+        push_target(authority(request.url), mut out)
+    }
+    if !request.url.target.starts_with("/") && request.url.target != "*" { out.push_byte('/') }
+    push_target(request.url.target, mut out)
+    out.push_str(" HTTP/1.1\r\n")
+    if rush.core.header(request.headers, "host") is .None {
+        push_field("Host", authority(request.url), mut out)
+    }
+    for h in request.headers { push_field(h.name, h.value, mut out) }
+    if request.body.len() > 0 && !is_chunked(request) && rush.core.header(request.headers, "content-length") is .None {
+        push_field("Content-Length", "${request.body.len()}", mut out)
+    }
+    out.push_str("\r\n")
+}
+
+/// What goes before the body, and `push_body_end` what goes after it.
+priv fn push_body_start(request: rush.core.Request, mut out: std.bytes.Bytes) {
+    if !is_chunked(request) || request.body.len() == 0 { return }
+    out.push_str(std.text.fmt_hex_u64(request.body.len(), 1))
+    out.push_str("\r\n")
+}
+
+priv fn push_body_end(request: rush.core.Request, mut out: std.bytes.Bytes) {
+    if !is_chunked(request) { return }
+    if request.body.len() > 0 { out.push_str("\r\n") }
+    out.push_str("0\r\n\r\n")
+}
+
+priv fn push_token(text: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = text
+    for b in bytes { if is_token_byte(b) { out.push_byte(b) } }
+}
+
+/// The target is encoded already; what may still not stand in a request line is percent-encoded.
+priv fn push_target(text: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = text
+    for b in bytes {
+        if b <= 0x20 || b >= 0x7f {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_field(name: str, value: str, mut out: std.bytes.Bytes) {
+    let before = out.len()
+    push_token(name, mut out)
+    if out.len() == before { return }
+    out.push_str(": ")
+    let bytes: [u8] = value
+    for b in bytes { out.push_byte(if b == '\r' || b == '\n' || b == 0 { ' ' } else { b }) }
+    out.push_str("\r\n")
+}
