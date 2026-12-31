@@ -1,6 +1,7 @@
 /// Reaches the server of a request: name lookup, TCP or a Unix socket, proxies and TLS.
 namespace rush.client
 
+@derive(Copy)
 priv enum ProxyKind { Http, Socks { remote_dns: bool } }
 
 priv struct Proxy { kind: ProxyKind, host: str, port: u16, user: str, password: str }
@@ -30,7 +31,7 @@ priv fn bare_host(host: str) -> str {
 
 priv fn decoded(text: str) -> str {
     let out = ""
-    try { std.url.decode_component(text, mut out)?; out } catch { _ => text.clone() }
+    try { std.url.decode_component(text, mut out)?; out } catch { std.Malformed { .. } => text.clone() }
 }
 
 priv struct Dialed { link: Link, timing: rush.core.Timing, http2: bool, form: TargetForm, proxy_auth: Option<str> }
