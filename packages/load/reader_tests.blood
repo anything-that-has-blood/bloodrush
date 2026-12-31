@@ -1,0 +1,96 @@
+namespace rush.load
+
+@derive(Copy, Eq, Show)
+struct Seen { fed: Fed, status: u16, body: u64, close: bool, left: u64 }
+
+/// Feeds `text` in pieces of `step` bytes.
+fn read(text: str, step: u64, bodyless: bool = false) -> Seen {
+    let input = std.bytes.of_str(text)
+    let r = Reader.new(bodyless)
+    let fed: Fed = .More
+    let used: u64 = 0
+    while used < input.len() && fed == .More {
+        let to = std.num.min(used + step, input.len())
+        let at: u64 = 0
+        fed = r.feed(input.view_of()[used..to], mut at)
+        used += at
+        if fed == .More { assert used == to }
+    }
+    if fed == .More { fed = r.closed() }
+    Seen { fed, status: r.status, body: r.body, close: r.close, left: input.len() - used }
+}
+
+fn check_read(text: str, want: Seen) {
+    for step in [1u64, 2, 3, 7, 16, 100_000] { assert read(text, step) == want }
+}
+
+test "content length, and the next response is left alone" {
+    check_read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloHTTP", Seen { fed: .Done, status: 200, body: 5, close: false, left: 4 })
+    check_read("HTTP/1.1 404 Not Found\r\ncontent-length:0\r\nX: y\r\n\r\n", Seen { fed: .Done, status: 404, body: 0, close: false, left: 0 })
+    check_read("HTTP/1.1 200\r\nCONTENT-LENGTH: \t 3 \r\n\r\nabc", Seen { fed: .Done, status: 200, body: 3, close: false, left: 0 })
+}
+
+test "bare line feeds are accepted" {
+    check_read("HTTP/1.1 200 OK\nContent-Length: 2\n\nok", Seen { fed: .Done, status: 200, body: 2, close: false, left: 0 })
+}
+
+test "chunked, with extensions and trailers" {
+    check_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n5;a=\"b\"\r\nhello\r\nA \r\n0123456789\r\n0\r\nX-End: 1\r\n\r\nZ", Seen { fed: .Done, status: 200, body: 15, close: false, left: 1 })
+    check_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", Seen { fed: .Done, status: 200, body: 0, close: false, left: 0 })
+}
+
+test "a body without a length ends with the connection" {
+    check_read("HTTP/1.1 200 OK\r\n\r\nall of it", Seen { fed: .Done, status: 200, body: 9, close: true, left: 0 })
+    check_read("HTTP/1.0 200 OK\r\nServer: x\r\n\r\n", Seen { fed: .Done, status: 200, body: 0, close: true, left: 0 })
+}
+
+test "connection headers and old versions" {
+    check_read("HTTP/1.1 200 OK\r\nConnection: foo, Close\r\nContent-Length: 0\r\n\r\n", Seen { fed: .Done, status: 200, body: 0, close: true, left: 0 })
+    check_read("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", Seen { fed: .Done, status: 200, body: 0, close: true, left: 0 })
+    check_read("HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 0\r\n\r\n", Seen { fed: .Done, status: 200, body: 0, close: false, left: 0 })
+}
+
+test "interim responses are skipped, 204 and 304 have no body" {
+    check_read("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx", Seen { fed: .Done, status: 200, body: 1, close: false, left: 0 })
+    check_read("HTTP/1.1 204 No Content\r\n\r\nH", Seen { fed: .Done, status: 204, body: 0, close: false, left: 1 })
+    check_read("HTTP/1.1 304 Not Modified\r\nContent-Length: 900\r\n\r\n", Seen { fed: .Done, status: 304, body: 0, close: false, left: 0 })
+}
+
+test "a HEAD response has no body" {
+    assert read("HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n", 5, true) == Seen { fed: .Done, status: 200, body: 0, close: false, left: 0 }
+}
+
+test "a connection that closes early is no response" {
+    for text in ["", "HTT", "HTTP/1.1 200 OK\r\nContent-Le", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", "HTTP/1.1 100 Continue\r\n\r\n"] {
+        for step in [1u64, 1000] { assert read(text, step).fed == Fed.Bad }
+    }
+}
+
+test "what isn't HTTP/1 is refused and never traps" {
+    for text in [
+        "SSH-2.0-OpenSSH_9.9\r\n", "HTTP/2 200\r\n\r\n         ", "HTTP/1.1 20x OK\r\n\r\n", "HTTP/1.1 099 No\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 101 Switching\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", "HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab",
+    ] {
+        for step in [1u64, 5, 1000] { assert read(text, step).fed == Fed.Bad }
+    }
+}
+
+test "a head without an end is refused at 64 KiB" {
+    let text = "HTTP/1.1 200 OK\r\n"
+    while text.len() < 70_000 { text.push("X-Filler: 0123456789012345678901234567890123456789\r\n") }
+    assert read(text, 1000).fed == Fed.Bad
+    assert read(text, 100_000).fed == Fed.Bad
+}
+
+test "random bytes and random splits never trap" (seed: u64, mut t: std.Tape) {
+    let parts = ["HTTP/1.1 200 OK\r\n", "HTTP/1.", "1 204 X\r\n", "Transfer-Encoding: chunked\r\n", "Content-Length: 7\r\n", "\r\n", "\n", "5\r\nhello\r\n", "0\r\n", "ffffffffffffff\r\n", "é", "\0", ": ", "Connection: close\r\n", "c", "T"]
+    let _ = seed
+    for _round in 0..200 {
+        let text = ""
+        for _k in 0..t.pick(12) { text.push(parts[t.pick(parts.len())]) }
+        let _ = read(text, t.pick(9) + 1)
+    }
+}

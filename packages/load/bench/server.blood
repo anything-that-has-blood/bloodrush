@@ -1,0 +1,200 @@
+/// A small keep-alive HTTP/1.1 server on 127.0.0.1, for the benchmarks and tests of `rush.load` only.
+/// It is no part of the tool: Bloodrush has no server.
+///
+/// The path selects the behaviour: `/` answers 200 with a fixed body, `/chunked` in chunks, `/close`
+/// closes after the response, `/until-close` ends the body by closing, `/drop` closes without a
+/// response, `/hang` never answers, `/garbage` is not HTTP, `/continue` sends a 103 first, `/404`
+/// answers with that status, `/split` sends one byte at a time.
+namespace rush.bench
+
+pub struct Config { pub port: u16 = 0, pub threads: u64 = 4, pub body: u64 = 13 }
+
+pub linear struct Server {
+    pub port: u16,
+    priv listener: std.os.Fd,
+    priv counters: std.sync.Shared<Counters>,
+    priv workers: Vec<std.sys.Thread<()>>,
+}
+
+priv struct Counters { stop: std.sync.Atomic<bool>, served: std.sync.Atomic<u64>, accepted: std.sync.Atomic<u64> }
+priv linear struct WorkerArgs { listener: i32, counters: std.sync.Shared<Counters>, replies: Replies }
+priv struct Replies { ok: std.bytes.Bytes, close: std.bytes.Bytes }
+priv linear struct Peer { fd: Option<std.os.Fd>, rx: std.bytes.Bytes }
+
+@derive(Copy, Eq)
+priv enum Next { Keep, Close }
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
+
+pub fn Server.start(config: Config) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, config.port), std.sys.ListenOptions { backlog: 4096 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let counters = std.sync.Shared.new(Counters { stop: std.sync.Atomic.new(false), served: std.sync.Atomic.new(0u64), accepted: std.sync.Atomic.new(0u64) })
+    let workers = Vec.new_linear<std.sys.Thread<()>>()
+    for _i in 0..std.num.max(config.threads, 1u64) {
+        let args = WorkerArgs { listener: listener.borrow().raw_fd(), counters: counters.share(), replies: replies(config.body) }
+        match std.sys.Thread.spawn(move args, { move a => serve(move a) }) {
+            .Ok(t) => workers.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let WorkerArgs { counters: unused, .. } = move arg
+                std.sync.Shared.release(move unused)
+            },
+        }
+    }
+    Server { port, listener: move listener, counters: move counters, workers: move workers }
+}
+
+pub fn Server.served(s: Server) -> u64 { s.counters.with({ c => c.served.load(.Relaxed) }) }
+pub fn Server.accepted(s: Server) -> u64 { s.counters.with({ c => c.accepted.load(.Relaxed) }) }
+
+pub fn Server.stop(move s: Server) needs { std.sys.Net } {
+    let Server { listener, counters, workers, .. } = move s
+    counters.with({ c => c.stop.store(true, .Relaxed) })
+    workers.drain_with({ move t => std.sys.Thread.join(move t) })
+    std.sync.Shared.release(move counters)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn replies(body: u64) -> Replies {
+    let ok = std.bytes.Bytes.new()
+    ok.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: Thu, 31 Dec 2026 12:00:00 GMT\r\nContent-Length: $body\r\n\r\n")
+    let close = std.bytes.Bytes.new()
+    close.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: $body\r\n\r\n")
+    for _i in 0..body { ok.push_byte('x'); close.push_byte('x') }
+    Replies { ok, close }
+}
+
+priv fn serve(move args: WorkerArgs) needs { std.sys.Net, std.sys.Poll } {
+    let WorkerArgs { listener, counters, replies } = move args
+    defer std.sync.Shared.release(move counters)
+    let poll = std.sys.Poll.open() catch { _ => return }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let _ = try std.sys.Poll.register(mut poll, listener, LISTENER, .of(.Readable))
+    let peers = Vec.new_linear<Peer>()
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let served: u64 = 0
+    while !counters.with({ c => c.stop.load(.Relaxed) }) {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000)) catch { _ => 0 }
+        for i in 0..events.len() {
+            let token = events[i].token
+            if token == LISTENER {
+                let fd = accept_raw(listener) catch { _ => continue }
+                counters.with({ c => { let _ = c.accepted.fetch_add(1, .Relaxed) } })
+                let slot = free.try_pop() ?? peers.len_linear()
+                let _ = try std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: slot }, .of(.Readable))
+                if slot == peers.len_linear() {
+                    peers.push_linear(Peer { fd: .Some(move fd), rx: std.bytes.Bytes.with_capacity(1024) })
+                } else {
+                    close_opt(std.mem.replace(mut peers[slot].fd, .Some(move fd)))
+                    peers[slot].rx.clear()
+                }
+                continue
+            }
+            let slot = token.raw
+            if answer(mut peers[slot], replies, mut served) == .Close {
+                close_opt(std.mem.replace(mut peers[slot].fd, .None))
+                free.push(slot)
+            }
+        }
+        counters.with({ c => { let _ = c.served.fetch_add(served, .Relaxed) } })
+        served = 0
+    }
+    peers.drain_with({ move p => { let Peer { fd, .. } = move p; close_opt(move fd) } })
+}
+
+priv fn close_opt(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+}
+
+/// The listener belongs to `Server`, which joins every worker before it closes it.
+priv fn accept_raw(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.os.from_raw(raw)
+    let got = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    match move got { .Ok(fd) => move fd, .Err(e) => fail e }
+}
+
+/// Reads what is there and answers every complete request without a body, or with a Content-Length.
+priv fn answer(mut p: Peer, replies: Replies, mut served: u64) -> Next needs { std.sys.Net } {
+    let .Some(fd) = p.fd else { return .Keep }
+    let n = std.sys.Net.recv_upto(fd, mut p.rx, 65536) catch {
+        e => return if e.kind is .WouldBlock { Next.Keep } else { Next.Close }
+    }
+    if n == 0 { return .Close }
+    while head_end(p.rx.view_of()) is .Some(end) {
+        let need = end + body_length(p.rx.view_of()[0..end])
+        if p.rx.len() < need { return .Keep }
+        let path = path_of(p.rx.view_of()[0..end])
+        p.rx.consume(need)
+        served += 1
+        let next = reply(fd, path, replies) catch { _ => Next.Close }
+        if next == .Close { return .Close }
+    }
+    .Keep
+}
+
+priv fn reply(fd: std.os.Fd, path: str, replies: Replies) -> Next needs { std.sys.Net } fails { std.sys.IoError } {
+    if path == "/" { std.sys.Net.send(fd, replies.ok.view_of())?; return .Keep }
+    match path {
+        "/chunked" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n8\r\n, world!\r\n0\r\nX-End: yes\r\n\r\n")?; .Keep },
+        "/close" => { std.sys.Net.send(fd, replies.close.view_of())?; .Close },
+        "/until-close" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\n\r\nall of this")?; .Close },
+        "/drop" => .Close,
+        "/hang" => .Keep,
+        "/garbage" => { std.sys.Net.send(fd, "SSH-2.0-OpenSSH_9.9\r\n\r\n")?; .Close },
+        "/continue" => { std.sys.Net.send(fd, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?; .Keep },
+        "/split" => {
+            for b in std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") { std.sys.Net.send(fd, [b])? }
+            .Keep
+        },
+        _ => { std.sys.Net.send(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?; .Keep },
+    }
+}
+
+priv fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len {
+        if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn path_of(head: [u8]) -> str {
+    let from: u64 = 0
+    while from < head.len && head[from] != ' ' { from += 1 }
+    let to = std.num.min(from + 1, head.len)
+    let start = to
+    while to < head.len && head[to] != ' ' && head[to] != '?' { to += 1 }
+    std.text.from_utf8_slice(head[start..to]) catch { _ => "/" }
+}
+
+priv fn body_length(head: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(head) catch { _ => return 0 }
+    for line in text.lines() {
+        if line.len() > 15 && line[0..15].eq_ignore_ascii_case("content-length:") { return std.num.parse_u64(line[15..line.len()].trim()) catch { _ => 0 } }
+    }
+    0
+}
+
+/// `server [PORT] [THREADS] [BODY BYTES]`: runs until it is stopped by a signal.
+pub fn main() -> u8 needs { std.sys.Threads } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = (std.num.parse_u64(args.get_cloned(0) ?? "8099") catch { _ => 8099 }).to_u16()
+        let threads = std.num.parse_u64(args.get_cloned(1) ?? "6") catch { _ => 6 }
+        let body = std.num.parse_u64(args.get_cloned(2) ?? "13") catch { _ => 13 }
+        let server = Server.start(Config { port, threads, body }) catch { e => { std.sys.Stdio.eprintln("server: $e"); return 1 } }
+        std.sys.Stdio.eprintln("listening on 127.0.0.1:${server.port}")
+        let watch = std.sys.Signals.open([.Int, .Term]) catch { e => { std.sys.Stdio.eprintln("signals: $e"); server.stop(); return 1 } }
+        let _ = try std.sys.Signals.wait(watch, .None)
+        let _ = try std.sys.Signals.close(move watch)
+        std.sys.Stdio.eprintln("served ${server.served()} requests over ${server.accepted()} connections")
+        server.stop()
+        0
+    }
+}

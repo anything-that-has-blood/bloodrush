@@ -1,0 +1,254 @@
+namespace rush.load
+
+/// Longest response head that is accepted.
+priv const MAX_HEAD: u64 = 65536
+
+@derive(Copy, Eq, Show)
+enum Phase { Head, Sized, UntilClose, ChunkSize, ChunkExtension, ChunkData, ChunkEnd, Trailer, Done }
+
+@derive(Copy, Eq, Show)
+enum Fed { More, Done, Bad }
+
+/// Reads one HTTP/1.1 response at a time from pieces of any size: status, framing and length. The body is
+/// counted and dropped, and a head that arrives in one piece is never copied.
+struct Reader {
+    phase: Phase = .Head,
+    status: u16 = 0,
+    /// The connection can't carry another request.
+    close: bool = false,
+    /// Bytes left of the body or the chunk, or the chunk size that is being read.
+    left: u64 = 0,
+    /// Digits of the chunk size, or bytes of the trailer line.
+    line: u64 = 0,
+    body: u64 = 0,
+    /// The method was HEAD: a length is announced but no body follows.
+    bodyless: bool = false,
+    /// The start of a head that came in several pieces.
+    partial: std.bytes.Bytes,
+}
+
+fn Reader.new(bodyless: bool) -> Reader { Reader { bodyless, partial: std.bytes.Bytes.new() } }
+
+/// Ready for the next response on the same or a new connection.
+@inline
+fn Reader.reset(mut r: Reader) {
+    r.phase = .Head
+    r.close = false
+    r.left = 0
+    r.line = 0
+    r.body = 0
+    if !r.partial.is_empty() { r.partial.clear() }
+}
+
+/// True before the first byte of a response.
+@inline
+fn Reader.untouched(r: Reader) -> bool { r.phase == .Head && r.partial.is_empty() }
+
+/// The peer closed the connection: that is a complete response only when it had no other end.
+fn Reader.closed(mut r: Reader) -> Fed {
+    if r.phase == .UntilClose { r.phase = .Done; r.close = true; .Done } else { .Bad }
+}
+
+/// Takes `input[at..]` up to the end of the response and moves `at` behind it.
+fn Reader.feed(mut r: Reader, input: [u8], mut at: u64) -> Fed {
+    while at < input.len || r.phase == .Done {
+        match r.phase {
+            .Done => return .Done,
+            .Head => {
+                let fed = r.head(input, mut at)
+                if fed == .Bad { return .Bad }
+            },
+            .Sized | .ChunkData => {
+                let n = std.num.min(r.left, input.len - at)
+                r.left -= n
+                r.body += n
+                at += n
+                if r.left == 0 { r.phase = if r.phase == .Sized { Phase.Done } else { Phase.ChunkEnd } }
+            },
+            .UntilClose => { r.body += input.len - at; at = input.len },
+            .ChunkSize => {
+                let c = input[at]
+                at += 1
+                if hex_digit(c) is .Some(d) {
+                    if r.line == 15 { return .Bad }
+                    r.left = r.left * 16 + d
+                    r.line += 1
+                } else {
+                    if r.line == 0 { return .Bad }
+                    if c == '\n' { r.begin_chunk() } else if c == '\r' || c == ';' || c == ' ' || c == '\t' { r.phase = .ChunkExtension } else { return .Bad }
+                }
+            },
+            .ChunkExtension => {
+                let end = std.bytes.find_byte(input, at, input.len, '\n')
+                if end == input.len { at = end } else { at = end + 1; r.begin_chunk() }
+            },
+            .ChunkEnd => {
+                let c = input[at]
+                at += 1
+                if c == '\n' { r.phase = .ChunkSize; r.line = 0; r.left = 0 } else if c != '\r' { return .Bad }
+            },
+            .Trailer => {
+                let c = input[at]
+                at += 1
+                if c == '\n' {
+                    if r.line == 0 { r.phase = .Done }
+                    r.line = 0
+                } else if c != '\r' { r.line += 1 }
+            },
+        }
+    }
+    .More
+}
+
+fn Reader.begin_chunk(mut r: Reader) {
+    r.line = 0
+    r.phase = if r.left == 0 { Phase.Trailer } else { Phase.ChunkData }
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u64() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+fn Reader.head(mut r: Reader, input: [u8], mut at: u64) -> Fed {
+    if r.partial.is_empty() {
+        let end = at
+        match r.parse(input, mut end) {
+            .More => {
+                if input.len - at > MAX_HEAD { return .Bad }
+                r.partial.push_bytes(input[at..input.len])
+                at = input.len
+                return .More
+            },
+            fed => { at = end; return fed },
+        }
+    }
+    // Only as far as the empty line, so that `at` stays right for what follows the head.
+    while at < input.len {
+        let end = std.bytes.find_byte(input, at, input.len, '\n')
+        let to = std.num.min(end + 1, input.len)
+        if r.partial.len() + (to - at) > MAX_HEAD { return .Bad }
+        r.partial.push_bytes(input[at..to])
+        at = to
+        let have = r.partial.len()
+        let blank = end < input.len && (have >= 2 && r.partial.byte(have - 2) == '\n' || have >= 3 && r.partial.byte(have - 2) == '\r' && r.partial.byte(have - 3) == '\n')
+        if blank {
+            let head = std.mem.take(mut r.partial)
+            let from: u64 = 0
+            let fed = r.parse(head.view_of(), mut from)
+            head.clear()
+            r.partial = move head
+            return if fed == .More { Fed.Bad } else { fed }
+        }
+    }
+    .More
+}
+
+/// Parses a head at `at` and moves `at` behind it, or answers `More` when its end isn't there yet.
+fn Reader.parse(mut r: Reader, b: [u8], mut at: u64) -> Fed {
+    let i = at
+    let have = b.len - i
+    // "HTTP/1.1 200"
+    if have < 13 {
+        for k in 0..std.num.min(have, 7) { if b[i + k] != HTTP[k] { return .Bad } }
+        return .More
+    }
+    for k in 0u64..7 { if b[i + k] != HTTP[k] { return .Bad } }
+    let old = b[i + 7] == '0'
+    if !old && b[i + 7] != '1' || b[i + 8] != ' ' { return .Bad }
+    let status: u16 = 0
+    for k in 9u64..12 {
+        let c = b[i + k]
+        if c < '0' || c > '9' { return .Bad }
+        status = status * 10 + (c - '0').to_u16()
+    }
+    if status < 100 || b[i + 12] != ' ' && b[i + 12] != '\r' && b[i + 12] != '\n' { return .Bad }
+    let length: Option<u64> = .None
+    let chunked = false
+    let coded = false
+    let close = old
+    let line = std.bytes.find_byte(b, i + 12, b.len, '\n') + 1
+    while true {
+        if line >= b.len { return .More }
+        let end = std.bytes.find_byte(b, line, b.len, '\n')
+        if end == b.len { return .More }
+        let stop = if end > line && b[end - 1] == '\r' { end - 1 } else { end }
+        if stop == line { line = end + 1; break }
+        match b[line] {
+            'c' | 'C' => {
+                if value_of(b[line..stop], "content-length") is .Some(v) {
+                    let .Some(n) = parse_length(v) else { return .Bad }
+                    if length is .Some(m) && m != n { return .Bad }
+                    length = .Some(n)
+                } else if value_of(b[line..stop], "connection") is .Some(v) {
+                    if has_token(v, "close") { close = true } else if old && has_token(v, "keep-alive") { close = false }
+                }
+            },
+            't' | 'T' => if value_of(b[line..stop], "transfer-encoding") is .Some(v) { coded = true; chunked = has_token(v, "chunked") },
+            _ => (),
+        }
+        line = end + 1
+    }
+    at = line
+    if status == 101 { return .Bad }
+    // An interim response: the phase stays `Head` for the one that follows.
+    if status < 200 { return .Done }
+    r.status = status
+    r.close = close
+    r.phase = if r.bodyless || status == 204 || status == 304 { Phase.Done }
+        else if chunked { Phase.ChunkSize }
+        else if coded || length is .None { r.close = true; Phase.UntilClose }
+        else if length is .Some(n) && n > 0 { r.left = n; Phase.Sized }
+        else { Phase.Done }
+    .Done
+}
+
+priv const HTTP: [u8; 7] = ['H', 'T', 'T', 'P', '/', '1', '.']
+
+/// The value of the header line when its name is `name`, given in lower case.
+@inline
+priv fn value_of(line: [u8], name: str) -> Option<[u8]> {
+    let n: [u8] = name
+    if line.len <= n.len || line[n.len] != ':' { return .None }
+    for k in 0..n.len { if lower(line[k]) != n[k] { return .None } }
+    let from = n.len + 1
+    let to = line.len
+    while from < to && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+    while to > from && (line[to - 1] == ' ' || line[to - 1] == '\t') { to -= 1 }
+    .Some(line[from..to])
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn parse_length(v: [u8]) -> Option<u64> {
+    if v.len == 0 || v.len > 18 { return .None }
+    let n: u64 = 0
+    for c in v {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Looks for `token`, in lower case, in a comma-separated list.
+priv fn has_token(v: [u8], token: str) -> bool {
+    let t: [u8] = token
+    let from: u64 = 0
+    while from < v.len {
+        let to = std.bytes.find_byte(v, from, v.len, ',')
+        let a = from
+        let z = to
+        while a < z && (v[a] == ' ' || v[a] == '\t') { a += 1 }
+        while z > a && (v[z - 1] == ' ' || v[z - 1] == '\t') { z -= 1 }
+        if z - a == t.len {
+            let same = true
+            for k in 0..t.len { if lower(v[a + k]) != t[k] { same = false } }
+            if same { return true }
+        }
+        from = to + 1
+    }
+    false
+}

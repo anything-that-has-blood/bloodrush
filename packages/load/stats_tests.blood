@@ -1,0 +1,86 @@
+namespace rush.load
+
+test "every bucket boundary maps back within 0.4%" {
+    let v: u64 = 1
+    while v < 1 << 42 {
+        for d in 0u64..3 {
+            let x = v + d * (v / 3)
+            let got = bucket_value(bucket_of(x))
+            let off = if got > x { got - x } else { x - got }
+            assert off * 250 <= x
+        }
+        v = v + v / 5 + 1
+    }
+}
+
+test "huge and zero durations stay in range" {
+    let h = Histogram.new()
+    h.record(0)
+    h.record(std.u64.MAX)
+    h.record(std.u64.MAX)
+    assert h.count == 3
+    assert h.sum == std.u64.MAX
+    assert h.percentile(1_000_000) <= std.u64.MAX
+    assert h.rows(10).len() == 11
+}
+
+test "percentiles of 1..=100000 microseconds" {
+    let h = Histogram.new()
+    for i in 1u64..=100_000 { h.record(i * 1000) }
+    let cases: [(u64, u64); 5] = [(500_000, 50_000_000), (900_000, 90_000_000), (990_000, 99_000_000), (999_900, 99_990_000), (1_000_000, 100_000_000)]
+    for c in cases {
+        let got = h.percentile(c.0)
+        let off = if got > c.1 { got - c.1 } else { c.1 - got }
+        assert off * 200 <= c.1
+    }
+    assert h.mean() == 50_000_500
+    assert h.min == 1000 && h.max == 100_000_000
+}
+
+test "an empty histogram has no rows and percentile 0" {
+    let h = Histogram.new()
+    assert h.percentile(500_000) == 0
+    assert h.rows(10).is_empty()
+    assert h.mean() == 0
+}
+
+test "rows cover every value once, also when all are equal" {
+    let h = Histogram.new()
+    for _i in 0..7 { h.record(5_000) }
+    let same: u64 = 0
+    for r in h.rows(10) { same += r.1 }
+    assert same == 7
+    for i in 0u64..1000 { h.record(i * i) }
+    let total: u64 = 0
+    let last: u64 = 0
+    for r in h.rows(10) { total += r.1; assert r.0 >= last; last = r.0 }
+    assert total == 1007
+    assert last == h.max
+}
+
+test "merging parts gives the same as recording in one" {
+    let whole = Stats.new()
+    let a = Stats.new()
+    let b = Stats.new()
+    for i in 0u64..5000 {
+        let ns = i * 977 % 1_000_003
+        whole.latency.record(ns)
+        whole.connect.record(ns)
+        whole.add_status(if i % 3 == 0 { 200 } else { 503 }, 1)
+        if i % 2 == 0 { a.latency.record(ns); a.connect.record(ns); a.add_status(if i % 3 == 0 { 200 } else { 503 }, 1) } else { b.latency.record(ns); b.connect.record(ns); b.add_status(if i % 3 == 0 { 200 } else { 503 }, 1) }
+    }
+    a.errors[ErrorKind.Reset.index()] = 4
+    b.errors[ErrorKind.Reset.index()] = 3
+    let sum = Stats.new()
+    sum.merge(a)
+    sum.merge(b)
+    assert sum.latency.count == whole.latency.count && sum.latency.sum == whole.latency.sum
+    for p in [1u64, 250_000, 500_000, 999_999] { assert sum.latency.percentile(p) == whole.latency.percentile(p) }
+    assert sum.connect == whole.connect
+    assert sum.failed() == 7
+    assert sum.good() == whole.good()
+}
+
+test "the error table matches the enum" {
+    for i in 0..ERROR_KINDS.len() { assert ERROR_KINDS[i].index() == i }
+}
