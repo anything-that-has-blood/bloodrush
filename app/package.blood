@@ -4,7 +4,7 @@ Package {
     entry: "bloodrush.main"
     deps: [
         Dep { name: "rush.core" }
-        Dep { name: "rush.cli" }
+        Dep { name: "rush.cli", caps: [.Fs, .Random] }
         Dep { name: "rush.client" }
         Dep { name: "rush.render" }
         Dep { name: "rush.load" }

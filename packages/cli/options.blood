@@ -1,0 +1,516 @@
+namespace rush.cli
+
+@derive(Copy, Eq, Show)
+priv enum Command { Send, Load }
+
+@derive(Copy, Eq, Show)
+priv enum Scope { Both, Send, Load }
+
+@derive(Copy, Eq, Show)
+priv enum Opt {
+    Help, Version,
+    Json, Form, Multipart, Boundary, Raw, Compress, Chunked,
+    DefaultScheme, PathAsIs, Auth, AuthType, Timeout, ConnectTimeout, Verify, Insecure, Proxy, UnixSocket, Http2, IgnoreStdin,
+    Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline,
+    Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
+    Requests, Connections, Duration, Rate, LatencyCorrection, DisableKeepalive, NoTui, OutputFormat, WorkerThreads,
+}
+
+/// `long` or `short` is empty where there is none. `value` says whether the option takes one.
+priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
+
+priv const SPECS: [Spec; 51] = [
+    Spec { opt: .Help, long: "--help" },
+    Spec { opt: .Help, long: "", short: "-h", scope: .Load },
+    Spec { opt: .Version, long: "--version" },
+    Spec { opt: .Version, long: "", short: "-V", scope: .Load },
+    Spec { opt: .Json, long: "--json", short: "-j" },
+    Spec { opt: .Form, long: "--form", short: "-f" },
+    Spec { opt: .Multipart, long: "--multipart" },
+    Spec { opt: .Boundary, long: "--boundary", value: true },
+    Spec { opt: .Raw, long: "--raw", value: true },
+    Spec { opt: .Compress, long: "--compress", short: "-x" },
+    Spec { opt: .Chunked, long: "--chunked" },
+    Spec { opt: .DefaultScheme, long: "--default-scheme", value: true },
+    Spec { opt: .PathAsIs, long: "--path-as-is" },
+    Spec { opt: .Auth, long: "--auth", short: "-a", value: true },
+    Spec { opt: .AuthType, long: "--auth-type", short: "-A", value: true },
+    Spec { opt: .Timeout, long: "--timeout", value: true },
+    Spec { opt: .Timeout, long: "", short: "-t", value: true, scope: .Load },
+    Spec { opt: .ConnectTimeout, long: "--connect-timeout", value: true },
+    Spec { opt: .Verify, long: "--verify", value: true },
+    Spec { opt: .Insecure, long: "--insecure" },
+    Spec { opt: .Proxy, long: "--proxy", value: true },
+    Spec { opt: .UnixSocket, long: "--unix-socket", value: true },
+    Spec { opt: .Http2, long: "--http2" },
+    Spec { opt: .IgnoreStdin, long: "--ignore-stdin", short: "-I" },
+    Spec { opt: .Output, long: "--output", short: "-o", value: true },
+    Spec { opt: .Pretty, long: "--pretty", value: true, scope: .Send },
+    Spec { opt: .Print, long: "--print", short: "-p", value: true, scope: .Send },
+    Spec { opt: .Headers, long: "--headers", short: "-h", scope: .Send },
+    Spec { opt: .Body, long: "--body", short: "-b", scope: .Send },
+    Spec { opt: .Meta, long: "--meta", short: "-m", scope: .Send },
+    Spec { opt: .Verbose, long: "--verbose", short: "-v", scope: .Send },
+    Spec { opt: .All, long: "--all", scope: .Send },
+    Spec { opt: .Stream, long: "--stream", short: "-S", scope: .Send },
+    Spec { opt: .Download, long: "--download", short: "-d", scope: .Send },
+    Spec { opt: .Continue, long: "--continue", short: "-c", scope: .Send },
+    Spec { opt: .Quiet, long: "--quiet", short: "-q", scope: .Send },
+    Spec { opt: .Offline, long: "--offline", scope: .Send },
+    Spec { opt: .Follow, long: "--follow", short: "-F", scope: .Send },
+    Spec { opt: .MaxRedirects, long: "--max-redirects", value: true, scope: .Send },
+    Spec { opt: .CheckStatus, long: "--check-status", scope: .Send },
+    Spec { opt: .Session, long: "--session", value: true, scope: .Send },
+    Spec { opt: .SessionReadOnly, long: "--session-read-only", value: true, scope: .Send },
+    Spec { opt: .Requests, long: "", short: "-n", value: true, scope: .Load },
+    Spec { opt: .Connections, long: "", short: "-c", value: true, scope: .Load },
+    Spec { opt: .Duration, long: "", short: "-z", value: true, scope: .Load },
+    Spec { opt: .Rate, long: "", short: "-q", value: true, scope: .Load },
+    Spec { opt: .LatencyCorrection, long: "--latency-correction", scope: .Load },
+    Spec { opt: .DisableKeepalive, long: "--disable-keepalive", scope: .Load },
+    Spec { opt: .NoTui, long: "--no-tui", scope: .Load },
+    Spec { opt: .OutputFormat, long: "--output-format", value: true, scope: .Load },
+    Spec { opt: .WorkerThreads, long: "--worker-threads", value: true, scope: .Load },
+]
+
+/// An option of HTTPie or oha that Bloodrush doesn't have, and what to do instead.
+priv struct Missing { name: str, instead: str = "", scope: Scope = .Both }
+
+priv const MISSING: [Missing; 56] = [
+    Missing { name: "--style" }, Missing { name: "-s" },
+    Missing { name: "--sorted" }, Missing { name: "--unsorted" },
+    Missing { name: "--response-charset" }, Missing { name: "--response-mime" },
+    Missing { name: "--format-options" },
+    Missing { name: "--history-print" }, Missing { name: "-P" },
+    Missing { name: "--ignore-netrc", instead: ".netrc files are never read" },
+    Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
+    Missing { name: "--ciphers" },
+    Missing { name: "--cert" }, Missing { name: "--cert-key" }, Missing { name: "--cert-key-pass" }, Missing { name: "--key" },
+    Missing { name: "--max-headers" }, Missing { name: "--traceback" },
+    Missing { name: "--manual", instead: "use --help" },
+    Missing { name: "--debug", instead: "use --offline to see the request without sending it" },
+    Missing { name: "-p", scope: .Load }, Missing { name: "-w", scope: .Load },
+    Missing { name: "--wait-ongoing-requests-after-deadline", scope: .Load },
+    Missing { name: "--burst-delay", instead: "limit the rate with -q", scope: .Load },
+    Missing { name: "--burst-rate", instead: "limit the rate with -q", scope: .Load },
+    Missing { name: "--rand-regex-url", scope: .Load }, Missing { name: "--urls-from-file", scope: .Load },
+    Missing { name: "--max-repeat", scope: .Load }, Missing { name: "--dump-urls", scope: .Load },
+    Missing { name: "--fps", scope: .Load },
+    Missing { name: "--method", instead: "write the method before the URL", scope: .Load },
+    Missing { name: "-m", instead: "write the method before the URL", scope: .Load },
+    Missing { name: "-H", instead: "write headers after the URL, as Name:value", scope: .Load },
+    Missing { name: "--host", instead: "write Host:name after the URL", scope: .Load },
+    Missing { name: "-T", instead: "write Content-Type:value after the URL", scope: .Load },
+    Missing { name: "-d", instead: "use --raw", scope: .Load },
+    Missing { name: "-D", instead: "write @path after the URL", scope: .Load },
+    Missing { name: "-Z", scope: .Load },
+    Missing { name: "-F", instead: "use --multipart with name=value and name@path", scope: .Load },
+    Missing { name: "--proxy-header", scope: .Load },
+    Missing { name: "--proxy-http-version", scope: .Load }, Missing { name: "--proxy-http2", scope: .Load },
+    Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
+    Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
+    Missing { name: "--disable-compression", instead: "write Accept-Encoding: after the URL to leave the header out", scope: .Load },
+    Missing { name: "--redirect", scope: .Load }, Missing { name: "-r", scope: .Load },
+    Missing { name: "--no-pre-lookup", scope: .Load },
+    Missing { name: "--ipv4", scope: .Load }, Missing { name: "--ipv6", scope: .Load },
+    Missing { name: "--cacert", instead: "use --verify=path", scope: .Load },
+    Missing { name: "--connect-to", scope: .Load },
+    Missing { name: "--no-color", instead: "set NO_COLOR=1", scope: .Load },
+    Missing { name: "--stats-success-breakdown", scope: .Load },
+    Missing { name: "--db-url", scope: .Load },
+]
+
+@derive(Copy, Eq, Show)
+priv enum BodyKind { Auto, Json, Form, Multipart }
+
+@derive(Copy, Eq, Show)
+priv enum AuthType { Basic, Digest, Bearer }
+
+/// What the options say, before the request is put together.
+priv struct Settings {
+    help: bool = false,
+    version: bool = false,
+    kind: BodyKind = .Auto,
+    boundary: Option<str> = .None,
+    raw: Option<str> = .None,
+    compress: u8 = 0,
+    chunked: bool = false,
+    default_scheme: str = "http",
+    path_as_is: bool = false,
+    auth: Option<str> = .None,
+    auth_type: Option<AuthType> = .None,
+    timeout: u64 = 0,
+    connect_timeout: u64 = 5_000_000_000,
+    verify: bool = true,
+    ca_file: Option<str> = .None,
+    proxies: Vec<str> = [],
+    unix_socket: Option<str> = .None,
+    http2: bool = false,
+    ignore_stdin: bool = false,
+    pretty: Option<rush.core.Pretty> = .None,
+    print: Option<rush.core.Parts> = .None,
+    verbose: u8 = 0,
+    show_all: bool = false,
+    stream: bool = false,
+    output: Option<str> = .None,
+    download: bool = false,
+    resume: bool = false,
+    quiet: u8 = 0,
+    offline: bool = false,
+    follow: bool = false,
+    max_redirects: u32 = 30,
+    check_status: bool = false,
+    session: Option<rush.core.Session> = .None,
+    requests: Option<u64> = .None,
+    connections: u32 = 50,
+    duration: Option<u64> = .None,
+    rate: u64 = 0,
+    correct_latency: bool = false,
+    keep_alive: bool = true,
+    live: bool = true,
+    report: rush.core.Report = .Text,
+    threads: u32 = 0,
+}
+
+priv fn in_scope(scope: Scope, command: Command) -> bool {
+    match scope { .Both => true, .Send => command == .Send, .Load => command == .Load }
+}
+
+priv fn spec_index(name: str, command: Command) -> Option<u64> {
+    for i in 0..SPECS.len() {
+        if (SPECS[i].long == name || SPECS[i].short == name) && in_scope(SPECS[i].scope, command) { return .Some(i) }
+    }
+    .None
+}
+
+/// Why `name` isn't an option of `command`: gone, of the other command, or misspelled.
+priv fn refuse(name: str, command: Command) -> Usage {
+    for m in MISSING {
+        if m.name == name && in_scope(m.scope, command) { return .Unsupported { option: name.clone(), instead: m.instead.clone() } }
+    }
+    let other = if command == .Send { Command.Load } else { Command.Send }
+    if spec_index(name, other) is .Some(_) { return .WrongCommand { option: name.clone(), load_only: other == .Load } }
+    for m in MISSING {
+        if m.name == name { return .Unsupported { option: name.clone(), instead: m.instead.clone() } }
+    }
+    let best: Option<str> = .None
+    let distance = 4u64
+    if name.starts_with("--") {
+        for s in SPECS {
+            if s.long.is_empty() || !in_scope(s.scope, command) { continue }
+            // An unfinished name such as `--verb` is as good as a small typing error.
+            let d = if name.len() > 4 && s.long.starts_with(name) { 1 } else { std.text.damerau_levenshtein(name, s.long, 3) ?? 4 }
+            if d < distance && d * 2 < name.len() {
+                distance = d
+                best = .Some(s.long.clone())
+            }
+        }
+    } else if name.len() == 2 {
+        let swapped = if std.text.ascii_lower_str(name) == name { std.text.ascii_upper_str(name) } else { std.text.ascii_lower_str(name) }
+        if spec_index(swapped, command) is .Some(_) { best = .Some(swapped) }
+    }
+    .UnknownOption { option: name.clone(), suggestion: best }
+}
+
+/// Reads options into `s` and everything else into `words`. Stops at `--help` and `--version`.
+/// `from_config` is for the defaults of the configuration file: they use the names of a single request, and `load`
+/// passes over those that mean nothing to it.
+priv fn read_options(args: [str], command: Command, from_config: bool, mut s: Settings, mut words: Vec<str>) fails { Usage } {
+    let names = if from_config { Command.Send } else { command }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" && !from_config {
+            while i < args.len() { words.push(args[i].clone()); i += 1 }
+            return
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            if from_config { fail .Conflict { message: "'$arg' in the configuration file is not an option; default_options takes only options" } }
+            words.push(arg)
+            continue
+        }
+        if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            let name = arg[0..eq].clone()
+            let given: Option<str> = if eq < arg.len() { .Some(arg[eq + 1..].clone()) } else { .None }
+            let found = spec_index(name, names)
+            if found is .None && name.starts_with("--no-") {
+                if spec_index("--${name[5..]}", names) is .Some(at) {
+                    if given.is_some() { fail .UnexpectedValue { option: name } }
+                    reset(mut s, SPECS[at].opt)
+                    continue
+                }
+            }
+            let at = found ?? { fail refuse(name, names) }
+            let value = given.clone() ?? ""
+            if SPECS[at].value && given.is_none() {
+                value = next_value(args, mut i, name, names)?
+            } else if !SPECS[at].value && given.is_some() {
+                fail .UnexpectedValue { option: name }
+            }
+            if !in_scope(SPECS[at].scope, command) || (from_config && command == .Load && SPECS[at].opt == .Output) { continue }
+            apply(mut s, SPECS[at].opt, name, value)?
+        } else {
+            // One dash: letters together, and the first that takes a value has the rest of the word.
+            let at_byte = 1u64
+            while at_byte < arg.len() {
+                let next = at_byte + 1
+                while !arg.is_char_boundary(next) { next += 1 }
+                let name = "-${arg[at_byte..next]}"
+                let at = spec_index(name, names) ?? { fail refuse(name, names) }
+                let value = ""
+                if SPECS[at].value {
+                    if next < arg.len() {
+                        if arg.byte(next) == '=' { next += 1 }
+                        value = arg[next..].clone()
+                        next = arg.len()
+                    } else {
+                        value = next_value(args, mut i, name, names)?
+                    }
+                }
+                at_byte = next
+                if !in_scope(SPECS[at].scope, command) || (from_config && command == .Load && SPECS[at].opt == .Output) { continue }
+                apply(mut s, SPECS[at].opt, name, value)?
+            }
+        }
+        if s.help || s.version { return }
+    }
+}
+
+priv fn next_value(args: [str], mut i: u64, name: str, command: Command) -> str fails { Usage } {
+    if i >= args.len() { fail .MissingValue { option: name.clone() } }
+    let value = args[i].clone()
+    // `--print --json` forgot the value; `--raw -5` did not.
+    if value.starts_with("-") {
+        let eq = value.find("=") ?? value.len()
+        if value == "--" || spec_index(value[0..eq].clone(), command).is_some() { fail .MissingValue { option: name.clone() } }
+    }
+    i += 1
+    value
+}
+
+priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } {
+    match opt {
+        .Help => s.help = true,
+        .Version => s.version = true,
+        .Json => s.kind = .Json,
+        .Form => { if s.kind != .Multipart { s.kind = .Form } }
+        .Multipart => s.kind = .Multipart,
+        .Boundary => {
+            let b: [u8] = value
+            let bad = b.len() == 0 || b.len() > 70 || value.ends_with(" ")
+            for c in b { if c < 32 || c > 126 || c == '"' || c == '\\' { bad = true } }
+            if bad { fail invalid(name, value, "1 to 70 printable ASCII characters") }
+            s.boundary = .Some(value.clone())
+        }
+        .Raw => s.raw = .Some(value.clone()),
+        .Compress => s.compress = s.compress.saturating_add(1),
+        .Chunked => s.chunked = true,
+        .DefaultScheme => {
+            let scheme = std.text.ascii_lower_str(value)
+            if scheme != "http" && scheme != "https" { fail invalid(name, value, "http or https") }
+            s.default_scheme = scheme
+        }
+        .PathAsIs => s.path_as_is = true,
+        .Auth => s.auth = .Some(value.clone()),
+        .AuthType => s.auth_type = .Some(match value {
+            "basic" => AuthType.Basic,
+            "digest" => AuthType.Digest,
+            "bearer" => AuthType.Bearer,
+            _ => { fail invalid(name, value, "basic, digest or bearer") }
+        }),
+        .Timeout => s.timeout = time_value(name, value)?,
+        .ConnectTimeout => s.connect_timeout = time_value(name, value)?,
+        .Verify => match std.text.ascii_lower_str(value) {
+            "yes" | "true" => { s.verify = true; s.ca_file = .None }
+            "no" | "false" => { s.verify = false; s.ca_file = .None }
+            "" => { fail invalid(name, value, "yes, no or the path of a CA bundle") }
+            _ => { s.verify = true; s.ca_file = .Some(value.clone()) }
+        },
+        .Insecure => { s.verify = false; s.ca_file = .None }
+        .Proxy => s.proxies.push(value.clone()),
+        .UnixSocket => {
+            if value.is_empty() { fail invalid(name, value, "the path of a socket") }
+            s.unix_socket = .Some(value.clone())
+        }
+        .Http2 => s.http2 = true,
+        .IgnoreStdin => s.ignore_stdin = true,
+        .Pretty => s.pretty = .Some(match value {
+            "all" => rush.core.Pretty.All,
+            "colors" => rush.core.Pretty.Colors,
+            "format" => rush.core.Pretty.Format,
+            "none" => rush.core.Pretty.None,
+            _ => { fail invalid(name, value, "all, colors, format or none") }
+        }),
+        .Print => {
+            let parts = rush.core.Parts {}
+            for c in value.chars() {
+                match std.text.from_scalar(c) {
+                    "H" => parts.request_head = true,
+                    "B" => parts.request_body = true,
+                    "h" => parts.head = true,
+                    "b" => parts.body = true,
+                    "m" => parts.meta = true,
+                    _ => { fail invalid(name, value, "letters of HBhbm") }
+                }
+            }
+            s.print = .Some(parts)
+        }
+        .Headers => s.print = .Some(rush.core.Parts { head: true }),
+        .Body => s.print = .Some(rush.core.Parts { body: true }),
+        .Meta => s.print = .Some(rush.core.Parts { meta: true }),
+        .Verbose => s.verbose = s.verbose.saturating_add(1),
+        .All => s.show_all = true,
+        .Stream => s.stream = true,
+        .Output => {
+            if value.is_empty() { fail invalid(name, value, "the path of a file") }
+            s.output = .Some(value.clone())
+        }
+        .Download => s.download = true,
+        .Continue => s.resume = true,
+        .Quiet => s.quiet = s.quiet.saturating_add(1),
+        .Offline => s.offline = true,
+        .Follow => s.follow = true,
+        .MaxRedirects => s.max_redirects = small_count(name, value, 0)?,
+        .CheckStatus => s.check_status = true,
+        .Session => s.session = .Some(session_named(name, value, false)?),
+        .SessionReadOnly => s.session = .Some(session_named(name, value, true)?),
+        .Requests => {
+            let n = parse_count(value) ?? 0
+            if n == 0 { fail invalid(name, value, "a number of requests from 1, such as 500, 10k or 1m") }
+            s.requests = .Some(n)
+        }
+        .Connections => s.connections = small_count(name, value, 1)?,
+        .Duration => {
+            let d = parse_duration(value) ?? 0
+            if d == 0 { fail invalid(name, value, "a time such as 30s, 5m or 1h30m") }
+            s.duration = .Some(d)
+        }
+        .Rate => s.rate = parse_count(value) ?? { fail invalid(name, value, "requests per second, such as 200 or 10k") },
+        .LatencyCorrection => s.correct_latency = true,
+        .DisableKeepalive => s.keep_alive = false,
+        .NoTui => s.live = false,
+        .OutputFormat => s.report = match value {
+            "text" => rush.core.Report.Text,
+            "json" => rush.core.Report.Json,
+            "csv" => rush.core.Report.Csv,
+            "quiet" => rush.core.Report.Quiet,
+            _ => { fail invalid(name, value, "text, json, csv or quiet") }
+        },
+        .WorkerThreads => s.threads = small_count(name, value, 1)?,
+    }
+}
+
+/// `--no-NAME`: back to the default, for undoing an option of the configuration file.
+priv fn reset(mut s: Settings, opt: Opt) {
+    let d = Settings {}
+    match opt {
+        .Help | .Version => {}
+        .Json | .Form | .Multipart => s.kind = d.kind,
+        .Boundary => s.boundary = .None,
+        .Raw => s.raw = .None,
+        .Compress => s.compress = 0,
+        .Chunked => s.chunked = false,
+        .DefaultScheme => s.default_scheme = d.default_scheme.clone(),
+        .PathAsIs => s.path_as_is = false,
+        .Auth => s.auth = .None,
+        .AuthType => s.auth_type = .None,
+        .Timeout => s.timeout = d.timeout,
+        .ConnectTimeout => s.connect_timeout = d.connect_timeout,
+        .Verify | .Insecure => { s.verify = true; s.ca_file = .None }
+        .Proxy => s.proxies.clear(),
+        .UnixSocket => s.unix_socket = .None,
+        .Http2 => s.http2 = false,
+        .IgnoreStdin => s.ignore_stdin = false,
+        .Pretty => s.pretty = .None,
+        .Print | .Headers | .Body | .Meta => s.print = .None,
+        .Verbose => s.verbose = 0,
+        .All => s.show_all = false,
+        .Stream => s.stream = false,
+        .Output => s.output = .None,
+        .Download => s.download = false,
+        .Continue => s.resume = false,
+        .Quiet => s.quiet = 0,
+        .Offline => s.offline = false,
+        .Follow => s.follow = false,
+        .MaxRedirects => s.max_redirects = d.max_redirects,
+        .CheckStatus => s.check_status = false,
+        .Session | .SessionReadOnly => s.session = .None,
+        .Requests => s.requests = .None,
+        .Connections => s.connections = d.connections,
+        .Duration => s.duration = .None,
+        .Rate => s.rate = 0,
+        .LatencyCorrection => s.correct_latency = false,
+        .DisableKeepalive => s.keep_alive = true,
+        .NoTui => s.live = true,
+        .OutputFormat => s.report = d.report,
+        .WorkerThreads => s.threads = d.threads,
+    }
+}
+
+priv fn invalid(name: str, value: str, expected: str) -> Usage {
+    .InvalidValue { option: name.clone(), value: value.clone(), expected: expected.clone() }
+}
+
+/// A name for the store, or a path when it has a slash.
+priv fn session_named(option: str, value: str, read_only: bool) -> rush.core.Session fails { Usage } {
+    let b: [u8] = value
+    let ok = b.len() > 0
+    if !value.contains("/") {
+        for c in b { if !std.text.is_ascii_alnum(c) && c != '_' && c != '.' && c != '-' { ok = false } }
+        if value == "." || value == ".." { ok = false }
+    }
+    if !ok { fail invalid(option, value, "a name of letters, digits, '.', '_' and '-', or a path with a '/'") }
+    rush.core.Session { name: value.clone(), read_only }
+}
+
+priv fn small_count(name: str, value: str, least: u64) -> u32 fails { Usage } {
+    let n = parse_count(value) ?? std.u64.MAX
+    if n < least || n > std.u32.MAX.to_u64() { fail invalid(name, value, "a whole number from $least") }
+    n.to_u32()
+}
+
+priv fn time_value(name: str, value: str) -> u64 fails { Usage } {
+    parse_duration(value) ?? { fail invalid(name, value, "seconds, or a time such as 500ms, 30s or 2m") }
+}
+
+/// A whole number, with `k` for thousands and `m` for millions.
+priv fn parse_count(text: str) -> Option<u64> {
+    let digits = digits_from(text, 0)
+    if digits == 0 { return .None }
+    let scale: u64 = match text[digits..].clone() {
+        "" => 1,
+        "k" | "K" => 1_000,
+        "m" | "M" => 1_000_000,
+        _ => { return .None }
+    }
+    let n = try { std.num.parse_u64(text[0..digits].clone())? } catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    if n > std.u64.MAX / scale { .None } else { .Some(n * scale) }
+}
+
+/// Nanoseconds from `2.5` (seconds) or parts with a unit such as `1m30s`; at most 10^18, some thirty years.
+priv fn parse_duration(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let total = 0.0f64
+    let at = 0u64
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at) { b => std.text.is_ascii_digit(b) || b == '.' }
+        if end == at { return .None }
+        let n = std.num.parse_f64(text[at..end].clone()) ?? { return .None }
+        let unit_end = std.text.skip_bytes(text, end) { b => std.text.is_ascii_alpha(b) }
+        let scale = match text[end..unit_end].clone() {
+            "" => { if at > 0 || unit_end < text.len() { return .None }; 1_000_000_000.0f64 }
+            "ns" => 1.0,
+            "us" => 1_000.0,
+            "ms" => 1_000_000.0,
+            "s" | "sec" => 1_000_000_000.0,
+            "m" | "min" => 60_000_000_000.0,
+            "h" => 3_600_000_000_000.0,
+            _ => { return .None }
+        }
+        total = total + n * scale
+        at = unit_end
+    }
+    if total > 1.0e18 { .None } else { .Some(total.to_u64()) }
+}

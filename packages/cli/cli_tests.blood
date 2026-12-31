@@ -1,0 +1,445 @@
+namespace rush.cli
+
+priv fn run(args: Vec<str>) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random } fails { Usage } {
+    parse(Input { args: args.clone() })?
+}
+
+priv fn send(args: Vec<str>) -> rush.core.Send needs { std.sys.Fs, std.sys.Random } fails { Usage } {
+    match move run(args)? {
+        .Send(s) => s,
+        _ => { fail .Conflict { message: "not a Send" } }
+    }
+}
+
+priv fn load(args: Vec<str>) -> rush.core.Load needs { std.sys.Fs, std.sys.Random } fails { Usage } {
+    match move run(args)? {
+        .Load(l) => l,
+        _ => { fail .Conflict { message: "not a Load" } }
+    }
+}
+
+/// The message for a command line that is refused, or "ok".
+priv fn refused(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } {
+    match try run(args) { .Ok(_) => "ok", .Err(e) => describe(e) }
+}
+
+priv fn body(r: rush.core.Request) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// The JSON body that the items make, or the message.
+priv fn json(items: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } {
+    let args: Vec<str> = ["example.org"]
+    for i in items { args.push(i.clone()) }
+    match try send(args) { .Ok(s) => body(s.request), .Err(e) => describe(e) }
+}
+
+priv fn head(r: rush.core.Request, name: str) -> str { rush.core.header(r.headers, name) ?? "(none)" }
+
+test "a plain URL is a GET with the default headers" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["example.org"])?
+        assert s.request.method == "GET"
+        assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
+        assert s.request.headers == [
+            rush.core.Header { name: "Host", value: "example.org" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.1.0" },
+            rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
+            rush.core.Header { name: "Accept", value: "*/*" },
+            rush.core.Header { name: "Connection", value: "keep-alive" },
+        ]
+        assert s.request.body.len() == 0
+        assert s.output.parts == rush.core.Parts { head: true, body: true }
+        assert s.output.pretty == .All
+        assert s.max_redirects == 30
+        assert !s.follow
+    }
+}
+
+test "the method is optional and follows from the data" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert send(["example.org", "a=b"])?.request.method == "POST"
+        assert send(["example.org", "a==b"])?.request.method == "GET"
+        assert send(["example.org", "X-A:b"])?.request.method == "GET"
+        assert send(["put", "example.org", "a=b"])?.request.method == "PUT"
+        assert send(["PURGE", "example.org"])?.request.method == "PURGE"
+        assert send(["LOAD", "example.org"])?.request.method == "LOAD"
+        assert send(["localhost", "a=b"])?.request.url.host == "localhost"
+        assert send(["--raw", "", "example.org"])?.request.method == "POST"
+        assert refused([]).starts_with("a URL is needed")
+        assert refused(["POST"]).starts_with("a URL is needed")
+        assert refused(["load"]).contains("bloodrush load [OPTIONS]")
+        assert refused(["-v", "load", "example.org"]).starts_with("`load` must be the first word")
+        assert refused(["GET", "http://a", "http://b"]).contains("there is a URL already")
+    }
+}
+
+test "all kinds of request items" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/token", std.bytes.of_str("secret\n"))?
+        std.sys.Fs.write("/bio.txt", std.bytes.of_str("line\nend\n"))?
+        std.sys.Fs.write("/data.json", std.bytes.of_str("{ \"a\": [1, 2] }\n"))?
+        let s = send(["example.org/?x=1", "X-One:1", "X-Two:@/token", "q==a b&c", "f==@/token", "name=Ada", "bio=@/bio.txt", "age:=36", "data:=@/data.json"])?
+        assert s.request.url.target == "/?x=1&q=a+b%26c&f=secret"
+        assert head(s.request, "X-One") == "1"
+        assert head(s.request, "X-Two") == "secret"
+        assert body(s.request) == r#"{"name":"Ada","bio":"line\nend\n","age":36,"data":{"a":[1,2]}}"#
+        assert head(s.request, "Content-Type") == "application/json"
+        assert head(s.request, "Accept") == "application/json, */*;q=0.5"
+        assert head(s.request, "Content-Length") == "${s.request.body.len()}"
+    }
+}
+
+test "headers are replaced, left out, sent empty and repeated" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["example.org", "user-agent:me", "Accept:", "X-Empty;", "X-Many:1", "X-Many: 2 ", "X-Gone:1", "X-Gone:", "Host:other"])?
+        let text = ""
+        for h in s.request.headers { text.push("${h.name}=${h.value} ") }
+        assert text == "Host=other user-agent=me Accept-Encoding=gzip, deflate Connection=keep-alive X-Empty= X-Many=1 X-Many=2 "
+        assert refused(["example.org", "X;y"]).contains("to send an empty header use Name;")
+        assert refused(["example.org", "a b:c"]).contains("not a header name")
+        assert refused(["example.org", "X:a\r\nY: b"]).contains("line breaks")
+        assert refused(["example.org", ":x"]).contains("not a header name")
+        assert refused(["example.org", "nothing"]).contains("invalid item 'nothing'")
+    }
+}
+
+test "a backslash escapes separators" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert json([r"a\:b=c"]) == r#"{"a:b":"c"}"#
+        assert json([r"a\=b=c\=d"]) == r#"{"a=b":"c=d"}"#
+        assert json([r"a\@b=x"]) == r#"{"a@b":"x"}"#
+        assert json([r"path=C:\dir\new"]) == r#"{"path":"C:\\dir\\new"}"#
+        assert json([r"é\=ü=ß\é"]) == r#"{"é=ü":"ß\\é"}"#
+        assert send(["--", "example.org", "-x=1"])?.request.body.len() == 10
+        assert refused([r"example.org", r"a\"]).contains("invalid item")
+    }
+}
+
+test "files that cannot be read are named" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/bin", [255u8, 254u8])?
+        assert refused(["example.org", "a=@/none"]) == "'a=@/none': cannot read '/none': no such file"
+        assert refused(["example.org", "a=@/bin"]).ends_with("it is not UTF-8 text")
+        assert refused(["example.org", "a:=@/bin"]).ends_with("it is not UTF-8 text")
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.Fs.write("/home/me/x", std.bytes.of_str("hi"))?
+        let plan = parse(Input { args: ["example.org", "@~/x"], home: .Some("/home/me") })?
+        if plan is .Send(s) { assert body(s.request) == "hi" } else { assert false }
+    }
+}
+
+test "nested JSON" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert json(["a[b][c]=1", "a[b][d]:=2", "a[e][]=x", "a[e][]=y"]) == r#"{"a":{"b":{"c":"1","d":2},"e":["x","y"]}}"#
+        assert json(["a[2]=x"]) == r#"{"a":[null,null,"x"]}"#
+        assert json(["a[2]=x", "a[0][k]=y"]) == r#"{"a":[{"k":"y"},null,"x"]}"#
+        assert json(["[]:=1", "[]=two", "[3][x]=y"]) == r#"[1,"two",null,{"x":"y"}]"#
+        assert json(["a=1", "a=2"]) == r#"{"a":"2"}"#
+        assert json(["=empty", "[x"]).contains("invalid item")
+        assert json([r"a\[b\]=1"]) == r#"{"a[b]":"1"}"#
+        assert json([r"a[\1]=x"]) == r#"{"a":{"1":"x"}}"#
+        assert json([r"a[\\]=x"]) == r#"{"a":{"\\":"x"}}"#
+        assert json(["5=x"]) == r#"{"5":"x"}"#
+        assert json(["=x"]) == r#"{"":"x"}"#
+        // Values given as JSON can be extended.
+        assert json([r#"a:={"b": [1, {"c": "d e"}]}"#, "a[b][1][f]=g", "a[b][]:=null"]) == r#"{"a":{"b":[1,{"c":"d e","f":"g"},null]}}"#
+        assert json(["a:=null", "a[b]=1"]) == r#"{"a":{"b":"1"}}"#
+        assert json([r#"a:="q \" [ ] \\""#]) == r#"{"a":"q \" [ ] \\"}"#
+        assert json(["n:=12345678901234567890123.50"]) == r#"{"n":12345678901234567890123.50}"#
+    }
+}
+
+test "errors in nested JSON point at the column" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert json(["foo[bar=1"]) == "JSON key Syntax Error: Expecting ']'\nfoo[bar\n       ^"
+        assert json(["foo]=1"]) == "JSON key Syntax Error: Expecting '['\nfoo]\n   ^"
+        assert json(["]=1"]) == "JSON key Syntax Error: Expecting a text, a number or '['\n]\n^"
+        assert json(["é[[]=1"]) == "JSON key Syntax Error: Expecting a text, a number or ']'\né[[]\n  ^"
+        assert json(["a[b]c=1"]) == "JSON key Syntax Error: Expecting '['\na[b]c\n    ^"
+        assert json(["[x]=1"]) == "JSON key Syntax Error: Expecting a number or ']'\n[x]\n ^"
+        assert json(["["  , "x"]).contains("invalid item '['")
+        assert json(["a[-1]=x"]) == "JSON key Value Error: Negative indexes are not supported.\na[-1]\n  ^^"
+        assert json(["a[99999999999999999999999]=x"]).contains("Indexes above 999999")
+        assert json(["a[b]=1", "a[]=2"]) == "JSON key Type Error: Cannot perform 'append' based access on 'a' which has a type of 'object' but this operation requires a type of 'array'.\na[]\n ^^"
+        assert json(["a[b]=1", "a[b][c]=2"]).contains("'key' based access on 'a[b]' which has a type of 'string'")
+        assert json(["[]=1", "a=2"]).contains("on '' which has a type of 'array'")
+        assert json(["a:={oops}"]).contains("not valid JSON at line 1, column")
+        let deep = "a"
+        for _ in 0..5000 { deep.push("[b]") }
+        assert json(["$deep=1"]).contains("More than 100 levels")
+    }
+}
+
+test "JSON bodies without items" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["--json", "example.org"])?
+        assert s.request.method == "GET"
+        assert head(s.request, "Content-Type") == "application/json"
+        assert head(s.request, "Content-Length") == "(none)"
+        assert head(send(["POST", "example.org"])?.request, "Content-Length") == "0"
+        assert head(send(["POST", "example.org"])?.request, "Content-Type") == "(none)"
+    }
+}
+
+test "forms" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["-f", "example.org", "a=x y", "a=ü&", "n:=5", "t:=true", r#"s:="q""#, "k[z]=1"])?
+        assert body(s.request) == "a=x+y&a=%C3%BC%26&n=5&t=true&s=q&k%5Bz%5D=1"
+        assert head(s.request, "Content-Type") == "application/x-www-form-urlencoded; charset=utf-8"
+        assert head(s.request, "Accept") == "*/*"
+        assert refused(["-f", "example.org", "a:=[1]"]).contains("cannot be sent with --form")
+        assert refused(["example.org", "a@/none"]).contains("only with --form")
+    }
+}
+
+test "multipart bodies" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.Fs.write("/dir/p\"i.png", [137u8, 0u8])?
+        let s = send(["--multipart", "--boundary=XX", "example.org", "a=b", "f@/dir/p\"i.png", "g@/dir/p\"i.png;type=text/x"])?
+        let want = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"p%22i.png\"\r\nContent-Type: image/png\r\n\r\n"
+        let bytes: [u8] = s.request.body
+        assert bytes[0..want.len()] == std.bytes.of_str(want).view_of()
+        assert body(s.request).ends_with("Content-Type: text/x\r\n\r\n�\0\r\n--XX--\r\n")
+        assert head(s.request, "Content-Type") == "multipart/form-data; boundary=XX"
+        // A form with a file becomes multipart and gets a random boundary.
+        let f = send(["-f", "example.org", "f@/dir/p\"i.png", "Content-Type:multipart/related"])?
+        assert head(f.request, "Content-Type").starts_with("multipart/related; boundary=")
+        assert head(f.request, "Content-Type").len() == 28 + 32
+        assert refused(["--multipart", "--raw=x", "example.org"]).contains("needs items")
+        assert refused(["--multipart", "--boundary=a\nb", "example.org"]).starts_with("invalid value")
+        assert head(send(["--multipart", "--boundary=a b", "example.org", "a=b"])?.request, "Content-Type").ends_with("boundary=\"a b\"")
+    }
+}
+
+test "a file, --raw and stdin as the body" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/a.xml", std.bytes.of_str("<a/>"))?
+        let file = send(["example.org", "@/a.xml"])?
+        assert file.request.method == "POST"
+        assert body(file.request) == "<a/>"
+        assert head(file.request, "Content-Type").contains("xml")
+        assert refused(["example.org", "@/a.xml", "@/a.xml"]).contains("one file only")
+        assert refused(["example.org", "@/a.xml", "a=b"]).contains("cannot be mixed")
+        assert refused(["example.org", "--raw=x", "a=b"]).contains("cannot be mixed")
+
+        let piped = Input { args: ["example.org"], stdin: .Some(std.bytes.of_str("hi")) }
+        if parse(piped)? is .Send(s) {
+            assert s.request.method == "POST"
+            assert body(s.request) == "hi"
+            assert head(s.request, "Content-Type") == "application/json"
+        } else { assert false }
+        let ignored = Input { args: ["-I", "example.org", "a==b"], stdin: .Some(std.bytes.of_str("hi")) }
+        if parse(ignored)? is .Send(s) { assert s.request.method == "GET" } else { assert false }
+        let empty = Input { args: ["example.org", "a=b"], stdin: .Some([]) }
+        if parse(empty)? is .Send(s) { assert s.request.method == "POST" } else { assert false }
+        let both = Input { args: ["example.org", "a=b"], stdin: .Some(std.bytes.of_str("hi")) }
+        assert (try parse(both)).is_err()
+    }
+}
+
+test "whether stdin is read" {
+    assert wants_stdin(["example.org"], [])
+    assert !wants_stdin(["--ignore-stdin", "example.org"], [])
+    assert !wants_stdin(["example.org"], ["--ignore-stdin"])
+    assert !wants_stdin(["--help"], [])
+    assert !wants_stdin([], [])
+    assert !wants_stdin(["--nope", "example.org"], [])
+}
+
+test "compression and chunks" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let long = std.text.repeat("abc", 200)
+        let s = send(["-x", "example.org", "a=$long"])?
+        assert head(s.request, "Content-Encoding") == "deflate"
+        assert head(s.request, "Content-Length") == "${s.request.body.len()}"
+        assert std.compress.deflate.inflate_zlib(s.request.body, .default())?.len() == 608
+        assert head(send(["-x", "example.org", "a=b"])?.request, "Content-Encoding") == "(none)"
+        assert head(send(["-xx", "example.org", "a=b"])?.request, "Content-Encoding") == "deflate"
+        let c = send(["--chunked", "example.org", "a=b", "Content-Length:3"])?
+        assert head(c.request, "Transfer-Encoding") == "chunked"
+        assert head(c.request, "Content-Length") == "(none)"
+        assert head(send(["example.org", "a=b", "transfer-encoding:chunked"])?.request, "Content-Length") == "(none)"
+        assert head(send(["example.org", "a=b", "Content-Length:999"])?.request, "Content-Length") == "9"
+        assert refused(["-x", "--chunked", "example.org"]).contains("cannot be combined")
+        let two = send(["--http2", "--chunked", "example.org", "a=b"])?
+        assert two.transport.http2
+        assert head(two.request, "Transfer-Encoding") == "(none)"
+        assert head(two.request, "Connection") == "(none)"
+    }
+}
+
+test "authentication" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["-a", "user:pa:ss", "example.org", "Authorization:mine"])?
+        assert s.auth == .Basic { user: "user", password: "pa:ss" }
+        assert head(s.request, "Authorization") == "Basic dXNlcjpwYTpzcw=="
+        let d = send(["-A", "digest", "-auser:", "example.org"])?
+        assert d.auth == .Digest { user: "user", password: "" }
+        assert head(d.request, "Authorization") == "(none)"
+        assert head(send(["-A", "bearer", "-a", "t0k", "example.org"])?.request, "Authorization") == "Bearer t0k"
+        let u = send(["http://me%40x:p%20w@example.org/"])?
+        assert u.auth == .Basic { user: "me@x", password: "p w" }
+        assert u.request.url.host == "example.org"
+        assert send(["-a", "a:b", "http://c:d@example.org"])?.auth == .Basic { user: "a", password: "b" }
+        assert refused(["-a", "user", "example.org"]).contains("no password")
+        assert refused(["-A", "digest", "example.org"]).contains("needs --auth")
+        assert refused(["-A", "ntlm", "example.org"]).contains("basic, digest or bearer")
+        assert refused(["-A", "bearer", "-a", "x\ny", "example.org"]).contains("a token")
+    }
+}
+
+test "what is printed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert send(["-v", "example.org"])?.output.parts == rush.core.Parts { request_head: true, request_body: true, head: true, body: true }
+        assert send(["-vv", "example.org"])?.output.parts.meta
+        assert send(["-v", "example.org"])?.show_all
+        assert send(["--offline", "example.org"])?.output.parts == rush.core.Parts { request_head: true, request_body: true }
+        assert send(["-pHm", "example.org"])?.output.parts == rush.core.Parts { request_head: true, meta: true }
+        assert send(["-h", "example.org"])?.output.parts == rush.core.Parts { head: true }
+        assert send(["-hb", "example.org"])?.output.parts == rush.core.Parts { body: true }
+        assert send(["-qq", "example.org"])?.output.quiet == 2
+        assert send(["-o", "f", "example.org"])?.output.parts == rush.core.Parts { body: true }
+        assert send(["-o", "f", "example.org"])?.output.pretty == .None
+        assert refused(["--print=x", "example.org"]).contains("letters of HBhbm")
+        if parse(Input { args: ["example.org"], stdout_tty: false })? is .Send(s) {
+            assert s.output.parts == rush.core.Parts { body: true }
+            assert s.output.pretty == .None
+        } else { assert false }
+        let d = send(["-dco", "f", "example.org"])?
+        assert d.output.download && d.output.resume && d.follow && d.check_status && !d.output.parts.body
+        assert d.output.file == .Some("f")
+        assert head(d.request, "Accept-Encoding") == "identity"
+        assert refused(["-c", "example.org"]).contains("only with --download")
+        assert refused(["-dc", "example.org"]).contains("needs --output")
+    }
+}
+
+test "connection options" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["--timeout=2.5", "--verify=no", "--unix-socket", "/s", "--max-redirects=3", "-F", "--all", "--check-status", "example.org"])?
+        assert s.transport.timeout == 2_500_000_000
+        assert !s.transport.verify
+        assert s.transport.unix_socket == .Some("/s")
+        assert s.max_redirects == 3 && s.follow && s.show_all && s.check_status
+        assert send(["--verify", "/ca.pem", "example.org"])?.transport.ca_file == .Some("/ca.pem")
+        assert send(["--proxy=http:http://p:1", "--proxy=https:http://q:2", "example.org"])?.transport.proxy == .Some("http://p:1")
+        assert send(["--proxy=http:http://p:1", "--proxy=https:http://q:2", "https://example.org"])?.transport.proxy == .Some("http://q:2")
+        assert send(["--proxy=all:p:1", "example.org"])?.transport.proxy == .Some("http://p:1")
+        assert send(["--proxy=http://p:1", "https://example.org"])?.transport.proxy == .Some("http://p:1")
+        assert send(["--proxy=p:1", "https://example.org"])?.transport.proxy == .Some("http://p:1")
+        assert send(["--proxy=https:http://p:1", "example.org"])?.transport.proxy == .None
+        assert refused(["--proxy=http:socks5://p:1", "example.org"]).starts_with("invalid value")
+        assert refused(["--proxy=ftp:http://p:1", "example.org"]).starts_with("invalid value")
+        assert refused(["--timeout=-1", "example.org"]).starts_with("invalid value")
+        assert refused(["--timeout=nan", "example.org"]).starts_with("invalid value")
+        assert refused(["--timeout=99999999999999999999999", "example.org"]).starts_with("invalid value")
+        assert refused(["--max-redirects=99999999999", "example.org"]).starts_with("invalid value")
+    }
+}
+
+test "sessions" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["--session=me", "example.org", "X-A:1", "Accept:"])?
+        if s.session is .Some(kept) {
+            assert kept.name == "me" && !kept.read_only
+            assert kept.given == ["X-A", "Accept"]
+        } else { assert false }
+        if send(["--session-read-only=./x.json", "example.org"])?.session is .Some(kept) { assert kept.read_only } else { assert false }
+        assert refused(["--session=a b", "example.org"]).starts_with("invalid value")
+        assert refused(["--session=..", "example.org"]).starts_with("invalid value")
+    }
+}
+
+test "load has its own options" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let d = load(["load", "example.org"])?
+        assert d.amount == .Requests(200)
+        assert d.connections == 50 && d.rate == 0 && d.threads == 0 && d.keep_alive && d.live
+        assert d.report == .Text
+        assert head(d.request, "Connection") == "(none)"
+        let l = load(["load", "-n10k", "-c", "7", "-q=300", "--latency-correction", "--disable-keepalive", "--no-tui", "--worker-threads=2", "-t", "3s", "--connect-timeout=100ms", "--insecure", "--http2", "-o", "out", "--output-format=json", "PUT", ":3000/x", "a=b"])?
+        assert l.amount == .Requests(10_000)
+        assert l.connections == 7 && l.rate == 300 && l.threads == 2 && l.correct_latency && !l.keep_alive && !l.live
+        assert l.transport.timeout == 3_000_000_000 && l.transport.connect_timeout == 100_000_000
+        assert !l.transport.verify && l.transport.http2
+        assert l.report == .Json && l.file == .Some("out")
+        assert l.request.method == "PUT" && l.request.url.port == 3000
+        assert load(["load", "-z", "1m30s", "example.org"])?.amount == .Duration(90_000_000_000)
+        assert head(load(["load", "--disable-keepalive", "example.org"])?.request, "Connection") == "close"
+        assert refused(["load", "-n", "1", "-z", "1s", "example.org"]).contains("cannot be combined")
+        for bad in ["-n0", "-n1x", "-n99999999999999999999", "-n99999999999999999m", "-c0", "-z0s", "-z5x", "-z1m30", "-z.", "-zs"] {
+            assert refused(["load", bad.clone(), "example.org"]).starts_with("invalid value")
+        }
+    }
+}
+
+test "options that are not there" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert refused(["--jsn", "example.org"]) == "unknown option --jsn; did you mean --json?"
+        assert refused(["--verb", "example.org"]) == "unknown option --verb; did you mean --verbose?"
+        assert refused(["--xyzzy", "example.org"]) == "unknown option --xyzzy"
+        assert refused(["-J", "example.org"]) == "unknown option -J; did you mean -j?"
+        assert refused(["-é", "example.org"]) == "unknown option -é"
+        assert refused(["--style=x", "example.org"]) == "--style is not supported by Bloodrush"
+        assert refused(["load", "-H", "a: b", "example.org"]) == "-H is not supported by Bloodrush; write headers after the URL, as Name:value"
+        assert refused(["load", "--urls-from-file", "x"]) == "--urls-from-file is not supported by Bloodrush"
+        assert refused(["-n", "5", "example.org"]) == "-n is an option of `bloodrush load`"
+        assert refused(["load", "--follow", "example.org"]) == "--follow works only for a single request, not with `bloodrush load`"
+        assert refused(["example.org", "--print"]) == "--print needs a value"
+        assert refused(["--print", "--json", "example.org"]) == "--print needs a value"
+        assert refused(["--json=1", "example.org"]) == "--json takes no value"
+        assert body(send(["--raw", "-5", "example.org"])?.request) == "-5"
+    }
+}
+
+test "help and version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert run(["--help"])? is .Help(_)
+        if run(["load", "-h"])? is .Help(text) { assert text == help_load() } else { assert false }
+        assert run(["--version"])? is .Version
+        assert run(["load", "-V"])? is .Version
+        assert send(["-h", "example.org"])?.output.parts.head
+    }
+}
+
+test "the help names every option" {
+    let both = "${help()}${help_load()}"
+    for s in SPECS {
+        assert s.long.is_empty() || both.contains(s.long)
+        assert s.short.is_empty() || both.contains("${s.short} ") || both.contains("${s.short},")
+    }
+}
+
+test "defaults come first and can be undone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let defaults: Vec<str> = ["--form", "--session=x", "-h", "--output=log", "--timeout=5", "--http2"]
+        if parse(Input { args: ["--no-form", "--no-headers", "--no-output", "--timeout=6", "example.org", "a=b"], defaults: defaults.clone() })? is .Send(s) {
+            assert head(s.request, "Content-Type") == "application/json"
+            assert s.output.parts.body && s.output.file.is_none()
+            assert s.transport.timeout == 6_000_000_000
+        } else { assert false }
+        // What means nothing to `load` is passed over, and -h is not its help.
+        if parse(Input { args: ["load", "example.org"], defaults })? is .Load(l) {
+            assert l.transport.timeout == 5_000_000_000 && l.transport.http2
+            assert l.file == .None
+        } else { assert false }
+        assert (try parse(Input { args: ["example.org"], defaults: ["oops"] })).is_err()
+        assert refused(["--no-nothing", "example.org"]).starts_with("unknown option --no-nothing")
+    }
+}
+
+test "nothing a person types can trap" (seed: u64, mut t: std.Tape) {
+    let pieces = ["-", "--", "=", ":", "@", ";", "[", "]", "\\", "é", "\0", "a", "1", "load", "--raw", "-p", "http://", "/", "?", "#", "%", "%4", "..", " ", ":=", "==", "99999999999999999999", "-n", "-z", "k", "s", "{", "\"", "n:=[1,{}]", "\n", "日本", "."]
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for _ in 0..300 {
+            let args: Vec<str> = []
+            for _ in 0..t.pick(5) {
+                let word = ""
+                for _ in 0..t.pick(7) { word.push(pieces[t.pick(pieces.len())]) }
+                args.push(word)
+            }
+            let _ = wants_stdin(args, [])
+            assert refused(args).len() > 0
+        }
+    }
+}

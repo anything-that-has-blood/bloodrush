@@ -1,0 +1,209 @@
+namespace rush.cli
+
+/// A URL with the credentials that were written in it.
+priv struct Address { url: rush.core.Url, user: Option<(str, str)> }
+
+/// Reads an absolute URL, or one without a scheme that gets `default_scheme` (`http` or `https`).
+/// Knows `:3000/path` for localhost and a pasted `://host`. Credentials and the fragment are left out.
+pub fn parse_url(text: str, default_scheme: str) -> rush.core.Url fails { Usage } {
+    let Address { url, .. } = parse_address(text, default_scheme, false)?
+    url
+}
+
+/// Resolves the `Location` of a redirect against the URL that was requested (RFC 3986, section 5).
+pub fn resolve(base: rush.core.Url, location: str) -> rush.core.Url fails { Usage } {
+    let whole = location.trim()
+    let end = whole.find("#") ?? whole.len()
+    let text = whole[0..end].clone()
+    if scheme_len(text) is .Some(n) {
+        // `http:` and `https:` are the only ones that can be followed; parse_address says so for `ftp://`.
+        if !text[n..].starts_with("://") { fail .InvalidUrl { url: location.clone(), reason: "only http and https can be used" } }
+        return parse_url(text, "http")?
+    }
+    let scheme = match base.scheme { .Http => "http", .Https => "https" }
+    if text.starts_with("//") { return parse_url("$scheme:$text", scheme)? }
+    let query_at = base.target.find("?") ?? base.target.len()
+    let base_path: view str = base.target[0..query_at]
+    let joined = if text.is_empty() {
+        base.target.clone()
+    } else if text.starts_with("/") {
+        text
+    } else if text.starts_with("?") {
+        "${base_path}$text"
+    } else {
+        let slash = std.text.rfind(base_path, "/") ?? 0
+        "${base_path[0..slash]}/$text"
+    }
+    rush.core.Url { scheme: base.scheme, host: base.host.clone(), port: base.port, target: normal_target(joined, false) }
+}
+
+/// The value of the Host header: brackets for IPv6, and the port unless it is the default one.
+priv fn host_header(url: rush.core.Url) -> str {
+    let host = if url.host.contains(":") { "[${url.host}]" } else { url.host.clone() }
+    let usual: u16 = match url.scheme { .Http => 80, .Https => 443 }
+    if url.port == usual { host } else { "$host:${url.port}" }
+}
+
+priv fn parse_address(text: str, default_scheme: str, as_is: bool) -> Address fails { Usage } {
+    let rest = text.trim()
+    if rest.starts_with("://") { rest = rest[3..].clone() }
+    let scheme = std.text.ascii_lower_str(default_scheme)
+    let has_scheme = false
+    if scheme_len(rest) is .Some(n) {
+        if rest[n..].starts_with("://") {
+            scheme = std.text.ascii_lower_str(rest[0..n].clone())
+            rest = rest[n + 3..].clone()
+            has_scheme = true
+        }
+    }
+    let kind = match scheme {
+        "http" => rush.core.Scheme.Http,
+        "https" => rush.core.Scheme.Https,
+        _ => { fail .InvalidUrl { url: text.clone(), reason: "only http and https can be used, not '$scheme'" } }
+    }
+    // `:3000/x` and `:/x` are localhost, as in HTTPie.
+    if !has_scheme && rest.starts_with(":") && !rest.starts_with("::") {
+        let digits = digits_from(rest, 1)
+        rest = if digits == 1 { "localhost${rest[1..]}" } else { "localhost$rest" }
+    }
+
+    let cut = std.text.find_byte_from(rest, 0) { b => b == '/' || b == '?' || b == '#' } ?? rest.len()
+    let authority = rest[0..cut].clone()
+    // Browsers read a backslash as a slash here and others do not, so the host would depend on who reads it.
+    if authority.contains("\\") { fail .InvalidUrl { url: text.clone(), reason: "a backslash cannot stand in the host" } }
+    let tail: view str = rest[cut..]
+    let fragment = tail.find("#") ?? tail.len()
+    let target = normal_target(tail[0..fragment].clone(), as_is)
+
+    let user: Option<(str, str)> = .None
+    let host_port = authority.clone()
+    let at = std.text.rfind(authority, "@") ?? authority.len()
+    if at < authority.len() {
+        let info: view str = authority[0..at]
+        let colon = info.find(":") ?? info.len()
+        let password = if colon < info.len() { decoded(info[colon + 1..].clone()) } else { "" }
+        user = .Some((decoded(info[0..colon].clone()), password))
+        host_port = authority[at + 1..].clone()
+    }
+
+    let host = host_port.clone()
+    let port_text = ""
+    if host_port.starts_with("[") {
+        let close = host_port.find("]") ?? 0
+        if close == 0 { fail .InvalidUrl { url: text.clone(), reason: "the bracket of the IPv6 address is not closed" } }
+        host = host_port[1..close].clone()
+        let after: view str = host_port[close + 1..]
+        if after.starts_with(":") {
+            port_text = after[1..].clone()
+        } else if !after.is_empty() {
+            fail .InvalidUrl { url: text.clone(), reason: "expected a port after the IPv6 address" }
+        }
+        let parsed = try { std.sys.IpAddr.parse(host)? } catch {
+            std.Malformed { .. } => { fail .InvalidUrl { url: text.clone(), reason: "'$host' is not an IPv6 address" } }
+        }
+        if parsed is .V4(_) { fail .InvalidUrl { url: text.clone(), reason: "'$host' is not an IPv6 address" } }
+    } else {
+        if std.text.count(host_port, ":") > 1 {
+            fail .InvalidUrl { url: text.clone(), reason: "an IPv6 address needs brackets, as in http://[::1]:8080/" }
+        }
+        let colon = host_port.find(":") ?? host_port.len()
+        host = host_port[0..colon].clone()
+        if colon < host_port.len() { port_text = host_port[colon + 1..].clone() }
+        if host.is_empty() { fail .InvalidUrl { url: text.clone(), reason: "the host is missing" } }
+        host = ascii_host(host) ?? { fail .InvalidUrl { url: text.clone(), reason: "'$host' is not a host name" } }
+    }
+    let port: u16 = match kind { .Http => 80, .Https => 443 }
+    if !port_text.is_empty() {
+        let n = if digits_from(port_text, 0) == port_text.len() { std.num.parse_u16(port_text) ?? 0 } else { 0 }
+        if n == 0 { fail .InvalidUrl { url: text.clone(), reason: "'$port_text' is not a port between 1 and 65535" } }
+        port = n
+    }
+    Address { url: rush.core.Url { scheme: kind, host, port, target }, user }
+}
+
+/// The length of a scheme at the start of `text`, if a colon follows it.
+priv fn scheme_len(text: str) -> Option<u64> {
+    let b: [u8] = text
+    if b.len() == 0 || !std.text.is_ascii_alpha(b[0]) { return .None }
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == ':' { return .Some(i) }
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return .None }
+    }
+    .None
+}
+
+/// Where the run of digits that begins at `from` ends.
+priv fn digits_from(text: str, from: u64) -> u64 {
+    std.text.skip_bytes(text, from) { b => std.text.is_ascii_digit(b) }
+}
+
+/// Lower case, and Punycode for names outside ASCII.
+priv fn ascii_host(host: str) -> Option<str> {
+    let b: [u8] = host
+    let ascii = true
+    for c in b {
+        if c >= 128 { ascii = false }
+        else if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' && c != '_' && c != '~' { return .None }
+    }
+    if ascii { return .Some(std.text.ascii_lower_str(host)) }
+    try { .Some(std.url.domain_to_ascii(host)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn decoded(text: str) -> str {
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, text)?; out } catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Path and query as they are sent: never empty, percent-encoded where needed and, unless `as_is`,
+/// without `.` and `..` segments.
+priv fn normal_target(text: str, as_is: bool) -> str {
+    let query_at = text.find("?") ?? text.len()
+    let path = text[0..query_at].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    if !as_is { path = without_dots(path) }
+    let out = ""
+    push_requoted(mut out, path)
+    push_requoted(mut out, text[query_at..].clone())
+    out
+}
+
+priv fn without_dots(path: str) -> str {
+    if !path.contains("/.") { return path.clone() }
+    let segments = path.split("/")
+    let kept: Vec<str> = []
+    for i in 1..segments.len() {
+        let segment = segments[i]
+        let last = i + 1 == segments.len()
+        if segment == "." || segment == ".." {
+            if segment == ".." && kept.len() > 0 { kept.truncate(kept.len() - 1) }
+            if last { kept.push("") }
+        } else {
+            kept.push(segment.clone())
+        }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+/// Encodes what may not stand in a URL and leaves what is encoded already.
+priv fn push_requoted(mut out: str, text: str) {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        let plain = std.text.is_ascii_alnum(c) || has_byte("-._~!$$&'()*+,/:;=?@[]", c)
+        let escape = c == '%' && i + 2 < b.len() && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2])
+        if plain || escape {
+            out.push_byte(c & 127)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()) & 127)
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()) & 127)
+        }
+    }
+}
+
+priv fn has_byte(set: str, c: u8) -> bool {
+    let b: [u8] = set
+    for x in b { if x == c { return true } }
+    false
+}
