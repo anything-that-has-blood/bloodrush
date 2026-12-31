@@ -1,4 +1,6 @@
+/// What stays on disk: sessions, configuration, `.netrc` and downloads.
 Package {
     name: "rush.store"
+    caps: [.Fs, .Env, .Clock, .Stdio]
     deps: [Dep { name: "rush.core" }]
 }
