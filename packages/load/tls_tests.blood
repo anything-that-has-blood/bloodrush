@@ -62,3 +62,19 @@ test "https: what cannot be trusted or spoken to ends the run before it starts" 
         assert (sealed(.Tls, "/", l)?) is .Err(rush.core.NetError.Tls { .. })
     }
 }
+
+test "https: requests allocate nothing once the connections are up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let name = tls.ServerName.parse("127.0.0.1")?
+        let store = tls.TrustStore.from_pem(rush.bench.ca_pem()?)?
+        let server = rush.bench.Server.start(rush.bench.Config { threads: 1, front: .Tls })?
+        let trust = Trust { name, roots: std.sync.Shared.new(move store) }
+        let few = allocations(server.port, 400, .Some(trust.client()))
+        let many = allocations(server.port, 20_000, .Some(trust.client()))
+        server.stop()
+        trust.free()
+        assert few.1 == 400 && many.1 == 20_000
+        // Handshakes differ by a few allocations, but nothing may grow with the requests.
+        assert many.0 < few.0 + 200
+    }
+}

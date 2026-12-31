@@ -172,7 +172,7 @@ priv fn Worker.run(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Ran
 }
 
 /// Counts what is still running, closes everything and sends the last message.
-priv fn Worker.finish(move w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn Worker.finish(move w: Worker) needs { std.sys.Net, std.sys.Poll } {
     let now = std.perf.now_ns()
     w.stats.aborted += w.busy
     w.stats.elapsed = now - w.plan.start
@@ -377,7 +377,7 @@ priv fn Worker.flush(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll, s
     w.watch(i, if all { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) })
 }
 
-priv fn Worker.watch(mut w: Worker, i: u64, interest: std.sys.Interest) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn Worker.watch(mut w: Worker, i: u64, interest: std.sys.Interest) needs { std.sys.Net, std.sys.Poll } {
     let token = w.token(i)
     let raw = match w.conns[i].fd { .Some(fd) => fd.borrow().raw_fd(), .None => return }
     std.sys.Poll.modify(mut w.poll, raw, token, interest) catch { e => w.fail(i, kind_of(e, .Io)) }

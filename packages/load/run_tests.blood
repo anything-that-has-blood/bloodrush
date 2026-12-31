@@ -72,6 +72,15 @@ test "without keep-alive every request has a connection of its own" {
     }
 }
 
+test "a server that announces to close and doesn't holds nothing up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (s, _served, accepted) = against("/stay", of(200, 4, 1))?
+        assert s.completed == 200 && s.failed() == 0 && accepted >= 201
+        // Only the first round waits for the server.
+        assert s.elapsed < 1_000_000_000
+    }
+}
+
 test "a request larger than the socket buffers arrives whole" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let l = of(12, 3, 1)
@@ -167,7 +176,7 @@ test "CSV has a header and a row for every request" {
 }
 
 /// Runs one thread's work on this thread and counts its allocations.
-fn allocations(port: u16, requests: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+fn allocations(port: u16, requests: u64, move client: Option<tls.Client>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
     let messages = std.sync.Channel.new<Message>(4)
     let payload = std.bytes.Bytes.new()
@@ -176,7 +185,7 @@ fn allocations(port: u16, requests: u64) -> (u64, u64) needs { std.sys.Net, std.
         start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
         bodyless: false, dns: 0, rows: false, parts: false, index: 0, threads: 1, connections: 20,
     }
-    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink(), client: .None }
+    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink(), client: move client }
     let before = std.perf.heap_allocs()
     work(move job)
     let after = std.perf.heap_allocs()
@@ -191,8 +200,8 @@ test "requests allocate nothing once the connections are up" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let server = rush.bench.Server.start(rush.bench.Config { threads: 1 })?
         let port = server.port
-        let few = allocations(port, 200)
-        let many = allocations(port, 20_000)
+        let few = allocations(port, 200, .None)
+        let many = allocations(port, 20_000, .None)
         server.stop()
         assert few.1 == 200 && many.1 == 20_000
         assert few.0 > 0
