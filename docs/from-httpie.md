@@ -28,7 +28,7 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 | TLS 1.2 and 1.3 | TLS 1.3 only |
 | Configuration in `~/.config/httpie` | Configuration in `~/.config/bloodrush` |
 
-Bloodrush does not read the configuration or the sessions of HTTPie.
+Bloodrush does not read the configuration of HTTPie. Session files have the same layout and [can be used](sessions#sessions-of-httpie) if you give their path.
 
 ## Not available
 

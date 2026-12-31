@@ -9,7 +9,7 @@ bloodrush --download https://example.com/archive.tar.gz
 
 ## File name
 
-The name comes from the `Content-Disposition` header, or else from the URL. A file that already exists is not overwritten; the new one gets a number at its end. `--output`, or `-o`, sets the name.
+The name comes from the `Content-Disposition` header, or else from the URL. A file that already exists is not overwritten; the new one gets a number, such as `archive.tar.gz-1`. `--output`, or `-o`, sets the name.
 
 ```sh
 bloodrush --download --output=backup.tar.gz \

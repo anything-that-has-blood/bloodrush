@@ -17,6 +17,8 @@ bloodrush :8080/users Accept-Language:fr X-Request-Id:42
 | `Content-Type` | `application/json`, or the type of the form or the file | With a body |
 | `Content-Length` | Size of the body in bytes | With a body, and as `0` for methods such as `POST` without one |
 
+Responses with gzip, deflate, Brotli or Zstandard encoding are decoded.
+
 ## Replace, remove and empty
 
 A header item replaces the default with the same name. A name with only a colon removes the default, and a name followed by a semicolon sends the header with an empty value.

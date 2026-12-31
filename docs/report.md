@@ -25,11 +25,11 @@ The histogram groups the requests by latency. Two separate peaks often mean two 
 
 ## Latency distribution
 
-A percentile is the latency that this share of the requests did not exceed: with a `99.00%` of 40 ms, one request in a hundred took longer than 40 ms. Prefer percentiles to the average, which hides slow requests. A high percentile needs enough requests: `99.90%` of 200 requests is the slowest one.
+A percentile is the latency that this share of the requests did not exceed: with a `99.00%` of 40 ms, one request in a hundred took longer than 40 ms. Prefer percentiles to the average, which hides slow requests. Percentiles are accurate to 0.4%, while the fastest, slowest and average latencies are exact. A high percentile needs enough requests: `99.90%` of 200 requests is the slowest one.
 
 ## Connection times
 
-DNS and connect times are those of opening connections. With connections that are used again, they occur once per connection and not once per request.
+The host name is looked up once, before the test. Connect times are those of opening connections, and include the TLS handshake for HTTPS. With connections that are used again, they occur once per connection and not once per request.
 
 ## Status codes and errors
 

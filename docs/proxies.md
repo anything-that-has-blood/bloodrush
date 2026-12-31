@@ -1,5 +1,5 @@
 title: Proxies and unix sockets
-lead: `--proxy` sends requests through an HTTP proxy, and `--unix-socket` through a socket file.
+lead: `--proxy` sends requests through an HTTP or SOCKS5 proxy, and `--unix-socket` through a socket file.
 
 ## HTTP proxy
 
@@ -13,6 +13,14 @@ bloodrush --proxy=https:http://localhost:3128 https://example.com
 `all:` in front of the address, or the address alone, is for both. The proxy itself is reached over plain HTTP.
 
 For HTTPS, Bloodrush opens a tunnel with `CONNECT`, so the proxy sees the host name and not the content.
+
+## SOCKS5 proxy
+
+Write `socks5://`, or `socks5h://` if the proxy should look up the host name. A user name and password in the address are sent to the proxy; percent-encode special characters.
+
+```sh
+bloodrush --proxy=all:socks5h://ada:secret@localhost:1080 https://example.com
+```
 
 ## Unix sockets
 

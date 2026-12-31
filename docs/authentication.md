@@ -17,7 +17,7 @@ bloodrush --auth=ada: :8080/account
 
 ## Digest
 
-Digest answers a challenge of the server. Bloodrush sends the request without credentials first, and repeats it with the response to the challenge.
+Digest answers a challenge of the server. Bloodrush sends the request without credentials first, and repeats it with the response to the challenge. The algorithms are MD5 and SHA-256.
 
 ```sh
 bloodrush -A digest -a ada:secret :8080/account

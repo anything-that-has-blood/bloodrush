@@ -13,7 +13,7 @@ bloodrush POST :8080/users name=Ada age:=36
 
 ## Repeat it
 
-Add `load`. Without options, Bloodrush sends 200 requests over 50 connections.
+Add `load`. Without options, Bloodrush sends 200 requests over 50 connections. If the server cannot be reached, the test ends at once with an error instead of a report.
 
 ```sh
 bloodrush load POST :8080/users name=Ada age:=36

@@ -10,7 +10,7 @@ The second request has the same credentials and the same `X-Team` header, and an
 
 ## Named sessions
 
-A name belongs to a host, so `ada` on `localhost:8080` and `ada` on `api.example.com` are different sessions. The files are in the [configuration directory](configuration), under `sessions`.
+A name has letters, digits, `.`, `_` and `-`. It belongs to a host and port, so `ada` on `localhost:8080` and `ada` on `api.example.com` are different sessions. The files are in the [configuration directory](configuration), under `sessions`.
 
 ## Sessions in a file
 
@@ -22,11 +22,15 @@ bloodrush --session=./ada.json :8080/account
 
 ## Read a session without changing it
 
-`--session-read-only` sends what is stored and leaves the file as it is:
+`--session-read-only` sends what is stored and leaves the file as it is. If the session does not exist yet, it is created once.
 
 ```sh
 bloodrush --session-read-only=ada :8080/account
 ```
+
+## Sessions of HTTPie
+
+The files have the layout of HTTPie sessions. To use one, give its path, or copy it into the `sessions` directory.
 
 ## What is not stored
 
