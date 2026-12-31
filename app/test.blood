@@ -1,0 +1,93 @@
+/// `bloodrush test`: runs what has expectations, and says what is different.
+namespace bloodrush
+
+/// `line` is the status or the rate, and the time.
+priv struct Outcome { line: str = "", wrong: Vec<str> = [], interrupted: bool = false }
+
+fn test_saved(names: [str], env: Option<str>, with_load: bool, refresh: bool) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+    let work = open_work(env, refresh)?
+    let chosen = choose(work.project.list(), names, with_load)?
+    // A wrong name is a mistake of the command line and no failed test.
+    for name in names {
+        if (try work.project.secrets(name, work.env)) is .Err(e) && e is .Unknown { .. } { fail .Project(e.clone()) }
+    }
+    if chosen.is_empty() { fail refuse("nothing to test: ${work.project.path} has no request with [request.NAME.expect]${if with_load { "" } else { "; load tests need --load" }}") }
+    let width = 0u64
+    for name in chosen { width = std.num.max(width, name.len()) }
+    let color = std.sys.Stdio.is_tty(1) && !is_no_color()
+    let failed = 0u64
+    for name in chosen {
+        let known: Vec<str> = []
+        let outcome = try_test(mut work, name, mut known) catch { f => Outcome { wrong: [failure_text(f)] } }
+        if outcome.interrupted { return 130 }
+        if !outcome.wrong.is_empty() { failed += 1 }
+        outcome.wrong = [redact(reason, known) for reason in outcome.wrong]
+        print(report_line(name, width, outcome, color))?
+    }
+    print("\n${chosen.len() - failed} passed, $failed failed\n")?
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// The names in the order of the command line, else of the file.
+fn choose(listed: [rush.project.Listed], names: [str], with_load: bool) -> Vec<str> fails { Failure } {
+    if names.is_empty() { return [l.name.clone() for l in listed if l.has_expect && (with_load || l.kind == .Request)] }
+    for l in listed {
+        if !l.has_expect && names.any({ n => n == l.name }) {
+            fail refuse("${l.name} expects nothing; add [${if l.kind == .Load { "load" } else { "request" }}.${l.name}.expect]")
+        }
+    }
+    names.to_vec()
+}
+
+fn report_line(name: str, width: u64, o: Outcome, color: bool) -> str {
+    let word = if o.wrong.is_empty() { "ok" } else { "FAIL" }
+    let out = if color { "\x1b[${if o.wrong.is_empty() { "32" } else { "31" }}m$word\x1b[0m" } else { word.clone() }
+    for _ in word.len()..6 { out.push(" ") }
+    out.push(name)
+    if !o.line.is_empty() {
+        for _ in name.len()..width + 2 { out.push(" ") }
+        out.push(o.line)
+    }
+    out.push("\n")
+    for reason in o.wrong { for line in reason.split("\n") { out.push("      ${printable(line)}\n") } }
+    out
+}
+
+/// Nothing is printed, and stdin is never read.
+priv fn try_test(mut work: Work, name: str, mut known: Vec<str>) -> Outcome needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+    let ready = work.ready(name)?
+    known = ready.known.clone()
+    let plan = parse(ready.words, false)?
+    let busy = Busy.start("Running $name", std.sys.Stdio.is_tty(2))
+    defer Busy.end(move busy)
+    match move plan {
+        .Send(s) => {
+            let own = move s
+            if own.offline { fail refuse("the request has --offline, so there is no response") }
+            own.output = rush.core.Output { parts: rush.core.Parts {}, pretty: .None, quiet: 2 }
+            own.show_all = false
+            let auth = if ready.kept is .Some(k) { k.source.name.clone() } else { "" }
+            let got = fetch(mut own, mut ready.kept, busy)?
+            // It was refused and made again. Once is enough for all tests.
+            if !auth.is_empty() && ready.kept.is_none() { work.fresh.push(auth) }
+            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong: rush.project.check(ready.expect, got.head, got.body, got.timing.total) }
+        }
+        .Load(l) => {
+            busy.on(.Request)
+            let stats = rush.load.run(rush.core.Load { live: false, report: .Quiet, file: .None, ..l }) catch { e => fail .Net(e) }
+            let all = stats.completed + stats.failed()
+            let success = if all == 0 { 0.0 } else { stats.good().to_f64() * 100.0 / all.to_f64() }
+            Outcome {
+                line: "${std.text.fmt_f64_fixed(stats.rate(), 0)} requests/s  ${time_text(stats.elapsed)}",
+                wrong: rush.project.check_load(ready.expect, success, stats.rate(), [stats.latency.percentile(p.0) for p in ready.expect.latency]),
+                interrupted: stats.interrupted,
+            }
+        }
+        .Help(_) | .Version => fail refuse("the request has --help or --version, so there is no response"),
+    }
+}
+
+fn time_text(ns: u64) -> str {
+    if ns < 10_000_000 { return "${std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 1)} ms" }
+    if ns < 1_000_000_000 { "${(ns + 500_000) / 1_000_000} ms" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 2)} s" }
+}

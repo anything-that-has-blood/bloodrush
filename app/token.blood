@@ -1,0 +1,51 @@
+/// The tokens of `[auth.NAME]`: made by a command, kept in the vault.
+namespace bloodrush
+
+/// A token out of the vault. The server may refuse it before its time is over; then the command makes a new one.
+struct Kept { scope: rush.vault.Scope, source: rush.project.TokenCommand, value: str }
+
+/// Runs the command, and keeps what it prints.
+fn new_token(scope: rush.vault.Scope, source: rush.project.TokenCommand) -> str needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let running = std.sys.Env.var_non_empty("BLOODRUSH_REFRESHING") ?? ""
+    if running.split(",").contains(source.name) { fail refuse("the command of [auth.${source.name}] needs its own token; it must work without `auth = \"${source.name}\"`") }
+    let command = std.sys.command("env")
+    if scope.env is .Some(env) { std.sys.arg(mut command, "BLOODRUSH_ENV=$env") }
+    std.sys.arg(mut command, "BLOODRUSH_REFRESHING=${if running.is_empty() { "" } else { "$running," }}${source.name}")
+    for word in ["sh", "-c", source.command.clone()] { std.sys.arg(mut command, word) }
+    std.sys.in_dir(mut command, scope.project)
+    let (exit, printed) = run_command(command, "Getting a token for ${source.name}") catch { e => fail refuse("cannot run the command of [auth.${source.name}]: ${std.sys.IoKind.message(e.kind)}") }
+    if !(exit is .Code { code: 0 }) { fail refuse("the command of [auth.${source.name}] ${exit_text(exit)}") }
+    let .Some(value) = token_in(printed) else { fail refuse("the command of [auth.${source.name}] must print the token and nothing else") }
+    rush.vault.keep_token(scope, source.name, value, source.lifetime) catch { e => fail .Vault(e) }
+    value
+}
+
+/// Its standard output. What it says on stderr goes to ours as it comes.
+priv fn run_command(command: std.sys.Command, task: str) -> (std.sys.Exit, Vec<u8>) needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
+    let busy = Busy.start(task, std.sys.Stdio.is_tty(2))
+    defer Busy.end(move busy)
+    busy.on(.Request)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    let said = std.bytes.Bytes.new()
+    let printed = std.bytes.Bytes.new()
+    try {
+        while child.read_stderr_some(mut said)? > 0 {
+            busy.quiet()
+            let _ = try std.sys.Stdio.write_err_bytes(said)
+            said.clear()
+        }
+        while child.read_stdout_some(mut printed)? > 0 { }
+    } catch { e => { std.sys.IoChild.abort(move child); fail e } }
+    (std.sys.IoChild.wait(move child)?, std.bytes.Bytes.into_vec(move printed))
+}
+
+fn exit_text(exit: std.sys.Exit) -> str {
+    match exit { .Code { code } => "failed with exit status $code", .Signal { number } => "was ended by signal $number", .Unknown => "failed" }
+}
+
+/// The one word that was printed. An error page or a log line is no token.
+fn token_in(printed: [u8]) -> Option<str> {
+    let text = (std.bytes.to_str(printed) ?? "").trim()
+    for b in std.bytes.of_str(text) { if b <= 32 || b >= 127 { return .None } }
+    if text.is_empty() { .None } else { .Some(text) }
+}

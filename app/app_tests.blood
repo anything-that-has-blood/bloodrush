@@ -19,7 +19,7 @@ test "a server can't drive the terminal through a message" {
 }
 
 test "the animation waits, and says how long" {
-    let s = State { what: .Request, since: 0, received: 0, drawn: false, warned: false, server: "a.test:80" }
+    let s = State { what: .Request, since: 0, received: 0, drawn: false, warned: false, task: "Waiting for a.test:80" }
     assert line_of(s, 499_999_999, true) == ""
     assert line_of(s, 3_200_000_000, true) == "Waiting for a.test:80, 3 s"
     assert line_of(s, 60_000_000_000, false) == ""
@@ -36,4 +36,53 @@ test "the animation waits, and says how long" {
 test "every error on the network says what happened" {
     assert explain(.TooManyRedirects { max: 3 }) == "more than 3 redirects; allow more with --max-redirects"
     assert explain(.Dns { host: "a\u{1b}b" }).contains("a?b")
+}
+
+test "a token is one word" {
+    assert token_in(" abc.def-_~+/=\n") == .Some("abc.def-_~+/=")
+    assert token_in("") == Option<str>.None
+    assert token_in("\n") == Option<str>.None
+    assert token_in("Logging in\nabc\n") == Option<str>.None
+    assert token_in("caf\u{e9}") == Option<str>.None
+    assert token_in([0xff]) == Option<str>.None
+}
+
+test "a secret loses one line break and nothing else" {
+    assert secret_in(" a b \n") == .Some(" a b ")
+    assert secret_in("a\r\n") == .Some("a")
+    assert secret_in("a\n\n") == .Some("a\n")
+    assert secret_in("\n") == Option<str>.None
+    assert secret_in("") == Option<str>.None
+}
+
+test "no message shows a secret, also when one is a part of another" {
+    assert redact("invalid value 'abcdef' and abc", ["abc", "abcdef", ""]) == "invalid value '***' and ***"
+    assert redact("nothing", ["abc"]) == "nothing"
+}
+
+test "columns line up" {
+    assert table([("login", "POST /login"), ("me", "GET /me"), ("x", "")]) == "login  POST /login\nme     GET /me\nx\n"
+}
+
+priv fn listed(name: str, kind: rush.project.Kind, has_expect: bool) -> rush.project.Listed { rush.project.Listed { name: name.clone(), kind, send: "", has_expect } }
+
+test "load tests run only when they are asked for" {
+    let all = [listed("login", .Request, false), listed("create", .Request, true), listed("busy", .Load, true)]
+    assert choose(all, [], false)? == ["create"].to_vec()
+    assert choose(all, [], true)? == ["create", "busy"].to_vec()
+    assert choose(all, ["busy"], false)? == ["busy"].to_vec()
+    let refused = try choose(all, ["login"], false)
+    assert refused is .Err(f) && failure_text(f) == "login expects nothing; add [request.login.expect]"
+}
+
+test "a line for each test, with the reasons below" {
+    assert report_line("create", 8, Outcome { line: "201  12 ms" }, false) == "ok    create    201  12 ms\n"
+    assert report_line("get", 3, Outcome { line: "500  3 ms", wrong: ["status 500", "a\x1bb\nc"] }, false) == "FAIL  get  500  3 ms\n      status 500\n      a?b\n      c\n"
+    assert report_line("get", 3, Outcome { wrong: ["x"] }, true) == "\x1b[31mFAIL\x1b[0m  get\n      x\n"
+}
+
+test "times" {
+    assert time_text(440_000) == "0.4 ms"
+    assert time_text(12_400_000) == "12 ms"
+    assert time_text(1_250_000_000) == "1.25 s"
 }

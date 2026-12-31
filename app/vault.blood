@@ -1,0 +1,57 @@
+/// `bloodrush vault`: the secrets of a project.
+namespace bloodrush
+
+/// Far more than any key or certificate.
+priv const MAX_SECRET: u64 = 1 << 20
+
+fn vault_set(name: str, env: Option<str>) -> u8 needs { std.sys.Host } fails { Failure } {
+    let scope = open_work(env, false)?.scope()
+    let typed = std.sys.Stdio.is_tty(0)
+    let bytes = if typed {
+        std.sys.Tty.prompt_no_echo("Value of ${printable(place_of(name, scope.env))}: ", MAX_SECRET) catch {
+            // Ctrl-C.
+            std.sys.IoError { kind: .Other { .. }, .. } => { return 130 }
+            e => fail .Io(e)
+        }
+    } else {
+        std.sys.Stdio.read_all_bytes(MAX_SECRET) catch { e => fail .Io(e) }
+    }
+    let .Some(value) = secret_in(bytes) else { fail refuse("the value of $name is empty or no text; nothing was saved") }
+    rush.vault.set(scope, name, value) catch { e => fail .Vault(e) }
+    if typed { std.sys.Stdio.eprintln("Saved ${printable(place_of(name, scope.env))}.") }
+    0
+}
+
+/// Without the one line break that `echo` and most files have at the end.
+fn secret_in(bytes: [u8]) -> Option<str> {
+    let text = std.bytes.to_str(bytes) ?? ""
+    let end = if text.ends_with("\r\n") { 2u64 } else if text.ends_with("\n") { 1u64 } else { 0u64 }
+    if text.len() == end { .None } else { .Some(text[0..text.len() - end].clone()) }
+}
+
+priv fn place_of(name: str, env: Option<str>) -> str { if env is .Some(e) { "$name for the environment $e" } else { name.clone() } }
+
+fn vault_get(name: str, env: Option<str>) -> u8 needs { std.sys.Host } fails { Failure } {
+    let scope = open_work(env, false)?.scope()
+    let found = rush.vault.get(scope, name) catch { e => fail .Vault(e) }
+    let .Some(value) = found else { fail no_secret(name, scope.env) }
+    print("$value\n")?
+    0
+}
+
+fn vault_remove(name: str, env: Option<str>) -> u8 needs { std.sys.Host } fails { Failure } {
+    let scope = open_work(env, false)?.scope()
+    let found = rush.vault.remove(scope, name) catch { e => fail .Vault(e) }
+    if !found { fail no_secret(name, scope.env) }
+    0
+}
+
+priv fn no_secret(name: str, env: Option<str>) -> Failure { refuse("there is no secret ${place_of(name, env)}; `bloodrush vault list` shows all") }
+
+fn vault_list() -> u8 needs { std.sys.Host } fails { Failure } {
+    let work = open_work(.None, false)?
+    let stored = rush.vault.list(work.project.dir) catch { e => fail .Vault(e) }
+    if stored.is_empty() { std.sys.Stdio.eprintln("No secrets yet. Add one with: bloodrush vault set NAME") }
+    print(table([(s.name.clone(), s.env.clone() ?? "") for s in stored]))?
+    0
+}

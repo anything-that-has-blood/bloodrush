@@ -1,0 +1,92 @@
+/// `bloodrush run`: a request or load test of `bloodrush.toml` becomes a command line.
+namespace bloodrush
+
+/// The project, and what was asked for all of its requests.
+struct Work {
+    project: rush.project.Project,
+    env: Option<str>,
+    refresh: bool,
+    /// The auths whose token was made during this run: neither `--refresh` nor a 401 asks for another.
+    fresh: Vec<str>,
+}
+
+/// `kept` is there if the server may refuse the token. `known` are the values that no message may show.
+struct Ready { words: Vec<str>, expect: rush.project.Expect, kept: Option<Kept>, known: Vec<str> }
+
+fn open_work(env: Option<str>, refresh: bool) -> Work needs { std.sys.Fs, std.sys.Env } fails { Failure } {
+    let here = std.sys.Fs.resolve(".") catch { e => fail .Io(e) }
+    let project = rush.project.open(here) catch { e => fail .Project(e) }
+    Work { project, env: if env.is_some() { env.clone() } else { std.sys.Env.var_non_empty("BLOODRUSH_ENV") }, refresh, fresh: [] }
+}
+
+fn Work.scope(w: Work) -> rush.vault.Scope { rush.vault.Scope { project: w.project.dir.clone(), env: w.env.clone() } }
+
+/// Puts in the secrets and the token.
+fn Work.ready(mut w: Work, name: str) -> Ready needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let scope = w.scope()
+    let secrets: Vec<(str, str)> = []
+    for secret in w.project.secrets(name, w.env) catch { e => fail .Project(e) } {
+        let value = rush.vault.get(scope, secret) catch { e => fail .Vault(e) }
+        if value is .Some(v) { secrets.push((secret.clone(), v.clone())) }
+    }
+    let known = [s.1.clone() for s in secrets]
+    let e = w.project.expand(name, w.env, secrets) catch { e => fail .Project(e) }
+    let words = e.args.clone()
+    let kept: Option<Kept> = .None
+    if e.token is .Some(source) {
+        if !w.refresh || w.fresh.contains(source.name) {
+            let found = rush.vault.token(scope, source.name) catch { e => fail .Vault(e) }
+            if found is .Some(value) { kept = .Some(Kept { scope: scope.clone(), source: source.clone(), value: value.clone() }) }
+        }
+        let value = if kept is .Some(k) { k.value.clone() } else {
+            let made = new_token(scope, source)?
+            w.fresh.push(source.name.clone())
+            made
+        }
+        if w.fresh.contains(source.name) { kept = .None }
+        words.push("--auth-type=bearer")
+        words.push("--auth=$value")
+        known.push(value)
+    }
+    Ready { words, expect: e.expect, kept, known }
+}
+
+fn run_saved(name: Option<str>, env: Option<str>, refresh: bool, rest: [str]) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+    let work = open_work(env, refresh)?
+    let .Some(wanted) = name else {
+        print(table([(l.name.clone(), printable(l.send)) for l in work.project.list()]))?
+        return 0
+    }
+    let ready = work.ready(wanted)?
+    for word in rest { ready.words.push(word.clone()) }
+    let plan = parse(ready.words, true) catch {
+        Failure.Usage(u) => { fail refuse(redact(rush.cli.describe(u), ready.known)) }
+        _ => ?
+    }
+    act(move plan, ready.kept)?
+}
+
+/// Two columns.
+fn table(rows: [(str, str)]) -> str {
+    let width = 0u64
+    for r in rows { width = std.num.max(width, r.0.len()) }
+    let out = ""
+    for r in rows {
+        out.push(r.0)
+        if !r.1.is_empty() {
+            for _ in r.0.len()..width + 2 { out.push(" ") }
+            out.push(r.1)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// `text` with every known value replaced, the longest first, since one can be a part of another.
+fn redact(text: str, known: [str]) -> str {
+    let values = known.to_vec()
+    values.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for v in values { if !v.is_empty() { out = out.replace(v, "***") } }
+    out
+}
