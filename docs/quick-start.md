@@ -25,7 +25,7 @@ Add fields after the URL. `=` makes a string and `:=` takes any JSON value. A re
 bloodrush :8080/users name=Ada age:=36
 ```
 
-The body of this request is `{"name": "Ada", "age": 36}`, and its `Content-Type` is `application/json`. [Request items](request-items) lists all separators.
+The body of this request is `{"name":"Ada","age":36}`, and its `Content-Type` is `application/json`. [Request items](request-items) lists all separators.
 
 ## Choose the method
 
