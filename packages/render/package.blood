@@ -1,4 +1,6 @@
+/// Turns requests, responses and bodies into terminal output. Pure: everything is appended to a buffer.
 Package {
     name: "rush.render"
+    caps: []
     deps: [Dep { name: "rush.core" }]
 }
