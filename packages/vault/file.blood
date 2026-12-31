@@ -14,9 +14,13 @@ priv struct Sealed { version: u64, nonce: str, data: str }
 
 priv struct Vault { key: Vec<u8>, entries: Vec<Entry> }
 
-/// The same directory as in `rush.store`.
+/// The same directory as in `rush.store`, but never a relative one.
 priv fn config_dir() -> str needs { std.sys.Env } fails { VaultError } {
-    if std.sys.Env.var_non_empty("BLOODRUSH_CONFIG_DIR") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("BLOODRUSH_CONFIG_DIR") is .Some(dir) {
+        // The program changes its folder after the start, so a relative path would name different places.
+        if !dir.starts_with("/") { fail .Io { path: dir.clone(), detail: "BLOODRUSH_CONFIG_DIR must be an absolute path to use the vault" } }
+        return dir.clone()
+    }
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(base) {
         // The XDG specification says to ignore a relative path.
         if base.starts_with("/") { return std.path.join(base, "bloodrush") }
@@ -46,7 +50,7 @@ priv fn open_vault(dir: str) -> Option<Vault> needs { std.sys.Env, std.sys.Fs, s
     let path = vault_path(dir)
     let .Some(bytes) = read_optional(path)? else { return .None }
     let .Some(key) = find_key(dir)? else {
-        fail .Key { detail: "$path exists, but its key is neither in ${key_path(dir)} nor in the keychain. Restore the key, or delete the vault and set the secrets again" }
+        fail .Key { detail: "$path exists, but its key is neither in ${key_path(dir)} nor in the keychain, which keeps it for this folder only. Restore the key, or delete the vault and set the secrets again" }
     }
     let entries = unseal(path, bytes, key)?
     .Some(Vault { key, entries })
