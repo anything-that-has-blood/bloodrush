@@ -134,12 +134,6 @@ pub fn receive(mut s: Session, url: rush.core.Url, head: rush.core.Head) needs {
     }
 }
 
-/// Takes the cookies out of the last response and saves the session.
-pub fn update(mut s: Session, url: rush.core.Url, head: rush.core.Head) needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
-    receive(mut s, url, head)
-    save(s)?
-}
-
 /// Replaces the file in one step. Only the user can read it, because it holds credentials.
 pub fn save(s: Session) needs { std.sys.Fs } fails { StoreError } {
     if !s.writable { return }

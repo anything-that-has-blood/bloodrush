@@ -181,14 +181,16 @@ test "sessions on disk" {
         let r = request(u, [header("X", "1")])
         let auth: rush.core.Auth = .None
         apply(mut s, mut r, mut auth)
-        update(mut s, u, answer(200, [header("Set-Cookie", "a=1")]))?
+        receive(mut s, u, answer(200, [header("Set-Cookie", "a=1")]))
+        save(s)?
         assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
         assert std.sys.Fs.stat("${dir.path()}/new")?.mode & 0o777 == 0o700
 
         // Read-only: the file exists now, so it doesn't change.
         let again = open_session(ask, u)?
         assert again.headers == [header("X", "1")] && again.cookies.len() == 1
-        update(mut again, u, answer(200, [header("Set-Cookie", "b=1")]))?
+        receive(mut again, u, answer(200, [header("Set-Cookie", "b=1")]))
+        save(again)?
         assert again.cookies.len() == 2
         assert open_session(ask, u)?.cookies.len() == 1
 
@@ -196,7 +198,8 @@ test "sessions on disk" {
         let link = "${dir.path()}/link.json"
         std.sys.Fs.symlink(path, link)?
         let linked = open_session(rush.core.Session { name: link.clone() }, u)?
-        update(mut linked, u, answer(200, [header("Set-Cookie", "c=1")]))?
+        receive(mut linked, u, answer(200, [header("Set-Cookie", "c=1")]))
+        save(linked)?
         assert std.sys.Fs.lstat(link)?.kind is .Symlink
         assert open_session(ask, u)?.cookies.len() == 2
         assert std.sys.Fs.list("${dir.path()}/new/deep")?.len() == 1
