@@ -100,7 +100,10 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
         have = rush.store.prepare(mut plan.request, target, plan.output.resume) catch { e => fail .Store(e) }
     }
 
+    // Without a copy of the body, which can be large.
+    let body = std.mem.take(mut plan.request.body)
     let request = plan.request.clone()
+    request.body = move body
     let e = answer(mut request, mut plan, mut session, mut token, mut printer, busy)?
     errdefer rush.client.Exchange.close(move e)
     let head = e.head().clone()
