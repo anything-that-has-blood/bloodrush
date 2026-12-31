@@ -1,5 +1,5 @@
 title: Installation
-lead: Bloodrush is a single executable for macOS on Apple silicon and Linux on x86-64 and arm64.
+lead: Bloodrush is a single static executable for Linux on x86-64 and arm64. There is also a build for macOS on Apple silicon.
 
 ## Install a release
 
