@@ -1,0 +1,134 @@
+/// The bytes of requests and responses, without a network.
+namespace rush.client
+
+priv fn w_request(headers: Vec<rush.core.Header>, body: str) -> rush.core.Request {
+    rush.core.Request {
+        method: "POST",
+        url: rush.core.Url { scheme: .Http, host: "example.com", port: 8080, target: "/a?b=c" },
+        headers: headers.clone(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn w_field(name: str, value: str) -> rush.core.Header { rush.core.Header { name: name.clone(), value: value.clone() } }
+
+priv fn w_encoded(r: rush.core.Request) -> str {
+    let out = std.bytes.Bytes.new()
+    encode_request(r, mut out)
+    t_text(out.view_of())
+}
+
+test "a request is encoded in the order of its headers" {
+    let r = w_request([w_field("Host", "h"), w_field("content-length", "2"), w_field("X", "")], "hi")
+    assert w_encoded(r) == "POST /a?b=c HTTP/1.1\r\nHost: h\r\ncontent-length: 2\r\nX: \r\n\r\nhi"
+}
+
+test "a missing Host and Content-Length are added" {
+    assert w_encoded(w_request([], "hi")) == "POST /a?b=c HTTP/1.1\r\nHost: example.com:8080\r\nContent-Length: 2\r\n\r\nhi"
+    let v6 = rush.core.Url { scheme: .Https, host: "::1", port: 443, target: "/" }
+    assert authority(v6) == "[::1]"
+}
+
+test "a chunked request is framed" {
+    let chunked: Vec<rush.core.Header> = [w_field("Host", "h"), w_field("Transfer-Encoding", "chunked")]
+    let head = "POST /a?b=c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert w_encoded(w_request(chunked, "0123456789abcdefg")) == "${head}11\r\n0123456789abcdefg\r\n0\r\n\r\n"
+    assert w_encoded(w_request(chunked, "")) == "${head}0\r\n\r\n"
+}
+
+test "a header cannot start another one" {
+    let r = w_request([w_field("Host", "h"), w_field("X", "a\r\nEvil: 1"), w_field("B\r\nad", "v"), w_field("\r\n", "v")], "")
+    r.url.target = "/ HTTP/1.1\r\nEvil: 2"
+    r.method = "GET /\r\n"
+    assert w_encoded(r) == "GET /%20HTTP/1.1%0D%0AEvil:%202 HTTP/1.1\r\nHost: h\r\nX: a  Evil: 1\r\nBad: v\r\n\r\n"
+    assert (try check_request(r)) is .Err(.Protocol { .. })
+    assert (try check_request(w_request([w_field("X", "a\nb")], ""))) is .Err(.Protocol { .. })
+    assert (try check_request(w_request([w_field("X y", "a")], ""))) is .Err(.Protocol { .. })
+    assert (try check_request(w_request([w_field("X", "gr\u{fc}n")], ""))) is .Ok(_)
+}
+
+priv fn w_head(text: str) -> str {
+    match try parse_head(text) {
+        .Ok(.Some((h, size))) => {
+            let fields = std.text.join(["${f.name}=${f.value}" for f in h.headers], "|")
+            "${h.status} ${h.reason} $size $fields"
+        }
+        .Ok(.None) => "more",
+        .Err(e) => "error"
+    }
+}
+
+test "response heads" {
+    assert w_head("HTTP/1.1 200 OK\r\nA: 1\r\nb:\t2 \r\n\r\nbody") == "200 OK 32 A=1|b=2"
+    assert w_head("HTTP/1.1 200\r\n\r\n") == "200  16 "
+    assert w_head("HTTP/1.0 404 Not Found\nA: 1\n\n") == "404 Not Found 29 A=1"
+    assert w_head("HTTP/1.1 200 OK\r\nA: 1\r\n  2\r\n\r\n") == "200 OK 30 A=1 2"
+    assert w_head("HTTP/1.1 200 OK\r\nA: 1\r\n") == "more"
+    assert w_head("") == "more"
+    assert w_head("HT") == "more"
+}
+
+test "malformed response heads are refused" {
+    for bad in ["<html>", "HTTP/2 200\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 099 x\r\n\r\n", "HTTP/1.1 2000 x\r\n\r\n", "HTTP/1.1 2x0 x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA : 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA\r\n\r\n", "HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", "HTTP/1.1 200 OK\r\nA: 1\r2\r\n\r\n"] {
+        assert w_head(bad) == "error"
+    }
+}
+
+test "a head has a largest size" {
+    assert w_head("HTTP/1.1 200 OK\r\nA: ${"x".repeat(MAX_HEAD)}") == "error"
+    assert w_head("HTTP/1.1 200 OK\r\n${"A: 1\r\n".repeat(1_001)}\r\n") == "error"
+}
+
+test "header text that is not UTF-8 is read as ISO-8859-1" {
+    let bytes = std.bytes.of_str("HTTP/1.1 200 OK\r\nA: gr")
+    bytes.push(0xfc)
+    bytes.push('n')
+    for b in b"\r\n\r\n" { bytes.push(b) }
+    let .Some((h, _)) = parse_head(bytes)? else { return }
+    assert h.headers[0].value == "gr\u{fc}n"
+}
+
+priv fn w_framing(fields: Vec<rush.core.Header>) -> str {
+    let head = rush.core.Head { version: .Http11, status: 200, reason: "", headers: fields.clone() }
+    match try framing(head, "GET") { .Ok(b) => "$b", .Err(_) => "error" }
+}
+
+test "the framing of a body" {
+    assert w_framing([]) == "Body.UntilClose"
+    assert w_framing([w_field("Content-Length", "7, 7"), w_field("content-length", "7")]) == "Body.Length { 0: 7 }"
+    assert w_framing([w_field("Content-Length", "0")]) == "Body.Done"
+    assert w_framing([w_field("Content-Length", "7"), w_field("Transfer-Encoding", "Chunked")]) == "Body.Chunked { 0: ChunkAt.Size }"
+    for bad in ["7, 8", "-1", "+1", "", "0x5", "99999999999999999999"] { assert w_framing([w_field("Content-Length", bad)]) == "error" }
+    for bad in ["gzip, chunked", "chunked, chunked", "x"] { assert w_framing([w_field("Transfer-Encoding", bad)]) == "error" }
+}
+
+priv fn w_chunks(text: str, step: u64) -> str {
+    let inbox = std.bytes.Bytes.new()
+    let into = std.bytes.Bytes.new()
+    let body: Body = .Chunked(.Size)
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len {
+        let next = std.num.min(bytes.len, at + step)
+        inbox.push_bytes(bytes[at..next])
+        at = next
+        if (try take_body(mut inbox, mut body, mut into)) is .Err(_) { return "error" }
+    }
+    "${t_text(into.view_of())} $body ${inbox.len()}"
+}
+
+test "chunks can be cut at every place" {
+    for step in 1..=40u64 {
+        assert w_chunks("5\r\nhello\r\n00A ;x=\"y\"\r\n0123456789\r\n0\r\nT: 1\r\n\r\n", step) == "hello0123456789 Body.Done 0"
+    }
+    assert w_chunks("0\r\n\r\nrest", 100) == " Body.Done 4"
+}
+
+test "malformed chunks are refused" {
+    for bad in ["\r\n", "x\r\n", "-1\r\n", "5\r\nhelloX\r\n", "ffffffffffffffffff\r\n", "5x\r\n", "1${"0".repeat(20_000)}"] {
+        assert w_chunks(bad, 100_000) == "error"
+    }
+    // As large as a size can be, which must not overflow.
+    assert w_chunks("ffffffffffffffff\r\nab", 100) == "ab Body.Chunked { 0: ChunkAt.Data { 0: 18446744073709551613 } } 0"
+}
