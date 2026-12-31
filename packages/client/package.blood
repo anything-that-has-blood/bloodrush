@@ -1,0 +1,4 @@
+Package {
+    name: "rush.client"
+    deps: [Dep { name: "rush.core" }]
+}

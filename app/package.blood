@@ -1,0 +1,13 @@
+Package {
+    name: "bloodrush"
+    version: "0.1.0"
+    entry: "bloodrush.main"
+    deps: [
+        Dep { name: "rush.core" }
+        Dep { name: "rush.cli" }
+        Dep { name: "rush.client" }
+        Dep { name: "rush.render" }
+        Dep { name: "rush.load" }
+        Dep { name: "rush.store" }
+    ]
+}

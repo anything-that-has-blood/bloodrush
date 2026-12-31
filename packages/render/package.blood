@@ -1,0 +1,4 @@
+Package {
+    name: "rush.render"
+    deps: [Dep { name: "rush.core" }]
+}

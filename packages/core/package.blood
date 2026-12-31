@@ -1,0 +1,5 @@
+/// Types shared by every part of Bloodrush. Pure.
+Package {
+    name: "rush.core"
+    caps: []
+}

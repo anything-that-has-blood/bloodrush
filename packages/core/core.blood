@@ -1,0 +1,105 @@
+/// The contract between the packages: `rush.cli` builds a `Plan`, `rush.client` and `rush.load` run it,
+/// `rush.render` prints what they return.
+namespace rush.core
+
+/// One header field, in the order and spelling it is sent.
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+@derive(Copy, Eq, Show)
+pub enum Scheme { Http, Https }
+
+/// Where a request goes. `target` is the path and query, already encoded; `host` has no brackets for IPv6.
+@derive(Eq, Show)
+pub struct Url { pub scheme: Scheme, pub host: str, pub port: u16, pub target: str }
+
+/// A request that is complete: `headers` already holds Host, Content-Type, Content-Length and authorization.
+pub struct Request { pub method: str, pub url: Url, pub headers: Vec<Header>, pub body: Vec<u8> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Version { Http11, Http2 }
+
+pub struct Head { pub version: Version, pub status: u16, pub reason: str, pub headers: Vec<Header> }
+
+/// Durations in nanoseconds; 0 is a phase that did not happen, such as TLS on plain HTTP.
+@derive(Copy, Eq, Show)
+pub struct Timing { pub dns: u64 = 0, pub connect: u64 = 0, pub tls: u64 = 0, pub first_byte: u64 = 0, pub total: u64 = 0 }
+
+/// `body` is as received, with transfer coding removed and content coding kept.
+pub struct Response { pub head: Head, pub body: Vec<u8>, pub timing: Timing }
+
+@derive(Eq, Show)
+pub enum Auth { None, Basic { user: str, password: str }, Digest { user: str, password: str }, Bearer { token: str } }
+
+/// Connection settings. Times are nanoseconds, 0 is no limit.
+pub struct Transport {
+    pub timeout: u64 = 0,
+    pub connect_timeout: u64 = 5_000_000_000,
+    pub verify: bool = true,
+    pub ca_file: Option<str> = .None,
+    pub proxy: Option<str> = .None,
+    pub unix_socket: Option<str> = .None,
+    pub http2: bool = false,
+}
+
+/// What is printed: the letters of `--print`, HBhbm.
+@derive(Copy, Eq, Show)
+pub struct Parts { pub request_head: bool = false, pub request_body: bool = false, pub head: bool = false, pub body: bool = false, pub meta: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Pretty { All, Colors, Format, None }
+
+pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0 }
+
+pub struct Session { pub name: str, pub read_only: bool = false }
+
+/// `bloodrush [METHOD] URL [ITEM...]`.
+pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Amount { Requests(u64), Duration(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Report { Text, Json, Csv, Quiet }
+
+/// `bloodrush load [OPTIONS] [METHOD] URL [ITEM...]`. `rate` is requests per second over all connections, 0 is no limit.
+pub struct Load { pub request: Request, pub auth: Auth, pub transport: Transport, pub amount: Amount, pub connections: u32 = 50, pub threads: u32 = 0, pub rate: u64 = 0, pub correct_latency: bool = false, pub keep_alive: bool = true, pub live: bool = true, pub report: Report, pub file: Option<str> = .None }
+
+pub enum Plan { Send(Send), Load(Load), Help(str), Version }
+
+/// Everything that can go wrong on the network. `exit_code` maps it to the status of the process.
+@derive(Eq, Show)
+pub enum NetError {
+    Dns { host: str },
+    Connect { address: str, detail: str },
+    Timeout { phase: str },
+    Tls { detail: str },
+    /// The server speaks TLS 1.2 or older only.
+    TlsVersion { host: str },
+    Protocol { detail: str },
+    Closed,
+    TooManyRedirects { max: u32 },
+}
+
+/// 2 is a timeout and 6 too many redirects, as in HTTPie; everything else is 1.
+pub fn exit_code(e: NetError) -> u8 {
+    match e {
+        .Timeout { .. } => 2,
+        .TooManyRedirects { .. } => 6,
+        .Dns { .. } | .Connect { .. } | .Tls { .. } | .TlsVersion { .. } | .Protocol { .. } | .Closed => 1,
+    }
+}
+
+/// Finds the first header called `name`, without regard to case.
+pub fn header(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+test "a header is found in any case" {
+    let hs = [Header { name: "Content-Type", value: "text/html" }]
+    assert header(hs, "content-type") == Option.Some("text/html")
+    assert header(hs, "accept") == Option<str>.None
+}
