@@ -1,0 +1,6 @@
+/// Secrets and tokens, encrypted on disk.
+Package {
+    name: "rush.vault"
+    caps: [.Clock, .Env, .Fs, .Process, .Random]
+    deps: []
+}

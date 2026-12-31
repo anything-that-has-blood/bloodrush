@@ -1,0 +1,16 @@
+namespace rush.render
+
+@derive(Eq, Show)
+pub enum SelectError {
+    /// The path itself is wrong.
+    Path { path: str, reason: str },
+    NotJson,
+    /// `at` is the part of the path that leads nowhere.
+    Missing { path: str, at: str },
+}
+
+/// The values that `path` leads to in a JSON text: `user.name`, `items[0].id`, `items[-1]`, `items[].id` for each one, and `.` for everything.
+/// `raw` gives strings without quotes; everything else is compact JSON.
+pub fn select(body: [u8], path: str, raw: bool) -> Vec<str> fails { SelectError } { fail .NotJson }
+
+pub fn select_message(e: SelectError) -> str { "$e" }

@@ -1,0 +1,39 @@
+/// Secrets and tokens, encrypted on disk. Each belongs to one project folder, so another project that uses the same
+/// name cannot read it.
+namespace rush.vault
+
+@derive(Eq, Show)
+pub enum VaultError {
+    NoHome,
+    Name { name: str },
+    Io { path: str, detail: str },
+    /// The file is damaged, or the key is not the one it was written with.
+    Locked { path: str },
+    /// The keychain refused or is not there.
+    Key { detail: str },
+}
+
+/// `project` is the resolved folder of `bloodrush.toml`.
+pub struct Scope { pub project: str, pub env: Option<str> }
+
+@derive(Eq, Show)
+pub struct Stored { pub name: str, pub env: Option<str> }
+
+pub fn set(scope: Scope, name: str, value: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {  }
+
+/// The variable `BLOODRUSH_SECRET_NAME` wins, then the value for `scope.env`, then the one without an environment.
+pub fn get(scope: Scope, name: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } { .None }
+
+/// False if there was none.
+pub fn remove(scope: Scope, name: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } { false }
+
+/// The secrets of the project in all environments, without values and without tokens.
+pub fn list(project: str) -> Vec<Stored> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } { [] }
+
+/// The kept token of `[auth.NAME]`, unless its time is over.
+pub fn token(scope: Scope, auth: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } { .None }
+
+/// `lifetime` is nanoseconds; without it the token is used until a server refuses it.
+pub fn keep_token(scope: Scope, auth: str, value: str, lifetime: Option<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {  }
+
+pub fn message(e: VaultError) -> str { "$e" }

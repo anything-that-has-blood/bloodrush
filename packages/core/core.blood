@@ -49,7 +49,7 @@ pub struct Parts { pub request_head: bool = false, pub request_body: bool = fals
 @derive(Copy, Eq, Show)
 pub enum Pretty { All, Colors, Format, None }
 
-pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0 }
+pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0, pub select: Option<str> = .None }
 
 /// `given` names the headers that the command line sets or leaves out: they win over those kept in the session.
 pub struct Session { pub name: str, pub read_only: bool = false, pub given: Vec<str> = [] }

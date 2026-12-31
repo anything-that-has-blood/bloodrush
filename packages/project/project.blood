@@ -1,0 +1,63 @@
+/// `bloodrush.toml`: saved requests, load tests, environments and what the tests expect.
+/// A saved request is a command line, so it means exactly what it means when it is typed.
+namespace rush.project
+
+@derive(Eq, Show)
+pub enum ProjectError {
+    /// No `bloodrush.toml` in `dir` or above it.
+    NotFound { dir: str },
+    Io { path: str, detail: str },
+    /// `line` counts from 1; 0 if it is not known.
+    Format { path: str, line: u64, detail: str },
+    /// `kind` is "request or load test", "environment" or "auth".
+    Unknown { kind: str, name: str, suggestion: Option<str> },
+    /// `{{name}}` without a value. `reason` says what to do.
+    Placeholder { name: str, reason: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Request, Load }
+
+@derive(Eq, Show)
+pub struct Listed { pub name: str, pub kind: Kind, pub send: str, pub has_expect: bool }
+
+/// `[auth.NAME]` with a `command`: its standard output, trimmed, is the token. `lifetime` is nanoseconds.
+@derive(Eq, Show)
+pub struct TokenCommand { pub name: str, pub command: str, pub lifetime: Option<u64> }
+
+/// Times are nanoseconds and upper limits. A header must contain its text, a value of the body must be equal: `body` is
+/// a path for `rush.render.select` and the JSON text of the value.
+pub struct Expect {
+    pub status: Option<u16> = .None, pub time: Option<u64> = .None, pub headers: Vec<(str, str)> = [], pub body: Vec<(str, str)> = [],
+    /// For load tests: the lowest share of successful requests in percent, the lowest rate, and percentiles in millionths.
+    pub success: Option<f64> = .None, pub rate: Option<f64> = .None, pub latency: Vec<(u64, u64)> = [],
+}
+
+/// What a name stands for, ready for `rush.cli.parse`. `args` starts with `load` for a load test and has fixed
+/// credentials as `--auth`; for `token` the caller adds them.
+pub struct Expanded { pub kind: Kind, pub args: Vec<str>, pub token: Option<TokenCommand>, pub expect: Expect }
+
+/// `dir` is the resolved folder of the file.
+pub struct Project { pub dir: str, pub path: str }
+
+/// The nearest `bloodrush.toml` in `start` or above it.
+pub fn open(start: str) -> Project needs { std.sys.Fs } fails { ProjectError } { fail .NotFound { dir: start.clone() } }
+
+/// Everything in the file, in its order.
+pub fn Project.list(p: Project) -> Vec<Listed> { [] }
+
+/// The names of the `{{secret.NAME}}` that `expand` will need, each once.
+pub fn Project.secrets(p: Project, name: str, env: Option<str>) -> Vec<str> fails { ProjectError } { [] }
+
+pub fn Project.expand(p: Project, name: str, env: Option<str>, secrets: [(str, str)]) -> Expanded needs { std.sys.Env } fails { ProjectError } {
+    
+    fail .Unknown { kind: "request or load test", name: name.clone(), suggestion: .None }
+}
+
+/// What differs from the expectation, one sentence each; empty if nothing does.
+pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Vec<str> { [] }
+
+/// `latency` gives the measured value of each percentile that `expect.latency` names, in the same order.
+pub fn check_load(expect: Expect, success: f64, rate: f64, latency: [u64]) -> Vec<str> { [] }
+
+pub fn message(e: ProjectError) -> str { "$e" }

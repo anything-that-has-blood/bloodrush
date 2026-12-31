@@ -1,0 +1,10 @@
+/// `bloodrush.toml`: saved requests, load tests, environments and what the tests expect.
+Package {
+    name: "rush.project"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "rush.render", caps: [] }
+        Dep { name: "rush.core", caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

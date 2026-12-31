@@ -1,0 +1,18 @@
+namespace rush.cli
+
+/// The commands that need `bloodrush.toml`. `env` is `--env`; the caller falls back to `BLOODRUSH_ENV`.
+@derive(Eq, Show)
+pub enum ProjectCommand {
+    /// `rest` is added to the saved command line. Without a name: list what there is.
+    Run { name: Option<str>, env: Option<str>, refresh: bool, rest: Vec<str> },
+    /// Without names: every request that has expectations, and with `load` the load tests too.
+    Test { names: Vec<str>, env: Option<str>, load: bool, refresh: bool },
+    VaultSet { name: str, env: Option<str> },
+    VaultGet { name: str, env: Option<str> },
+    VaultRemove { name: str, env: Option<str> },
+    VaultList,
+    Help(str),
+}
+
+/// `.None` if the first word is not `run`, `test` or `vault`.
+pub fn project_command(args: [str]) -> Option<ProjectCommand> fails { Usage } { .None }
