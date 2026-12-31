@@ -6,7 +6,7 @@ priv fn read(args: Vec<str>) -> str {
 }
 
 priv fn is_run(args: Vec<str>, name: Option<str>, env: Option<str>, refresh: bool, rest: Vec<str>) -> bool fails { Usage } {
-    project_command(args)? == .Some(.Run { name: name.clone(), env: env.clone(), vars: [], refresh, rest: rest.clone() })
+    project_command(args)? == .Some(.Run { json: false, name: name.clone(), env: env.clone(), vars: [], refresh, rest: rest.clone() })
 }
 
 test "other first words are no project command" {
@@ -38,9 +38,9 @@ test "what is wrong with run" {
 }
 
 test "test takes names and options in any order" {
-    assert project_command(["test"])? == .Some(.Test { names: [], env: .None, vars: [], load: false, refresh: false })
-    assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { names: ["a", "b"], env: .Some("x"), vars: [], load: true, refresh: true })
-    assert project_command(["test", "--", "--load"])? == .Some(.Test { names: ["--load"], env: .None, vars: [], load: false, refresh: false })
+    assert project_command(["test"])? == .Some(.Test { json: false, names: [], env: .None, vars: [], load: false, refresh: false })
+    assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { json: false, names: ["a", "b"], env: .Some("x"), vars: [], load: true, refresh: true })
+    assert project_command(["test", "--", "--load"])? == .Some(.Test { json: false, names: ["--load"], env: .None, vars: [], load: false, refresh: false })
     assert read(["test", "--laod"]) == "unknown option --laod; did you mean --load?"
     assert read(["test", "-x9"]).starts_with("-x9 is an option of a request")
     assert read(["test", "-v", "a"]).contains("bloodrush run NAME")
@@ -50,8 +50,8 @@ test "test takes names and options in any order" {
 
 test "--var gives a variable, also after the name, and the last one counts" {
     assert project_command(["run", "--var", "id=", "x", "id=99", "--var=to=a=b", "--var", "id=2"])?
-        == .Some(.Run { name: .Some("x"), env: .None, vars: [("to", "a=b"), ("id", "2")], refresh: false, rest: ["id=99"] })
-    assert project_command(["test", "--var", "id=1", "a"])? == .Some(.Test { names: ["a"], env: .None, vars: [("id", "1")], load: false, refresh: false })
+        == .Some(.Run { json: false, name: .Some("x"), env: .None, vars: [("to", "a=b"), ("id", "2")], refresh: false, rest: ["id=99"] })
+    assert project_command(["test", "--var", "id=1", "a"])? == .Some(.Test { json: false, names: ["a"], env: .None, vars: [("id", "1")], load: false, refresh: false })
     for word in ["id", "=1"] { assert read(["run", "x", "--var", word.clone()]) == "invalid value '$word' for --var; expected NAME=VALUE" }
     assert read(["test", "--var"]) == "--var needs a value"
 }
@@ -84,6 +84,7 @@ test "help is a command too" {
     assert project_command(["help", "load"])? == .Some(.Help(help_load()))
     assert project_command(["help", "vault"])? == .Some(.Help(help_vault()))
     assert project_command(["help", "curl"])? == .Some(.Help(help_curl()))
+    assert project_command(["help", "agents"])? == .Some(.Help(help_agents()))
     assert read(["help", "a=b"]) == "none"
     assert read(["help/x"]) == "none"
 }
@@ -99,4 +100,12 @@ test "each project command has its help" {
     for text in [help_run(), help_test(), help_vault()] {
         for line in text.lines() { assert line.len() <= 84 }
     }
+}
+
+test "--output-format of run and test" {
+    assert project_command(["run", "--output-format", "json"])? == .Some(.Run { json: true, name: .None, env: .None, vars: [], refresh: false, rest: [] })
+    assert project_command(["run", "a", "--output-format", "json"])? == .Some(.Run { json: false, name: .Some("a"), env: .None, vars: [], refresh: false, rest: ["--output-format", "json"] })
+    assert project_command(["test", "a", "--output-format=json"])? == .Some(.Test { json: true, names: ["a"], env: .None, vars: [], load: false, refresh: false })
+    assert read(["run", "--output-format", "json", "a"]).contains("must follow the name")
+    assert read(["test", "--output-format", "csv"]).contains("text or json")
 }

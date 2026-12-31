@@ -58,11 +58,12 @@ priv fn Work.token(mut w: Work, source: rush.project.TokenCommand) -> Token need
     token
 }
 
-fn run_saved(name: Option<str>, env: Option<str>, vars: [(str, str)], refresh: bool, rest: [str]) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn run_saved(json: bool, name: Option<str>, env: Option<str>, vars: [(str, str)], refresh: bool, rest: [str]) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let work = open_work(env, refresh)?
     let names: Vec<str> = if name is .Some(n) { [n.clone()] } else { [] }
     work.project.give(vars, names) catch { e => fail .Project(e) }
     let .Some(wanted) = name else {
+        if json { print(list_json(work.project.list()))?; return 0 }
         print(table([(l.name.clone(), printable(if l.kind == .Load { "load ${l.send}" } else { l.send.clone() })) for l in work.project.list()]))?
         return 0
     }
@@ -75,6 +76,16 @@ fn run_saved(name: Option<str>, env: Option<str>, vars: [(str, str)], refresh: b
     }
     act(move plan, ready.token)?
 }
+
+/// `send` is as in the file, so placeholders are not replaced.
+fn list_json(all: [rush.project.Listed]) -> str {
+    let rows = ["  {\"name\": ${quoted(l.name)}, \"kind\": \"${kind_name(l.kind)}\", \"send\": ${quoted(l.send)}, \"test\": ${l.is_test}}" for l in all]
+    if rows.is_empty() { "[]\n" } else { "[\n${std.text.join(rows, ",\n")}\n]\n" }
+}
+
+fn kind_name(kind: rush.project.Kind) -> str { if kind == .Load { "load" } else { "request" } }
+
+fn quoted(text: str) -> str { std.json.encode<str>(text) }
 
 /// Two columns.
 fn table(rows: [(str, str)]) -> str {

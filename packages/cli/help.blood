@@ -14,6 +14,7 @@ Usage:
   bloodrush vault set|get|remove|list  keep secrets for them
   bloodrush curl ...                   turn a command of curl into one of Bloodrush
   load, run, test, vault and curl have a --help of their own.
+  bloodrush help agents                explain it all to a coding agent
 
 METHOD is GET, or POST when there is data. Any other works too, such as PURGE;
 one with a hyphen must be in upper case, such as M-SEARCH.
@@ -166,6 +167,7 @@ Options:
       --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
       --var NAME=VALUE        use this value for {{NAME}}; repeatable
       --refresh               run the command of [auth] again for a new token
+      --output-format json    without NAME: list them as JSON
       --help                  show this text
   All others are those of bloodrush --help, or of bloodrush load --help for a
   load test. -- ends the options.
@@ -195,6 +197,7 @@ Options:
       --var NAME=VALUE        use this value for {{NAME}}; repeatable
       --load                  run the load tests too; one that is named always runs
       --refresh               run the commands of [auth] again for new tokens
+      --output-format FORMAT  text (default) or json
   -h, --help                  show this text
 
 Examples:

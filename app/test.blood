@@ -1,10 +1,10 @@
 /// `bloodrush test`: runs what has expectations, and says what is different.
 namespace bloodrush
 
-/// `line` is the status or the rate, and the time.
-priv struct Outcome { line: str = "", wrong: Vec<str> = [], interrupted: bool = false }
+/// `status` is of a request and `rate` of a load test. Without a response there are neither, and no `time`.
+struct Outcome { status: Option<u16> = .None, rate: Option<f64> = .None, time: Option<u64> = .None, wrong: Vec<str> = [], interrupted: bool = false }
 
-fn test_saved(names: [str], env: Option<str>, vars: [(str, str)], with_load: bool, refresh: bool) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn test_saved(json: bool, names: [str], env: Option<str>, vars: [(str, str)], with_load: bool, refresh: bool) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let work = open_work(env, refresh)?
     let chosen = choose(work.project.list(), names, with_load)?
     // A wrong name is a mistake of the command line and no failed test.
@@ -17,6 +17,7 @@ fn test_saved(names: [str], env: Option<str>, vars: [(str, str)], with_load: boo
     for name in chosen { width = std.num.max(width, name.len()) }
     let color = std.sys.Stdio.is_tty(1) && !is_no_color()
     let failed = 0u64
+    let rows: Vec<str> = []
     for name in chosen {
         let known: Vec<str> = []
         let outcome = try_test(mut work, name, mut known) catch { f => Outcome { wrong: [failure_text(f)] } }
@@ -26,9 +27,15 @@ fn test_saved(names: [str], env: Option<str>, vars: [(str, str)], with_load: boo
             work.project.capture_nothing(name) catch { e => fail .Project(e) }
         }
         outcome.wrong = [rush.project.redact(reason, known) for reason in outcome.wrong]
-        print(report_line(name, width, outcome, color))?
+        if json {
+            let is_load = work.project.list().any({ l => l.name == name && l.kind == .Load })
+            rows.push(report_json(name, is_load, outcome))
+        } else {
+            print(report_line(name, width, outcome, color))?
+        }
     }
-    print("\n${chosen.len() - failed} passed, $failed failed\n")?
+    let passed = chosen.len() - failed
+    print(if json { "{\n  \"passed\": $passed,\n  \"failed\": $failed,\n  \"tests\": [\n    ${std.text.join(rows, ",\n    ")}\n  ]\n}\n" } else { "\n$passed passed, $failed failed\n" })?
     if failed == 0 { 0 } else { 1 }
 }
 
@@ -43,14 +50,29 @@ fn choose(listed: [rush.project.Listed], names: [str], with_load: bool) -> Vec<s
     names.to_vec()
 }
 
+fn report_json(name: str, is_load: bool, o: Outcome) -> str {
+    let time = if o.time is .Some(ns) { std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 6) } else { "null" }
+    let result = if is_load { "\"requestsPerSec\": ${if o.rate is .Some(r) { std.text.fmt_f64_fixed(r, 6) } else { "null" }}" }
+        else { "\"status\": ${if o.status is .Some(s) { "$s" } else { "null" }}" }
+    let problems = std.text.join([quoted(reason) for reason in o.wrong], ", ")
+    "{\"name\": ${quoted(name)}, \"kind\": \"${if is_load { "load" } else { "request" }}\", \"passed\": ${o.wrong.is_empty()}, $result, \"seconds\": $time, \"problems\": [$problems]}"
+}
+
+/// The status or the rate, and the time.
+fn Outcome.line(o: Outcome) -> str {
+    let time = if o.time is .Some(ns) { time_text(ns) } else { return "" }
+    if o.rate is .Some(r) { "${std.text.fmt_f64_fixed(r, 0)} requests/s  $time" } else if o.status is .Some(s) { "$s  $time" } else { time }
+}
+
 fn report_line(name: str, width: u64, o: Outcome, color: bool) -> str {
     let word = if o.wrong.is_empty() { "ok" } else { "FAIL" }
     let out = if color { "\x1b[${if o.wrong.is_empty() { "32" } else { "31" }}m$word\x1b[0m" } else { word.clone() }
     for _ in word.len()..6 { out.push(" ") }
     out.push(name)
-    if !o.line.is_empty() {
+    let line = o.line()
+    if !line.is_empty() {
         for _ in name.len()..width + 2 { out.push(" ") }
-        out.push(o.line)
+        out.push(line)
     }
     out.push("\n")
     for reason in o.wrong { for line in reason.split("\n") { out.push("      ${printable(line)}\n") } }
@@ -118,7 +140,7 @@ priv fn attempt(mut work: Work, name: str, ready: Ready, until: u64, busy: Busy,
             }
             let wrong = rush.project.check(ready.expect, got.head, got.body, got.timing.total, known)
             if wrong.is_empty() { wrong = work.project.capture(name, got.body) catch { e => fail .Project(e) } }
-            Outcome { line: "${got.head.status}  ${time_text(got.timing.total)}", wrong }
+            Outcome { status: .Some(got.head.status), time: .Some(got.timing.total), wrong }
         }
         .Load(l) => {
             busy.on(.Request)
@@ -130,7 +152,8 @@ priv fn attempt(mut work: Work, name: str, ready: Ready, until: u64, busy: Busy,
             let wrong = rush.project.check_load(ready.expect, success, stats.rate(), [stats.latency.percentile(p.0) for p in ready.expect.latency])
             if !wrong.is_empty() { wrong.append_move(unsuccessful(stats, ready.token is .Some(t) && t.renewable)) }
             Outcome {
-                line: "${std.text.fmt_f64_fixed(stats.rate(), 0)} requests/s  ${time_text(stats.elapsed)}",
+                rate: .Some(stats.rate()),
+                time: .Some(stats.elapsed),
                 wrong,
                 interrupted: stats.interrupted,
             }

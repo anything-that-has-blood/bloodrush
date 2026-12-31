@@ -35,6 +35,8 @@ curl -fsSL https://github.com/anything-that-has-blood/bloodrush/releases/latest/
 
 **[Quick start](https://anything-that-has-blood.github.io/bloodrush/quick-start)** · [Saved requests](https://anything-that-has-blood.github.io/bloodrush/saved-requests) · [Options](https://anything-that-has-blood.github.io/bloodrush/options) · [Coming from HTTPie](https://anything-that-has-blood.github.io/bloodrush/from-httpie) · [Coming from oha](https://anything-that-has-blood.github.io/bloodrush/from-oha)
 
+Coding agents: `bloodrush help agents` prints a guide for the installed version, and [llms.txt](https://anything-that-has-blood.github.io/bloodrush/llms.txt) lists all pages.
+
 The pages are in [`docs/`](docs), and [`site/`](site) builds the website from them:
 
 ```sh

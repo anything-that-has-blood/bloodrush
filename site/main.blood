@@ -5,6 +5,8 @@
 namespace rush.site
 
 priv const REPO: str = "https://github.com/anything-that-has-blood/bloodrush"
+/// Where the pages are, for `llms.txt`.
+priv const HOME: str = "https://anything-that-has-blood.github.io/bloodrush"
 priv const DIST: str = "site/dist"
 priv const THEME: str = "site/theme"
 
@@ -17,7 +19,7 @@ priv fn groups() -> Vec<Group> {
         Group { name: "Requests", pages: ["request-data", "methods", "json", "graphql", "forms", "headers", "authentication", "output", "offline", "curl", "redirects", "downloads", "sessions", "https", "proxies", "configuration", "scripting"] }
         Group { name: "Load testing", pages: ["first-load-test", "rate", "latency", "report", "report-formats", "load-limits"] }
         Group { name: "Projects", pages: ["saved-requests", "environments", "secrets", "tokens", "tests", "captures"] }
-        Group { name: "Reference", pages: ["options", "load-options", "project-file", "from-httpie", "from-oha"] }
+        Group { name: "Reference", pages: ["options", "load-options", "project-file", "agents", "from-httpie", "from-oha"] }
     ]
 }
 
@@ -27,6 +29,10 @@ priv const MOVED: [(str, str); 1] = [("request-items", "request-data")]
 priv struct Source { slug: str, title: str, lead: str, text: str }
 
 priv fn load(slug: str) -> Source needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    // The program prints the same text, so that it is always right for the version at hand.
+    if slug == "agents" {
+        return Source { slug: slug.clone(), title: "Coding agents", lead: "What an agent has to know to use Bloodrush. `bloodrush help agents` prints this page for the installed version.", text: rush.cli.guide_agents() }
+    }
     let file = std.sys.Fs.read_text("docs/$slug.md")?
     let parts = std.text.split_once(file, "\n\n") ?? fail Problem { why: "$slug.md is only a head" }
     let title = ""
@@ -145,6 +151,16 @@ priv fn search_entries(source: Source) -> Vec<str> {
     out
 }
 
+/// The pages for agents, as https://llmstxt.org describes it. Each page is there as Markdown too.
+priv fn llms(sources: Vec<Source>) -> str {
+    let out = "# Bloodrush\n\n> HTTP client and load generator for the terminal, with saved requests, tests and an encrypted vault.\n\nStart with [Coding agents]($HOME/agents.md). `bloodrush help agents` prints it for the installed version.\n"
+    for group in groups() {
+        out.push("\n## ${group.name}\n\n")
+        for source in sources { if group.pages.contains(source.slug) { out.push("- [${source.title}]($HOME/${source.slug}.md): ${source.lead}\n") } }
+    }
+    out
+}
+
 /// Links to pages or sections that do not exist.
 priv fn problems(book: Book, anchors: Map<str, Vec<str>>) -> Vec<str> {
     let out: Vec<str> = []
@@ -194,11 +210,15 @@ priv fn build(prefix: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.
             known.push(anchor.clone())
         }
         anchors.insert(source.slug.clone(), known)
-        if i < sources.len() { search.append_move(search_entries(source)) }
+        if i < sources.len() {
+            search.append_move(search_entries(source))
+            write("${source.slug}.md", "# ${source.title}\n\n${source.lead}\n\n${source.text}")?
+        }
     }
     anchors.insert("index", [])
     write("index.html", at_prefix(home(mut book)?, prefix))?
     for (old, new) in MOVED { write("$old.html", "<!doctype html>\n<title>This page has moved</title>\n<meta http-equiv=\"refresh\" content=\"0; url=$prefix/$new\">\n<a href=\"$prefix/$new\">This page has moved</a>\n")? }
+    write("llms.txt", llms(sources))?
     write("search.json", "[${std.text.join(search, ",")}]")?
     for name in ["style.css", "home.css", "home.js", "site.js", "icon.svg", "fonts/figtree.woff2", "fonts/plex-mono.woff2", "fonts/plex-mono-600.woff2", "fonts/figtree-OFL.txt", "fonts/plex-mono-OFL.txt"] { put(name, std.sys.Fs.read("$THEME/$name")?)? }
 
