@@ -21,6 +21,12 @@ document.addEventListener("DOMContentLoaded", () => {
   // The menu is a native popover. Close it when the window grows into the sidebar layout.
   matchMedia("(max-width: 52rem)").addEventListener("change", () => $("nav").hidePopover?.())
 
+  // The navigation is longer than the window. Show the entry of this page.
+  const here = $("nav").querySelector("[aria-current]")
+  const reveal = () => { if (here) $("nav").scrollTop = here.offsetTop - $("nav").clientHeight / 2 }
+  $("nav").addEventListener("toggle", reveal)
+  reveal()
+
   // Mark the section being read in "On this page".
   const toc = [...document.querySelectorAll(".toc a")]
   const heads = toc.map((a) => document.getElementById(a.hash.slice(1)))
