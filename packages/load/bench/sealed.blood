@@ -38,7 +38,7 @@ fn refuse_old(p: Peer) -> Next needs { std.sys.Net } {
     .Close
 }
 
-fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Next needs { std.sys.Net } {
+fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Next needs { std.sys.Clock, std.sys.Net } {
     let n = match p.fd {
         .Some(fd) => std.sys.Net.recv_upto(fd, mut p.rx, 65536) catch { e => return if e.kind is .WouldBlock { Next.Keep } else { Next.Close } },
         .None => return .Keep,
@@ -78,6 +78,18 @@ fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.
             "/close" => { seal(mut session, replies.close.view_of(), mut tx); next = .Close },
             "/until-close" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close },
             "/cut" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close; notify = false },
+            // Asks for new keys twice after the response and closes with the first answer unread, which resets the connection.
+            "/rekey" => {
+                seal(mut session, replies.ok.view_of(), mut tx)
+                for _i in 0..2 {
+                    let _ = send_all(p, tx)
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    tx.clear()
+                    let _ = session.update_keys(.Requested, mut tx)
+                }
+                next = .Close
+                notify = false
+            },
             _ => seal(mut session, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), mut tx),
         }
     }

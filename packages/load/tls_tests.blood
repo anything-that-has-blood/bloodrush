@@ -78,3 +78,12 @@ test "https: requests allocate nothing once the connections are up" {
         assert many.0 < few.0 + 200
     }
 }
+
+test "a connection that breaks between two requests is no failed request" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(10, 2, 1)
+        l.rate = 20
+        let s = (sealed(.Tls, "/rekey", l)?)?
+        assert s.completed == 10 && s.failed() == 0
+    }
+}
