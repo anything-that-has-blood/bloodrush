@@ -75,11 +75,11 @@ priv fn complete(mut plan: rush.core.Send) -> rush.store.Session needs { std.sys
     session
 }
 
-/// Runs the plan and gives the exit status. `kept` is the token in it that may have to be made again.
-fn send(mut plan: rush.core.Send, mut kept: Option<Kept>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+/// Runs the plan and gives the exit status. `token` is the one in it, if a command made it.
+fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     if plan.output.select is .Some(path) {
         // Before anything is sent: a wrong path is no reason to create a user twice.
-        if (try rush.render.select("{}", path, true)) is .Err(e) && e is .Path { .. } { fail refuse(rush.render.select_message(e)) }
+        if (try rush.render.select("null", path, true)) is .Err(e) && e is .Path { .. } { fail refuse(rush.render.select_message(e)) }
         plan.output.parts = rush.core.Parts {}
     }
     let start = plan.request.url.clone()
@@ -101,7 +101,7 @@ fn send(mut plan: rush.core.Send, mut kept: Option<Kept>) -> u8 needs { std.sys.
     }
 
     let request = plan.request.clone()
-    let e = answer(mut request, mut plan, mut session, mut kept, mut printer, busy)?
+    let e = answer(mut request, mut plan, mut session, mut token, mut printer, busy)?
     errdefer rush.client.Exchange.close(move e)
     let head = e.head().clone()
     if plan.follow && head.status >= 300 && head.status < 400 && request.url.scheme is .Https {
@@ -130,12 +130,12 @@ fn send(mut plan: rush.core.Send, mut kept: Option<Kept>) -> u8 needs { std.sys.
 }
 
 /// The response to the plan, for `bloodrush test`. Nothing is printed or saved, and the body is decoded.
-fn fetch(mut plan: rush.core.Send, mut kept: Option<Kept>, busy: Busy) -> rush.core.Response needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn fetch(mut plan: rush.core.Send, mut token: Option<Token>, busy: Busy) -> rush.core.Response needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     let session = complete(mut plan)?
     let nowhere = Printer { place: .Nowhere, style: rush.render.Style.new(.None, false, true), apart: false }
     defer Printer.close(move nowhere)
     let request = plan.request.clone()
-    let e = answer(mut request, mut plan, mut session, mut kept, mut nowhere, busy)?
+    let e = answer(mut request, mut plan, mut session, mut token, mut nowhere, busy)?
     errdefer rush.client.Exchange.close(move e)
     let body = read_body(mut e, busy)?
     let timing = e.timing()
@@ -144,14 +144,14 @@ fn fetch(mut plan: rush.core.Send, mut kept: Option<Kept>, busy: Busy) -> rush.c
 
 /// Sends `request`, and what redirects, a Digest challenge or a refused token make of it, until the last response.
 /// The caller closes that one.
-priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut session: rush.store.Session, mut kept: Option<Kept>, mut printer: Printer, busy: Busy) -> rush.client.Exchange
+priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut session: rush.store.Session, mut token: Option<Token>, mut printer: Printer, busy: Busy) -> rush.client.Exchange
     needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure }
 {
     let hops = 0u32
     let answered = false
     loop {
-        // With a kept token this waits for the answer, because a refused token is not worth a word.
-        let early = kept.is_none()
+        // With a token out of the vault this waits for the answer, because a refused token is not worth a word.
+        let early = !(token is .Some(t) && t.renewable)
         if plan.show_all && early { print_request(mut printer, request, plan)? }
         busy.on(.Request)
         let opened = try rush.client.Exchange.open(request, plan.transport)
@@ -161,7 +161,7 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
         let head = e.head().clone()
         rush.store.receive(mut session, request.url, head)
 
-        if renewed(request, head, mut plan, mut kept)? is .Some(again) {
+        if renewed(request, head, mut plan, mut token)? is .Some(again) {
             e.close()
             request = again.clone()
             continue
@@ -175,16 +175,17 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
     }
 }
 
-/// The same request with a new token, if the server refused the kept one. That happens once. A request that left the
-/// origin, or got other credentials on the command line, does not have the token.
-priv fn renewed(request: rush.core.Request, head: rush.core.Head, mut plan: rush.core.Send, mut kept: Option<Kept>) -> Option<rush.core.Request> needs { std.sys.Host, std.sys.Threads } fails { Failure } {
-    let .Some(k) = kept else { return .None }
-    if head.status != 401 || rush.core.header(request.headers, "authorization") != .Some("Bearer ${k.value}") { return .None }
-    let token = new_token(k.scope, k.source)?
-    kept = .None
+/// The same request with a new token, if the server refused the one out of the vault. That happens once. A request that
+/// left the origin, or got other credentials on the command line, does not have the token.
+priv fn renewed(request: rush.core.Request, head: rush.core.Head, mut plan: rush.core.Send, mut token: Option<Token>) -> Option<rush.core.Request> needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+    let .Some(t) = token else { return .None }
+    if !t.renewable || head.status != 401 || rush.core.header(request.headers, "authorization") != .Some("Bearer ${t.value}") { return .None }
+    let fresh = t.clone()
+    fresh.renew()?
     let again = request.clone()
-    for h in mut again.headers { if h.name.eq_ignore_ascii_case("authorization") { h.value = "Bearer $token" } }
-    plan.auth = .Bearer { token }
+    for h in mut again.headers { if h.name.eq_ignore_ascii_case("authorization") { h.value = "Bearer ${fresh.value}" } }
+    plan.auth = .Bearer { token: fresh.value.clone() }
+    token = .Some(fresh)
     .Some(again)
 }
 
