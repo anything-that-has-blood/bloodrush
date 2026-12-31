@@ -1,0 +1,220 @@
+namespace rush.render
+
+/// What may come next.
+@derive(Copy, Eq)
+priv enum Expect { Value, FirstItem, FirstKey, Key, Next, End }
+
+priv const INDENT: u64 = 4
+priv const SPACES: str = "                                                                "
+
+/// Deep nesting makes indentation much larger than the data, so a small body could fill the memory.
+/// Past this size the body is printed as it came.
+priv fn size_limit(len: u64) -> u64 { len.saturating_mul(64).saturating_add(1 << 20) }
+
+priv fn push_indent(mut out: std.bytes.Bytes, spaces: u64) {
+    out.push_byte('\n')
+    let left = spaces
+    while left > 0 {
+        let n = std.num.min(left, SPACES.len())
+        out.push_str(SPACES[0..n])
+        left -= n
+    }
+}
+
+/// A JSON body, also after a prefix that protects it from being run as a script, such as `)]}',`.
+priv fn push_json_body(text: [u8], declared: bool, style: Style, mut out: std.bytes.Bytes) -> bool {
+    if push_json(text, style, mut out) { return true }
+    if !declared { return false }
+    let window = std.num.min(text.len, 64)
+    let line = std.bytes.find_byte(text, 0, window, '\n')
+    let from = if line < window { line + 1 } else { std.bytes.find_byte2(text, 0, window, '{', '[') }
+    if from == 0 || from >= window { return false }
+    let start = out.len()
+    push_text(mut out, text[0..from], style.tty)
+    if push_json(text[from..text.len], style, mut out) { return true }
+    out.truncate(start)
+    false
+}
+
+/// Checks, formats and colours one JSON document in a single pass, without building a tree. Numbers and the order of
+/// keys stay exactly as they are; `\u00e9` becomes the character it stands for. Returns false and appends nothing if
+/// `text` isn't valid JSON.
+priv fn push_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    let ok = scan_json(text, style, mut out)
+    if !ok { out.truncate(start) }
+    ok
+}
+
+priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    let limit = size_limit(text.len)
+    let objects: Vec<bool> = []
+    let expect: Expect = .Value
+    let at: u64 = 0
+    while true {
+        let from = at
+        while at < text.len && is_json_space(text[at]) { at += 1 }
+        if !style.format { out.push_bytes(text[from..at]) }
+        if at >= text.len { return expect is .End }
+        if expect is .End { return false }
+        let b = text[at]
+        // Closing brackets.
+        if (b == '}' && expect is .FirstKey) || (b == ']' && expect is .FirstItem) {
+            let _ = objects.pop() catch { NotFound { .. } => false }
+            out.push_byte(b)
+            at += 1
+            expect = if objects.is_empty() { .End } else { .Next }
+            continue
+        }
+        if expect is .Next {
+            let in_object = objects[objects.len() - 1]
+            if b == ',' {
+                out.push_byte(',')
+                expect = if in_object { .Key } else { .Value }
+                if style.format { push_indent(mut out, objects.len() * INDENT) }
+            } else if b == (if in_object { '}' } else { ']' }) {
+                objects.truncate(objects.len() - 1)
+                if style.format { push_indent(mut out, objects.len() * INDENT) }
+                out.push_byte(b)
+                expect = if objects.is_empty() { .End } else { .Next }
+            } else { return false }
+            at += 1
+            if out.len() - start > limit { return false }
+            continue
+        }
+        if style.format && expect is .FirstKey | .FirstItem { push_indent(mut out, objects.len() * INDENT) }
+        if expect is .Key | .FirstKey {
+            if b != '"' || !push_json_string(text, mut at, .Name, style, mut out) { return false }
+            let gap = at
+            while at < text.len && is_json_space(text[at]) { at += 1 }
+            if !style.format { out.push_bytes(text[gap..at]) }
+            if at >= text.len || text[at] != ':' { return false }
+            at += 1
+            out.push_str(if style.format { ": " } else { ":" })
+            expect = .Value
+            continue
+        }
+        if b == '{' || b == '[' {
+            objects.push(b == '{')
+            out.push_byte(b)
+            at += 1
+            expect = if b == '{' { .FirstKey } else { .FirstItem }
+            continue
+        }
+        if b == '"' {
+            if !push_json_string(text, mut at, .Text, style, mut out) { return false }
+        } else {
+            let end = json_word_end(text, at)
+            let word = text[at..end]
+            let tone: Tone = if b == '-' || std.text.is_ascii_digit(b) { .Number } else { .Literal }
+            let valid = if tone is .Number { is_json_number(word) } else { is_json_literal(word) }
+            if !valid { return false }
+            if style.color { out.push_str(code(tone)) }
+            out.push_bytes(word)
+            if style.color { out.push_str(RESET) }
+            at = end
+        }
+        expect = if objects.is_empty() { .End } else { .Next }
+    }
+    false
+}
+
+@inline
+priv fn is_json_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+priv fn json_word_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len {
+        let b = text[at]
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '+') { break }
+        at += 1
+    }
+    at
+}
+
+priv fn is_json_literal(w: [u8]) -> bool { std.bytes.eq(w, "true") || std.bytes.eq(w, "false") || std.bytes.eq(w, "null") }
+
+priv fn digits_end(w: [u8], from: u64) -> u64 {
+    let at = from
+    while at < w.len && std.text.is_ascii_digit(w[at]) { at += 1 }
+    at
+}
+
+priv fn is_json_number(w: [u8]) -> bool {
+    let at: u64 = if w.len > 0 && w[0] == '-' { 1 } else { 0 }
+    let whole = digits_end(w, at)
+    if whole == at || (w[at] == '0' && whole > at + 1) { return false }
+    at = whole
+    if at < w.len && w[at] == '.' {
+        let end = digits_end(w, at + 1)
+        if end == at + 1 { return false }
+        at = end
+    }
+    if at < w.len && (w[at] == 'e' || w[at] == 'E') {
+        at += 1
+        if at < w.len && (w[at] == '+' || w[at] == '-') { at += 1 }
+        let end = digits_end(w, at)
+        if end == at { return false }
+        at = end
+    }
+    at == w.len
+}
+
+/// Appends the string that starts at `at` and moves `at` behind it.
+priv fn push_json_string(text: [u8], mut at: u64, tone: Tone, style: Style, mut out: std.bytes.Bytes) -> bool {
+    if style.color { out.push_str(code(tone)) }
+    out.push_byte('"')
+    at += 1
+    while true {
+        let stop = std.json.find_escape(text, at)
+        if stop >= text.len { return false }
+        push_text(mut out, text[at..stop], style.tty)
+        at = stop
+        let b = text[at]
+        if b == '"' { break }
+        if b != '\\' || at + 1 >= text.len { return false }
+        let e = text[at + 1]
+        if e == 'u' {
+            if !push_json_unicode(text, mut at, style, mut out) { return false }
+            continue
+        }
+        if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') { return false }
+        if e == '/' && style.format { out.push_byte('/') } else { out.push_bytes(text[at..at + 2]) }
+        at += 2
+    }
+    at += 1
+    out.push_byte('"')
+    if style.color { out.push_str(RESET) }
+    true
+}
+
+/// The value of `\uXXXX` at `at`.
+priv fn json_unit(text: [u8], at: u64) -> Option<u32> {
+    if at + 6 > text.len || text[at] != '\\' || text[at + 1] != 'u' { return .None }
+    let v: u32 = 0
+    for i in at + 2..at + 6 {
+        let d = std.enc.hex_nibble(text[i])?
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Formatting decodes the escape, except for control characters, quotes, direction marks and half a surrogate pair.
+priv fn push_json_unicode(text: [u8], mut at: u64, style: Style, mut out: std.bytes.Bytes) -> bool {
+    let .Some(unit) = json_unit(text, at) else { return false }
+    let cp = unit
+    let len: u64 = 6
+    if unit >= 0xD800 && unit < 0xDC00 {
+        if json_unit(text, at + 6) is .Some(low) {
+            if low >= 0xDC00 && low < 0xE000 {
+                cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                len = 12
+            }
+        }
+    }
+    let keep = !style.format || cp < 0x20 || cp == 0x22 || cp == 0x5C || (cp >= 0xD800 && cp < 0xE000) || cp == 0xFEFF || std.text.is_term_hazard(cp)
+    if keep { out.push_bytes(text[at..at + len]) } else { let _ = out.push_scalar(cp) }
+    at += len
+    true
+}

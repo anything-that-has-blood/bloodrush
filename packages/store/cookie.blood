@@ -1,0 +1,265 @@
+/// Cookies of a session, by the rules of RFC 6265. `http.CookieJar` can't list what it holds and doesn't know cookies
+/// for every host, and both are needed for session files.
+namespace rush.store
+
+/// `domain` is `.None` for a cookie that goes to every host, which only a person can write into the file.
+/// `expires` is in seconds since 1970; a cookie without it stays in the session file.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: Option<str>,
+    pub path: str,
+    pub secure: bool = false,
+    /// Only for `domain` itself, not for hosts below it.
+    pub host_only: bool = false,
+    pub expires: Option<i64> = .None,
+}
+
+priv const MAX_COOKIE: u64 = 4096
+priv const MAX_COOKIES: u64 = 3000
+priv const MAX_PER_DOMAIN: u64 = 180
+/// The end of the year 9999.
+priv const LAST_SECOND: i64 = 253_402_300_799
+
+priv fn is_expired(c: Cookie, now: i64) -> bool { if c.expires is .Some(t) { t <= now } else { false } }
+
+/// Whether `host` is `domain` or below it. An address has nothing below it.
+priv fn domain_matches(host: str, domain: str) -> bool {
+    if host.eq_ignore_ascii_case(domain) { return true }
+    if host.len() <= domain.len() || domain.is_empty() || is_address(host) { return false }
+    let h: [u8] = host
+    let from = host.len() - domain.len()
+    h[from - 1] == '.' && std.bytes.eq_ignore_ascii_case(h, from, h.len, domain)
+}
+
+priv fn is_address(host: str) -> bool {
+    if host.contains(":") { return true }
+    let b: [u8] = host
+    for c in b { if !(c == '.' || std.text.is_ascii_digit(c)) { return false } }
+    true
+}
+
+priv fn path_matches(path: str, cookie_path: str) -> bool {
+    if !path.starts_with(cookie_path) { return false }
+    path.len() == cookie_path.len() || cookie_path.ends_with("/") || path.byte(cookie_path.len()) == '/'
+}
+
+/// The path without the query.
+priv fn path_of(url: rush.core.Url) -> str {
+    let b: [u8] = url.target
+    let end = std.bytes.find_byte2(b, 0, b.len, '?', '#')
+    if end == 0 || b[0] != '/' { return "/" }
+    url.target[0..end].clone()
+}
+
+/// The directory of the request path, which is where a cookie without `Path` belongs.
+priv fn default_path(path: str) -> str {
+    let last = std.bytes.rfind_byte(path, '/') ?? 0
+    if last == 0 { "/" } else { path[0..last].clone() }
+}
+
+/// Browsers and HTTPie count localhost as secure, since nothing leaves the computer.
+priv fn is_secure(url: rush.core.Url) -> bool {
+    if url.scheme is .Https { return true }
+    let host = std.text.ascii_lower_str(url.host)
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+priv fn cookie_applies(c: Cookie, host: str, path: str, secure: bool, now: i64) -> bool {
+    if is_expired(c, now) || (c.secure && !secure) || !path_matches(path, c.path) { return false }
+    match c.domain {
+        .None => true,
+        .Some(d) => if c.host_only { host.eq_ignore_ascii_case(d) } else { domain_matches(host, d) },
+    }
+}
+
+/// The value of the Cookie header for `url`, longest path first.
+priv fn cookie_line(cookies: [Cookie], url: rush.core.Url, now: i64) -> Option<str> {
+    let path = path_of(url)
+    let secure = is_secure(url)
+    let found: Vec<(u64, u64)> = []
+    for i in 0..cookies.len {
+        if cookie_applies(cookies[i], url.host, path, secure, now) { found.push((std.u64.MAX - cookies[i].path.len(), i)) }
+    }
+    if found.is_empty() { return .None }
+    found.sort()
+    let out = ""
+    for f in found {
+        if !out.is_empty() { out.push("; ") }
+        let c = cookies[f.1]
+        if !c.name.is_empty() {
+            out.push(c.name)
+            out.push("=")
+        }
+        out.push(c.value)
+    }
+    .Some(out)
+}
+
+/// Adds the cookies of a Cookie header from the command line. They replace those of the same name for this host.
+priv fn add_given(mut cookies: Vec<Cookie>, line: str, url: rush.core.Url, now: i64) {
+    let path = path_of(url)
+    let secure = is_secure(url)
+    for part in line.split(";") {
+        let pair = part.trim()
+        if pair.is_empty() { continue }
+        let (name, value) = split_pair(pair)
+        cookies.retain { c => !(c.name == name && cookie_applies(c, url.host, path, secure, now)) }
+        cookies.push(Cookie { name, value, domain: .Some(std.text.ascii_lower_str(url.host)), path: "/", host_only: true })
+    }
+}
+
+priv fn split_pair(pair: str) -> (str, str) {
+    let b: [u8] = pair
+    let eq = std.bytes.find_byte(b, 0, b.len, '=')
+    if eq == b.len { return ("", pair.trim().clone()) }
+    (pair[0..eq].trim().clone(), pair[eq + 1..b.len].trim().clone())
+}
+
+/// Whether text can stand in a header: no control characters except tab.
+priv fn is_field_text(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if (c < 0x20 && c != 9) || c == 0x7F { return false } }
+    true
+}
+
+/// Applies one Set-Cookie header. Returns false if the cookie was refused.
+priv fn set_cookie(mut cookies: Vec<Cookie>, line: str, url: rush.core.Url, now: i64) -> bool {
+    if !is_field_text(line) { return false }
+    let b: [u8] = line
+    let end = std.bytes.find_byte(b, 0, b.len, ';')
+    let (name, value) = split_pair(line[0..end].clone())
+    if (name.is_empty() && value.is_empty()) || name.len() + value.len() > MAX_COOKIE { return false }
+    let host = std.text.ascii_lower_str(url.host)
+    let c = Cookie { name, value, domain: .Some(host.clone()), path: default_path(path_of(url)), host_only: true }
+    let max_age: Option<i64> = .None
+    if end < b.len {
+        for part in line[end + 1..b.len].clone().split(";") {
+            let (key, v) = split_pair(part)
+            // An attribute without `=` comes back as the value.
+            if key.is_empty() {
+                if v.eq_ignore_ascii_case("secure") { c.secure = true }
+            } else if key.eq_ignore_ascii_case("secure") {
+                c.secure = true
+            } else if key.eq_ignore_ascii_case("path") {
+                if v.starts_with("/") { c.path = move v }
+            } else if key.eq_ignore_ascii_case("domain") {
+                let d = std.text.ascii_lower_str(v[(if v.starts_with(".") { 1u64 } else { 0 })..v.len()].clone())
+                if d.is_empty() { continue }
+                if !domain_matches(host, d) { return false }
+                // `Domain=com` would reach every site. Longer public suffixes, such as co.uk, are not known here.
+                if !d.contains(".") && d != host { return false }
+                c.host_only = is_address(host)
+                c.domain = .Some(d)
+            } else if key.eq_ignore_ascii_case("max-age") {
+                if parse_age(v) is .Some(age) { max_age = .Some(age) }
+            } else if key.eq_ignore_ascii_case("expires") {
+                if parse_cookie_date(v) is .Some(t) { c.expires = .Some(t) }
+            }
+        }
+    }
+    if max_age is .Some(age) { c.expires = .Some(if age <= 0 { 0 } else { std.num.min(now.saturating_add(age), LAST_SECOND) }) }
+    let secure = is_secure(url)
+    if c.secure && !secure { return false }
+    if c.name.starts_with("__Secure-") && !c.secure { return false }
+    if c.name.starts_with("__Host-") && !(c.secure && c.host_only && c.path == "/") { return false }
+
+    for old in cookies {
+        if old.secure && !secure && old.name == c.name && old.domain == c.domain && old.path == c.path { return false }
+    }
+    let gone = is_expired(c, now)
+    let place = cookies.find_index { o => o.name == c.name && o.domain == c.domain && o.path == c.path }
+    // A cookie for every host gives way to the server's own.
+    if place is .Some(i) {
+        if gone { let _ = try cookies.remove(i) } else { cookies[i] = move c }
+        return true
+    }
+    cookies.retain { o => !(o.name == c.name && o.domain.is_none()) }
+    if gone { return true }
+    let same: u64 = 0
+    for o in cookies { if o.domain == c.domain { same += 1 } }
+    if same >= MAX_PER_DOMAIN {
+        if (cookies.find_index { o => o.domain == c.domain }) is .Some(i) { let _ = try cookies.remove(i) }
+    } else if cookies.len() >= MAX_COOKIES { let _ = try cookies.remove(0) }
+    cookies.push(c)
+    true
+}
+
+/// Seconds; a number that is too large counts as the largest.
+priv fn parse_age(v: str) -> Option<i64> {
+    let digits = if v.starts_with("-") { v[1..v.len()] } else { v[0..v.len()] }
+    if digits.is_empty() { return .None }
+    let b: [u8] = digits
+    for c in b { if !std.text.is_ascii_digit(c) { return .None } }
+    if v.starts_with("-") { return .Some(-1) }
+    .Some(std.num.parse_i64(digits) ?? std.i64.MAX)
+}
+
+/// Reads a date in any of the forms servers send, by the algorithm of RFC 6265 5.1.1.
+priv fn parse_cookie_date(v: str) -> Option<i64> {
+    let time: Option<i64> = .None
+    let day: Option<u64> = .None
+    let month: Option<u8> = .None
+    let year: Option<u64> = .None
+    let b: [u8] = v
+    let at: u64 = 0
+    while at < b.len {
+        let from = at
+        while at < b.len && (std.text.is_ascii_alnum(b[at]) || b[at] == ':') { at += 1 }
+        if at == from {
+            at += 1
+            continue
+        }
+        let word = b[from..at]
+        let number = leading_number(word)
+        if time.is_none() && std.bytes.find_byte(word, 0, word.len, ':') < word.len {
+            time = parse_clock(word)
+            if time.is_none() { return .None }
+        } else if number.1 > 0 {
+            if day.is_none() && number.1 <= 2 { day = .Some(number.0) }
+            else if year.is_none() && (number.1 == 2 || number.1 == 4) { year = .Some(number.0) }
+        } else if month.is_none() && word.len >= 3 { month = month_number(word) }
+    }
+    let y = year?
+    if y < 70 { y += 2000 } else if y < 100 { y += 1900 }
+    if y < 1601 { return .None }
+    let d = std.time.Day.check(std.num.min(day?, 99).to_u8())?
+    let m = std.time.Month.check(month?)?
+    let date = std.time.date(y.to_i32(), m, d) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date) * 86_400 + time?)
+}
+
+/// The number at the start of a word and how many digits it has; at most 5 are read.
+priv fn leading_number(w: [u8]) -> (u64, u64) {
+    let n: u64 = 0
+    let len: u64 = 0
+    while len < w.len && len < 5 && std.text.is_ascii_digit(w[len]) {
+        n = n * 10 + (w[len] - '0').to_u64()
+        len += 1
+    }
+    (n, len)
+}
+
+/// `hh:mm:ss` in seconds.
+priv fn parse_clock(w: [u8]) -> Option<i64> {
+    let total: u64 = 0
+    let at: u64 = 0
+    for i in 0..3u64 {
+        let (n, len) = leading_number(w[at..w.len])
+        if len == 0 || len > 2 || n > (if i == 0 { 23 } else { 59 }) { return .None }
+        total = total * 60 + n
+        at += len
+        if i < 2 {
+            if at >= w.len || w[at] != ':' { return .None }
+            at += 1
+        }
+    }
+    .Some(total.to_i64())
+}
+
+priv fn month_number(w: [u8]) -> Option<u8> {
+    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    for i in 0..12u64 { if std.bytes.eq_ignore_ascii_case(w, 0, 3, names[i]) { return .Some(i.to_u8() + 1) } }
+    .None
+}

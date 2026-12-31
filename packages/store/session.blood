@@ -1,0 +1,319 @@
+namespace rush.store
+
+/// An open session: headers, credentials and cookies that go from one request to the next. The file has the layout of
+/// HTTPie, so its session files can be read as well.
+pub struct Session {
+    pub path: str,
+    pub headers: Vec<rush.core.Header>,
+    pub auth: rush.core.Auth,
+    pub cookies: Vec<Cookie>,
+    /// A read-only session is written once, when it is new.
+    priv writable: bool,
+    priv given: Vec<str>,
+}
+
+/// Where the file of a session is. A name belongs to the host; anything with `/` is a path.
+pub fn session_path(name: str, url: rush.core.Url) -> str needs { std.sys.Env } fails { StoreError } {
+    if name.contains("/") {
+        if name.starts_with("~/") {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .NoHome }
+            return "$home/${name[2..name.len()]}"
+        }
+        return name.clone()
+    }
+    if !is_session_name(name) { fail .SessionName { name: name.clone() } }
+    let dir = std.path.join(std.path.join(config_dir()?, "sessions"), host_dir(url))
+    std.path.join(dir, "$name.json")
+}
+
+priv fn is_session_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name == "." || name == ".." { return false }
+    let b: [u8] = name
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-') { return false } }
+    true
+}
+
+/// `host` or `host_port`. Everything that could leave the directory becomes `_`.
+priv fn host_dir(url: rush.core.Url) -> str {
+    let out = ""
+    let b: [u8] = url.host
+    let dots = true
+    for c in b {
+        let plain = std.text.is_ascii_alnum(c) || c == '.' || c == '-'
+        if c != '.' { dots = false }
+        out.push_byte(if plain { std.text.ascii_lower(c) & 127 } else { '_' })
+    }
+    if dots { out = "_" }
+    if out.len() > 200 { out = out[0..200].clone() }
+    let usual: u16 = match url.scheme { .Http => 80, .Https => 443 }
+    if url.port == usual { out } else { "${out}_${url.port}" }
+}
+
+/// Reads the session, or starts an empty one if there is no file yet.
+pub fn open_session(session: rush.core.Session, url: rush.core.Url) -> Session needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
+    let path = session_path(session.name, url)?
+    let s = Session { path, headers: [], auth: .None, cookies: [], writable: true, given: session.given.clone() }
+    if read_optional(s.path)? is .Some(bytes) {
+        s.writable = !session.read_only
+        read_session(mut s, bytes) catch { e => fail .Format { path: s.path.clone(), detail: e.format_in(bytes) } }
+    }
+    s
+}
+
+/// Takes over what the command line gives, then completes the request with what the session holds.
+/// `auth` is that of the command line; if there is none, it becomes that of the session.
+pub fn apply(mut s: Session, mut request: rush.core.Request, mut auth: rush.core.Auth) needs { std.sys.Clock } {
+    apply_at(mut s, mut request, mut auth, now())
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn apply_at(mut s: Session, mut request: rush.core.Request, mut auth: rush.core.Auth, now: i64) {
+    s.cookies.retain { c => !is_expired(c, now) }
+    // The command line replaces what the session has under the same name.
+    let fresh: Vec<rush.core.Header> = []
+    for h in request.headers {
+        if !is_given(s.given, h.name) { continue }
+        if h.name.eq_ignore_ascii_case("cookie") { add_given(mut s.cookies, h.value, request.url, now) }
+        else if is_kept(h.name) && (auth is .None || !h.name.eq_ignore_ascii_case("authorization")) { fresh.push(h.clone()) }
+    }
+    s.headers.retain { old => !has_header(fresh, old.name) }
+    for h in move fresh {
+        if h.name.eq_ignore_ascii_case("authorization") { s.auth = .None }
+        s.headers.push(h)
+    }
+
+    if !(auth is .None) {
+        s.auth = auth.clone()
+        s.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
+    } else if !(s.auth is .None) && !is_given(s.given, "authorization") {
+        auth = s.auth.clone()
+        authorize(mut request, auth)
+    }
+
+    // Kept headers take the place of Bloodrush's own defaults, but not of anything given now.
+    let given = s.given.clone()
+    let kept = [h.clone() for h in s.headers if !is_given(given, h.name)]
+    request.headers.retain { h => !has_header(kept, h.name) && !h.name.eq_ignore_ascii_case("cookie") }
+    for h in move kept { request.headers.push(h) }
+    if cookie_line(s.cookies, request.url, now) is .Some(line) {
+        request.headers.push(rush.core.Header { name: "Cookie", value: line })
+    }
+}
+
+/// Sets the Authorization header for credentials that came from a session or from `.netrc`. Digest needs the
+/// server's challenge first, so it is left to the client.
+pub fn authorize(mut request: rush.core.Request, auth: rush.core.Auth) {
+    let value = match auth {
+        .Basic { user, password } => "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}",
+        .Bearer { token } => "Bearer $token",
+        .Digest { .. } | .None => return,
+    }
+    request.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
+    request.headers.push(rush.core.Header { name: "Authorization", value })
+}
+
+/// The Cookie header for another address, as needed when a redirect is followed.
+pub fn cookies_for(s: Session, url: rush.core.Url) -> Option<str> needs { std.sys.Clock } { cookie_line(s.cookies, url, now()) }
+
+/// Takes the cookies out of a response from `url`. Call it for every response, also for redirects.
+pub fn receive(mut s: Session, url: rush.core.Url, head: rush.core.Head) needs { std.sys.Clock } {
+    let t = now()
+    for h in head.headers {
+        if h.name.eq_ignore_ascii_case("set-cookie") { let _ = set_cookie(mut s.cookies, h.value, url, t) }
+    }
+}
+
+/// Takes the cookies out of the last response and saves the session.
+pub fn update(mut s: Session, url: rush.core.Url, head: rush.core.Head) needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    receive(mut s, url, head)
+    save(s)?
+}
+
+/// Replaces the file in one step. Only the user can read it, because it holds credentials.
+pub fn save(s: Session) needs { std.sys.Fs } fails { StoreError } {
+    if !s.writable { return }
+    let out = std.bytes.Bytes.new()
+    write_session(s, mut out)
+    // A link is kept: the file it names is replaced.
+    let path = std.sys.Fs.resolve(s.path) catch { e => {
+        if !(e.kind is .NotFound) { fail io_error(s.path, e) }
+        s.path.clone()
+    } }
+    make_private_dirs(path)?
+    write_private(path, out) catch { e => fail io_error(s.path, e) }
+}
+
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(bytes) catch { e => {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// Creates missing directories above `path`, open to the user only.
+priv fn make_private_dirs(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let b: [u8] = path
+    let missing: Vec<str> = []
+    let end = std.bytes.rfind_byte(b, '/') ?? 0
+    while end > 0 {
+        let dir = path[0..end].clone()
+        if std.sys.Fs.exists(dir) catch { e => fail io_error(dir, e) } { break }
+        missing.push(dir)
+        end = std.bytes.rfind_byte(b[0..end], '/') ?? 0
+    }
+    while missing.len() > 0 {
+        let last = missing.len() - 1
+        std.sys.Fs.create_dir_mode(missing[last], 0o700) catch { e => {
+            // Another process may have been faster.
+            if !(e.kind is .Exists) { fail io_error(missing[last], e) }
+        } }
+        missing.truncate(last)
+    }
+}
+
+priv fn is_given(given: [str], name: str) -> bool {
+    for g in given { if g.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+priv fn has_header(headers: [rush.core.Header], name: str) -> bool {
+    for h in headers { if h.name.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+/// Headers about one body or one condition belong to one request only.
+priv fn is_kept(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    !(n.starts_with("content-") || n.starts_with("if-") || n == "cookie" || n == "transfer-encoding")
+}
+
+priv fn write_session(s: Session, mut out: std.bytes.Bytes) {
+    out.push_str("{\n    \"__meta__\": {\n        \"about\": \"Bloodrush session file\"\n    },\n    \"auth\": ")
+    let (kind, raw) = match s.auth {
+        .None => ("", ""),
+        .Basic { user, password } => ("basic", "$user:$password"),
+        .Digest { user, password } => ("digest", "$user:$password"),
+        .Bearer { token } => ("bearer", token.clone()),
+    }
+    if kind.is_empty() { out.push_str("null") } else {
+        out.push_str("{\n        \"type\": ")
+        std.json.push_str(mut out, kind)
+        out.push_str(",\n        \"raw_auth\": ")
+        std.json.push_str(mut out, raw)
+        out.push_str("\n    }")
+    }
+    out.push_str(",\n    \"cookies\": [")
+    for i in 0..s.cookies.len() {
+        let c = s.cookies[i]
+        out.push_str(if i == 0 { "\n        {" } else { ",\n        {" })
+        push_member(mut out, "name", c.name, true)
+        push_member(mut out, "value", c.value, false)
+        push_key(mut out, "domain", false)
+        if c.domain is .Some(d) { std.json.push_str(mut out, d) } else { out.push_str("null") }
+        push_member(mut out, "path", c.path, false)
+        push_key(mut out, "expires", false)
+        if c.expires is .Some(t) { out.push_i64(t) } else { out.push_str("null") }
+        push_key(mut out, "secure", false)
+        out.push_str(if c.secure { "true" } else { "false" })
+        push_key(mut out, "host_only", false)
+        out.push_str(if c.host_only { "true" } else { "false" })
+        out.push_str("\n        }")
+    }
+    out.push_str(if s.cookies.is_empty() { "],\n    \"headers\": [" } else { "\n    ],\n    \"headers\": [" })
+    for i in 0..s.headers.len() {
+        out.push_str(if i == 0 { "\n        {" } else { ",\n        {" })
+        push_member(mut out, "name", s.headers[i].name, true)
+        push_member(mut out, "value", s.headers[i].value, false)
+        out.push_str("\n        }")
+    }
+    out.push_str(if s.headers.is_empty() { "]\n}\n" } else { "\n    ]\n}\n" })
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    out.push_str(if first { "\n            " } else { ",\n            " })
+    std.json.push_str(mut out, key)
+    out.push_str(": ")
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, key: str, value: str, first: bool) {
+    push_key(mut out, key, first)
+    std.json.push_str(mut out, value)
+}
+
+priv fn bad(expected: str) -> std.json.Bad { std.json.Bad { at: 0, expected: expected.clone(), found: .Other } }
+
+priv fn read_session(mut s: Session, bytes: [u8]) fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(bytes)?
+    if !doc.root().is_object() { fail bad("an object") }
+    let root = std.json.Cursor.new(bytes)
+    if root.opt_field("auth")? is .Some(a) { s.auth = read_auth(a)? }
+    if root.opt_field("cookies")? is .Some(list) {
+        // Up to version 3.1 HTTPie wrote an object with the names as keys.
+        let c = list
+        if c.kind()? is .Object {
+            while c.next_field()? is .Some(f) { push_cookie(mut s.cookies, f.key_str()?, f.value)? }
+        } else {
+            while c.next_elem()? is .Some(item) { push_cookie(mut s.cookies, item.str_or("name", "")?, item)? }
+        }
+    }
+    if root.opt_field("headers")? is .Some(list) {
+        let c = list
+        if c.kind()? is .Object {
+            while c.next_field()? is .Some(f) { push_header(mut s.headers, f.key_str()?, f.value.as_str()?)? }
+        } else {
+            while c.next_elem()? is .Some(item) {
+                push_header(mut s.headers, item.str_or("name", "")?, item.str_or("value", "")?)?
+            }
+        }
+    }
+}
+
+priv fn push_header(mut headers: Vec<rush.core.Header>, move name: str, move value: str) fails { std.json.Bad } {
+    if !is_token(name) || !is_field_text(value) { fail bad("a header without control characters") }
+    headers.push(rush.core.Header { name, value })
+}
+
+/// The characters of a header name.
+priv fn is_token(name: str) -> bool {
+    let b: [u8] = name
+    for c in b { if c <= 0x20 || c >= 0x7F || std.bytes.find_byte("()<>@,;:\\\"/[]?={}", 0, 17, c) < 17 { return false } }
+    b.len > 0
+}
+
+priv fn push_cookie(mut cookies: Vec<Cookie>, move name: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let value = c.str_or("value", "")?
+    let path = c.opt_str("path")? ?? "/"
+    let domain = c.opt_str("domain")?
+    if !is_field_text(name) || !is_field_text(value) || name.contains(";") || value.contains(";") { fail bad("a cookie without `;` and control characters") }
+    // HTTPie writes a leading dot for cookies that a server set for a whole domain.
+    if domain is .Some(d) {
+        if d.starts_with(".") { domain = .Some(d[1..d.len()].clone()) }
+        else if d.is_empty() { domain = .None }
+    }
+    cookies.push(Cookie {
+        name, value, domain, path: if path.starts_with("/") { path } else { "/" }
+        secure: c.opt_bool("secure")? ?? false
+        host_only: c.opt_bool("host_only")? ?? false
+        expires: c.opt_f64("expires")?.map { move t => t.to_i64() }
+    })
+}
+
+priv fn read_auth(a: std.json.Cursor) -> rush.core.Auth fails { std.json.Bad } {
+    let .Some(kind) = a.opt_str("type")? else { return .None }
+    let raw = match a.opt_str("raw_auth")? {
+        .Some(r) => r,
+        .None => "${a.opt_str("username")? ?? ""}:${a.opt_str("password")? ?? ""}",
+    }
+    if !is_field_text(raw) { fail bad("credentials without control characters") }
+    if kind == "bearer" { return .Bearer { token: raw } }
+    let b: [u8] = raw
+    let colon = std.bytes.find_byte(b, 0, b.len, ':')
+    let user = raw[0..colon].clone()
+    let password = if colon < b.len { raw[colon + 1..b.len].clone() } else { "" }
+    if kind == "basic" { return .Basic { user, password } }
+    if kind == "digest" { return .Digest { user, password } }
+    fail bad("`basic`, `digest` or `bearer` as the type of auth")
+}

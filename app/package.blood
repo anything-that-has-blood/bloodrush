@@ -5,9 +5,9 @@ Package {
     deps: [
         Dep { name: "rush.core" }
         Dep { name: "rush.cli", caps: [.Fs, .Random] }
-        Dep { name: "rush.client" }
+        Dep { name: "rush.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "rush.render" }
         Dep { name: "rush.load" }
-        Dep { name: "rush.store" }
+        Dep { name: "rush.store", caps: [.Fs, .Env, .Clock, .Stdio] }
     ]
 }

@@ -1,0 +1,74 @@
+/// Follows a redirect by one step.
+namespace rush.client
+
+/// The request that a redirect asks for, or `.None` when `head` is no redirect or one that must not
+/// be followed: without a usable Location, or from https to http.
+///
+/// 303 turns every method but HEAD into GET, and so do 301 and 302 with POST, as browsers do; other
+/// methods stay. A request that becomes GET loses its body. At another origin (scheme, host or port)
+/// the request goes without Authorization, Proxy-Authorization and Cookie.
+pub fn redirect(request: rush.core.Request, head: rush.core.Head) -> Option<rush.core.Request> {
+    if !(head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308) { return .None }
+    let .Some(location) = rush.core.header(head.headers, "location") else { return .None }
+    let .Some(url) = resolve(request.url, location) else { return .None }
+    if request.url.scheme is .Https && url.scheme is .Http { return .None }
+
+    let to_get = match head.status {
+        303 => request.method != "HEAD",
+        301 | 302 => request.method == "POST",
+        _ => false,
+    }
+    let same = url.scheme == request.url.scheme && url.port == request.url.port && url.host.eq_ignore_ascii_case(request.url.host)
+    let headers: Vec<rush.core.Header> = []
+    for h in request.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        match name {
+            "authorization" | "proxy-authorization" | "cookie" => if !same { continue }
+            "content-type" | "content-length" | "content-encoding" | "content-language" | "content-location" | "transfer-encoding" | "expect" => if to_get { continue }
+            "host" => if !same {
+                headers.push(rush.core.Header { name: h.name.clone(), value: authority(url) })
+                continue
+            }
+            _ => ()
+        }
+        headers.push(h.clone())
+    }
+    .Some(rush.core.Request {
+        method: if to_get { "GET" } else { request.method.clone() },
+        url,
+        headers,
+        body: if to_get { [] } else { request.body.clone() },
+    })
+}
+
+/// `location` seen from `base`, without its fragment and any user name in it.
+priv fn resolve(base: rush.core.Url, location: str) -> Option<rush.core.Url> {
+    let from = std.bytes.Bytes.new()
+    from.push_str(if base.scheme is .Https { "https://" } else { "http://" })
+    push_target(authority(base), mut from)
+    if !base.target.starts_with("/") { from.push_byte('/') }
+    push_target(base.target, mut from)
+    // Servers send spaces and other characters bare that a URL may not have.
+    let to = std.bytes.Bytes.new()
+    push_target(location.trim(), mut to)
+    let url = try { std.url.resolve(from.to_str()?, to.to_str()?)? } catch { std.Malformed { .. } => return .None }
+
+    let scheme: rush.core.Scheme = match std.text.ascii_lower_str(url.scheme) {
+        "https" => .Https,
+        "http" => .Http,
+        _ => return .None
+    }
+    let host = bare_host(decoded(url.host))
+    if !host.contains(":") {
+        host = std.url.domain_to_ascii(host) catch { std.Malformed { .. } => return .None }
+    }
+    if host.is_empty() { return .None }
+    let port = url.port ?? default_port(scheme)
+    if port == 0 { return .None }
+    let target = if url.path.starts_with("/") { url.path.clone() } else { "/${url.path}" }
+    if url.query is .Some(q) {
+        target.push("?")
+        target.push(q)
+    }
+    .Some(rush.core.Url { scheme, host, port, target })
+}

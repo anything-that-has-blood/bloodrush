@@ -1,0 +1,399 @@
+namespace rush.store
+
+priv fn url(scheme: rush.core.Scheme, host: str, target: str) -> rush.core.Url {
+    rush.core.Url { scheme, host: host.clone(), port: match scheme { .Http => 80, .Https => 443 }, target: target.clone() }
+}
+
+priv fn header(name: str, value: str) -> rush.core.Header { rush.core.Header { name: name.clone(), value: value.clone() } }
+
+priv fn request(u: rush.core.Url, headers: [rush.core.Header]) -> rush.core.Request {
+    let all: Vec<rush.core.Header> = [header("Host", u.host), header("User-Agent", "bloodrush/0.1.0"), header("Accept", "*/*")]
+    for h in headers {
+        all.retain { old => !old.name.eq_ignore_ascii_case(h.name) }
+        all.push(h.clone())
+    }
+    rush.core.Request { method: "GET", url: u.clone(), headers: all }
+}
+
+priv fn answer(status: u16, headers: [rush.core.Header]) -> rush.core.Head {
+    rush.core.Head { version: .Http11, status, reason: "", headers: headers.to_vec() }
+}
+
+priv fn empty() -> Session { Session { path: "x", headers: [], auth: .None, cookies: [], writable: true, given: [] } }
+
+/// Writes without a way out of the test, since a `Download` must be ended.
+priv fn put(mut d: Download, bytes: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let ok = try { write_chunk(mut d, bytes)?; true } catch { _ => false }
+    assert ok
+}
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn with_cookies(lines: [str], u: rush.core.Url) -> Vec<Cookie> {
+    let c: Vec<Cookie> = []
+    for l in lines { let _ = set_cookie(mut c, l, u, NOW) }
+    c
+}
+
+test "cookies go back only where they belong" {
+    let from = url(.Https, "www.Shop.example", "/a/b?x=/y/")
+    let c = with_cookies(["host=1", "wide=2; Domain=.shop.example; Path=/", "safe=3; Secure; Path=/", "deep=4; Path=/a/b/c", "bad=5; Domain=other.example", "tld=6; Domain=example"], from)
+    assert c.len() == 4
+    assert cookie_line(c, from, NOW) == Option.Some("host=1; wide=2; safe=3")
+    assert cookie_line(c, url(.Https, "shop.example", "/a/"), NOW) == Option.Some("wide=2")
+    assert cookie_line(c, url(.Http, "www.shop.example", "/ab"), NOW) == Option.Some("wide=2")
+    assert cookie_line(c, url(.Http, "evilshop.example", "/a/b"), NOW) == Option<str>.None
+    assert cookie_line(c, url(.Https, "www.shop.example", "/a/b/c/d"), NOW) == Option.Some("deep=4; host=1; wide=2; safe=3")
+}
+
+test "cookies replace, expire and go away" {
+    let u = url(.Http, "a.example", "/")
+    let c = with_cookies(["a=1", "a=2", "b=1; Max-Age=60", "c=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT", "d=1; Max-Age=99999999999999999999999"], u)
+    assert c.len() == 3
+    assert cookie_line(c, u, NOW) == Option.Some("a=2; b=1; d=1")
+    assert cookie_line(c, u, NOW + 60) == Option.Some("a=2; d=1")
+    assert set_cookie(mut c, "a=; Max-Age=0", u, NOW)
+    assert set_cookie(mut c, "b=; Max-Age=-1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", u, NOW)
+    assert c.len() == 1
+}
+
+test "cookies that must be refused" {
+    let u = url(.Http, "a.example", "/")
+    let c: Vec<Cookie> = []
+    for l in ["a=1; Secure", "__Secure-a=1", "__Host-a=1; Path=/", "", "=", ";", "a=\x07", "a=1; Domain=b.a.example"] { assert !set_cookie(mut c, l, u, NOW) }
+    assert set_cookie(mut c, "a=1; Secure", url(.Http, "localhost", "/"), NOW)
+    assert !set_cookie(mut c, "a=1; Domain=0.0.1", url(.Http, "127.0.0.1", "/"), NOW)
+    assert set_cookie(mut c, "a=1; Domain=127.0.0.1", url(.Http, "127.0.0.1", "/"), NOW)
+    let long = ""
+    for _ in 0..500u64 { long.push("0123456789") }
+    assert !set_cookie(mut c, "a=$long", u, NOW)
+    for i in 0..400u64 { let _ = set_cookie(mut c, "n$i=1", u, NOW) }
+    assert c.len() == 2 + MAX_PER_DOMAIN
+}
+
+test "cookie dates" {
+    assert parse_cookie_date("Wed, 21 Oct 2015 07:28:00 GMT") == Option.Some(1445412480i64)
+    assert parse_cookie_date("Wednesday, 21-Oct-15 07:28:00 GMT") == Option.Some(1445412480i64)
+    assert parse_cookie_date("Wed Oct 21 07:28:00 2015") == Option.Some(1445412480i64)
+    assert parse_cookie_date("Thu, 01 Jan 1970 00:00:00 GMT") == Option.Some(0i64)
+    for v in ["", "x", "31 Feb 2015 07:28:00", "0 Oct 2015 07:28:00", "99999999999 Oct 2015 07:28:00", "21 Oct 1500 07:28:00", "21 Oct 2015", "21 Oct 2015 24:00:00", "21 Oct 2015 7:", "é 😀"] {
+        assert parse_cookie_date(v) == Option<i64>.None
+    }
+}
+
+test "a session keeps custom headers, credentials and cookies" {
+    let u = url(.Http, "a.example", "/")
+    let s = empty()
+    s.given = ["X-Key", "Content-Type", "If-None-Match", "Cookie"]
+    let r = request(u, [header("X-Key", "1"), header("Content-Type", "a/b"), header("If-None-Match", "x"), header("Cookie", "a=1; b=2")])
+    let auth: rush.core.Auth = .Basic { user: "me", password: "p:w" }
+    apply_at(mut s, mut r, mut auth, NOW)
+    assert s.headers == [header("X-Key", "1")]
+    assert rush.core.header(r.headers, "cookie") == Option.Some("a=1; b=2")
+
+    // The next request gives nothing, so it gets everything.
+    s.given = []
+    let next = request(u, [])
+    let none: rush.core.Auth = .None
+    apply_at(mut s, mut next, mut none, NOW)
+    assert none == auth
+    assert rush.core.header(next.headers, "x-key") == Option.Some("1")
+    assert rush.core.header(next.headers, "authorization") == Option.Some("Basic bWU6cDp3")
+    assert rush.core.header(next.headers, "user-agent") == Option.Some("bloodrush/0.1.0")
+    assert rush.core.header(next.headers, "content-type") == Option<str>.None
+
+    // What is given wins, and a name that was left out isn't added.
+    s.given = ["x-key", "Authorization", "User-Agent"]
+    let last = request(u, [header("Authorization", "Token t"), header("User-Agent", "me")])
+    let nobody: rush.core.Auth = .None
+    apply_at(mut s, mut last, mut nobody, NOW)
+    assert nobody == rush.core.Auth.None
+    assert rush.core.header(last.headers, "x-key") == Option<str>.None
+    assert rush.core.header(last.headers, "authorization") == Option.Some("Token t")
+    assert s.auth == rush.core.Auth.None
+    assert has_header(s.headers, "x-key") && has_header(s.headers, "user-agent")
+}
+
+test "a session goes through its file unchanged" {
+    let s = empty()
+    let u = url(.Https, "a.example", "/")
+    s.cookies = with_cookies(["a=\"é\"; Domain=a.example; Secure; Max-Age=5", "b=2"], u)
+    s.cookies.push(Cookie { name: "any", value: "1", domain: .None, path: "/" })
+    s.headers = [header("X", "\"\\\t"), header("X", "2")]
+    for auth in [rush.core.Auth.None, rush.core.Auth.Basic { user: "u", password: "" }, rush.core.Auth.Digest { user: "", password: "a:b" }, rush.core.Auth.Bearer { token: "t:1" }] {
+        s.auth = auth.clone()
+        let out = std.bytes.Bytes.new()
+        write_session(s, mut out)
+        let back = empty()
+        read_session(mut back, out)?
+        assert back.headers == s.headers
+        assert back.cookies == s.cookies
+        assert back.auth == s.auth
+    }
+}
+
+test "session files of HTTPie can be read" {
+    let s = empty()
+    read_session(mut s, r#"{"__meta__":{"httpie":"3.2.4"},"auth":{"type":"basic","raw_auth":"u:p"},"cookies":[{"domain":".pie.dev","expires":1893456000.0,"name":"a","path":"/","secure":false,"value":"1"},{"domain":null,"name":"n","value":"2"}],"headers":[{"name":"X","value":"1"}]}"#)?
+    assert cookie_line(s.cookies, url(.Http, "x.pie.dev", "/"), NOW) == Option.Some("a=1; n=2")
+    assert cookie_line(s.cookies, url(.Http, "b.example", "/"), NOW) == Option.Some("n=2")
+    assert s.auth == rush.core.Auth.Basic { user: "u", password: "p" }
+    let old = empty()
+    read_session(mut old, r#"{"auth":{"type":null,"username":null,"password":null},"cookies":{"a":{"value":"1","path":"/","expires":null}},"headers":{"X":"1"}}"#)?
+    assert old.cookies.len() == 1 && old.headers == [header("X", "1")] && old.auth == rush.core.Auth.None
+}
+
+test "broken session files are refused" {
+    for v in ["", "[]", "1", "{", "{\"headers\":1}", "{\"headers\":[{\"name\":\"a b\",\"value\":\"\"}]}", "{\"headers\":[{\"name\":\"a\",\"value\":\"x\\r\\nEvil: 1\"}]}", "{\"cookies\":[{\"name\":\"a\",\"value\":\"1;b\"}]}", "{\"auth\":{\"type\":\"ntlm\",\"raw_auth\":\"\"}}", "{\"auth\":{\"type\":\"bearer\",\"raw_auth\":\"a\\nb\"}}"] {
+        let s = empty()
+        let failed = try { read_session(mut s, v)?; false } catch { _ => true }
+        assert failed
+    }
+}
+
+test "session names stay in their directory" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert session_path("one", url(.Http, "A.example", "/"))? == "/home/me/.config/bloodrush/sessions/a.example/one.json"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        let other = rush.core.Url { scheme: .Http, host: "::1", port: 8080, target: "/" }
+        assert session_path("one", other)? == "/xdg/bloodrush/sessions/__1_8080/one.json"
+        std.sys.Env.Test.set("BLOODRUSH_CONFIG_DIR", "/cfg")
+        assert session_path("..one", url(.Http, "..", "/"))? == "/cfg/sessions/_/..one.json"
+        assert session_path("one", url(.Http, "../../x", "/"))? == "/cfg/sessions/.._.._x/one.json"
+        assert session_path("./one.json", other)? == "./one.json"
+        assert session_path("~/one.json", other)? == "/home/me/one.json"
+        for bad in ["", ".", "..", "a b", "a\\b", "é", "a\0"] {
+            let failed = try { let _ = session_path(bad, other)?; false } catch { StoreError.SessionName { .. } => true, _ => false }
+            assert failed
+        }
+    }
+}
+
+test "sessions on disk" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("rush-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let u = url(.Http, "a.example", "/")
+        let path = "${dir.path()}/new/deep/s.json"
+        let ask = rush.core.Session { name: path.clone(), read_only: true, given: ["X"] }
+        let s = open_session(ask, u)?
+        let r = request(u, [header("X", "1")])
+        let auth: rush.core.Auth = .None
+        apply(mut s, mut r, mut auth)
+        update(mut s, u, answer(200, [header("Set-Cookie", "a=1")]))?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat("${dir.path()}/new")?.mode & 0o777 == 0o700
+
+        // Read-only: the file exists now, so it doesn't change.
+        let again = open_session(ask, u)?
+        assert again.headers == [header("X", "1")] && again.cookies.len() == 1
+        update(mut again, u, answer(200, [header("Set-Cookie", "b=1")]))?
+        assert again.cookies.len() == 2
+        assert open_session(ask, u)?.cookies.len() == 1
+
+        // A link stays a link.
+        let link = "${dir.path()}/link.json"
+        std.sys.Fs.symlink(path, link)?
+        let linked = open_session(rush.core.Session { name: link.clone() }, u)?
+        update(mut linked, u, answer(200, [header("Set-Cookie", "c=1")]))?
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert open_session(ask, u)?.cookies.len() == 2
+        assert std.sys.Fs.list("${dir.path()}/new/deep")?.len() == 1
+
+        std.sys.write_text(path, "nope")?
+        let failed = try { let _ = open_session(ask, u)?; false } catch { StoreError.Format { .. } => true, _ => false }
+        assert failed
+    }
+}
+
+test "config.json" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert default_options()? == Vec.new<str>()
+        std.sys.Env.Test.set("BLOODRUSH_CONFIG_DIR", "/cfg")
+        assert default_options()? == Vec.new<str>()
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.json", "{\"other\":1,\"default_options\":[\"--form\",\"--style=é\"]}")?
+        assert default_options()? == ["--form", "--style=é"]
+        std.sys.write_text("/cfg/config.json", "{}")?
+        assert default_options()? == Vec.new<str>()
+        for bad in ["", "{\"default_options\":[1]}", "{\"default_options\":\"x\"}", "{\"default_options\":[]", "{\"default_options\":[]} x", "[]"] {
+            std.sys.write_text("/cfg/config.json", bad)?
+            let failed = try { let _ = default_options()?; false } catch { StoreError.Format { .. } => true, _ => false }
+            assert failed
+        }
+    }
+}
+
+test ".netrc" {
+    let text = "# machine no\nmachine a.example login me password #p\\\"w\nmacdef init\nmachine b.example login x\n\nmachine B.example\n  password \"a b\" login you account z\ndefault login anonymous password x"
+    assert find_netrc(text, "a.example") == Option.Some(rush.core.Auth.Basic { user: "me", password: "#p\"w" })
+    assert find_netrc(text, "b.example") == Option.Some(rush.core.Auth.Basic { user: "you", password: "a b" })
+    assert find_netrc(text, "c.example") == Option.Some(rush.core.Auth.Basic { user: "anonymous", password: "x" })
+    for t in ["", "machine", "machine a.example", "machine a.example login", "macdef", "\"", "\\", "login x password y"] {
+        assert find_netrc(t, "a.example") == Option<rush.core.Auth>.None
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert netrc("a")? == Option<rush.core.Auth>.None
+        std.sys.Env.Test.set("NETRC", "/n")
+        assert netrc("a")? == Option<rush.core.Auth>.None
+        std.sys.write_text("/n", "machine a login u password p")?
+        assert netrc("a")? == Option.Some(rush.core.Auth.Basic { user: "u", password: "p" })
+    }
+}
+
+priv fn named(target: str, headers: [rush.core.Header]) -> str { file_name(url(.Http, "a.example", target), answer(200, headers)) }
+
+test "file names from Content-Disposition" {
+    for c in [
+        ("attachment; filename=a.txt", "a.txt")
+        ("attachment; filename=\"a \\\"b;c.txt\" ; x=y", "a \"b;c.txt")
+        ("attachment; filename=plain.txt; filename*=UTF-8''%e2%82%ac%20rates.txt", "€ rates.txt")
+        ("attachment; filename*=iso-8859-1'en'%A3.txt", "£.txt")
+        ("attachment; FILENAME=../../etc/passwd", "passwd")
+        ("attachment; filename*=UTF-8''..%2F..%2F.ssh%2F.config", "config")
+        ("attachment; filename=\"C:\\dir\\x.txt\"", "x.txt")
+        ("attachment; filename=\"...\"", "fallback.html")
+        ("attachment; filename=\"\"", "fallback.html")
+        ("attachment; filename=\"a\x1b[2J.txt\"", "a[2J.txt")
+        ("attachment; filename=\"open", "open.html")
+        ("attachment", "fallback.html")
+        ("attachment; filename", "fallback.html")
+        ("attachment;;;=;", "fallback.html")
+        ("attachment; filename*=bad", "fallback.html")
+        ("attachment; filename*=UTF-8''%zz; filename=ok.txt", "ok.txt")
+    ] {
+        let got = named("/fallback", [header("Content-Disposition", c.0), header("Content-Type", "text/html; charset=x")])
+        if c.0.ends_with("\"open") { assert got == "open" } else { assert got == c.1 }
+    }
+}
+
+test "file names from the address" {
+    assert named("/d/file.tar.gz?x=/y", []) == "file.tar.gz"
+    assert named("/d/", [header("Content-Type", "application/json")]) == "d.json"
+    assert named("/", [header("Content-Type", "text/html")]) == "index.html"
+    assert named("", []) == "index"
+    assert named("//", []) == "index"
+    assert named("/a%20b%2F..%2Fc%00", []) == "c"
+    assert named("/%2e%2e", []) == "index"
+    assert named("/%ff%", []) == "\u{fffd}%"
+}
+
+test "long names keep their extension" {
+    let long = ""
+    for _ in 0..200u64 { long.push("é") }
+    let got = fit_name("$long.tar", 255)
+    assert got.len() <= 255 && got.ends_with("é.tar")
+    assert fit_name("a.$long", 255).len() <= 255
+    assert fit_name(long, 255).len() == 254
+}
+
+test "a download is written, counted and named without overwriting" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("rush-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/f"
+        let (one, fd) = create_unique(file)?
+        std.sys.Fs.close(move fd)?
+        let (two, other) = create_unique(file)?
+        std.sys.Fs.close(move other)?
+        assert one == file && two == "$file-1"
+
+        let u = url(.Http, "a.example", "/f")
+        let target: Target = .File(file.clone())
+        let r = request(u, [])
+        assert prepare(mut r, target, false)? == 0
+        assert rush.core.header(r.headers, "accept-encoding") == Option.Some("identity")
+        let d = begin(u, answer(200, [header("Content-Length", "10")]), target, 0, .Quiet)?
+        put(mut d, "01234")
+        abort(move d)
+
+        // The rest arrives with 206.
+        let more = request(u, [])
+        let have = prepare(mut more, target, true)?
+        assert have == 5
+        assert rush.core.header(more.headers, "range") == Option.Some("bytes=5-")
+        let e = begin(u, answer(206, [header("Content-Range", "bytes 5-9/10"), header("Content-Length", "5")]), target, have, .Quiet)?
+        put(mut e, "567")
+        put(mut e, "89")
+        let done = finish(move e)?
+        assert done.bytes == 10 && std.sys.Fs.read_text(file)? == "0123456789"
+
+        // Complete already.
+        let f = begin(u, answer(416, [header("Content-Range", "bytes */10")]), target, 10, .Quiet)?
+        assert finish(move f)?.bytes == 10
+
+        // Answers that don't continue the file leave it alone.
+        for head in [answer(404, []), answer(206, []), answer(206, [header("Content-Range", "bytes 0-9/10")]), answer(206, [header("Content-Range", "bytes 10-12/99")]), answer(206, [header("Content-Range", "x")]), answer(206, [header("Content-Range", "bytes 10-18446744073709551615/*")]), answer(416, [header("Content-Range", "bytes */12")])] {
+            let refused = try { let g = begin(u, head, target, 10, .Quiet)?; abort(move g); false } catch { StoreError.Resume { .. } => true, _ => false }
+            assert refused
+        }
+        assert std.sys.Fs.read_text(file)? == "0123456789"
+
+        // The server ignores Range: start again.
+        let h = begin(u, answer(200, [header("Content-Length", "3")]), target, 10, .Quiet)?
+        put(mut h, "new")
+        let _ = finish(move h)?
+        assert std.sys.Fs.read_text(file)? == "new"
+    }
+}
+
+test "progress is shown and always comes to an end" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.seconds(0))
+        let u = url(.Http, "a.example", "/f")
+        let d = begin(u, answer(200, [header("Content-Length", "4000000")]), .Stdout, 0, .Live)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let mega = Vec.filled<u8>(1_000_000, 120)
+        put(mut d, mega)
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Downloading 4.00 MB to \"<stdout>\"\n\r0 B of 4.00 MB  0%\x1b[K\r1.00 MB of 4.00 MB  25%  1.00 MB/s  0:04 left\x1b[K"
+        std.sys.Stdio.Capture.clear_stderr()
+        let short = try { let _ = finish(move d)?; "" } catch { e => message(e) }
+        assert short == "incomplete download of <stdout>: 1.00 MB of 4.00 MB received"
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[K"
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 1_000_000
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let l = begin(u, answer(200, []), .File("/f"), 0, .Lines)?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        put(mut l, "abcd")
+        let _ = finish(move l)?
+        assert std.sys.Stdio.Capture.stderr_text()? == "Downloading to \"/f\"\nDone. 4 B in 2.00s (2 B/s)\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        abort(begin(u, answer(200, []), .File("/f"), 0, .Lines)?)
+        assert std.sys.Stdio.Capture.stderr_text()? == "Downloading to \"/f\"\nStopped. 0 B kept in \"/f\"\n"
+    }
+}
+
+test "sizes and times" {
+    assert size_text(999) == "999 B"
+    assert size_text(1000) == "1.00 kB"
+    assert size_text(999_999) == "1.00 MB"
+    assert size_text(std.u64.MAX) == "18.45 EB"
+    assert clock_text(3661) == "1:01:01"
+    assert clock_text(std.u64.MAX) == "more than 99 hours"
+    assert progress_line(5, 0, .Some(0), 1).starts_with("5 B of 0 B")
+    assert progress_line(std.u64.MAX, 0, .Some(1), 1).contains("100%")
+}
+
+test "random input never traps" (_seed: u64, mut t: std.Tape) {
+    let set: [u8] = ";=\"'\\/*%2.:-,  aAdomainpathexpires09\t\n#"
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.pick(60) {
+        let k = t.pick(set.len + 2)
+        if k < set.len { out.push_byte(set[k]) } else { out.push_str("é") }
+    }
+    let s = out.to_str()?
+    let u = url(.Http, "a.example", s)
+    let c: Vec<Cookie> = []
+    let _ = set_cookie(mut c, s, u, NOW)
+    add_given(mut c, s, u, NOW)
+    let _ = cookie_line(c, u, NOW)
+    let _ = parse_cookie_date(s)
+    let _ = find_netrc(s, "a")
+    let _ = parse_range("bytes $s")
+    let _ = parse_range(s)
+    let _ = complete_length(answer(416, [header("Content-Range", "bytes */$s")]))
+    let name = file_name(u, answer(200, [header("Content-Disposition", "x; filename=$s")]))
+    assert !name.is_empty() && !name.starts_with(".") && !name.contains("/")
+}

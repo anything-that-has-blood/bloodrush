@@ -63,8 +63,8 @@ Network:
       --offline               print the request without sending it
       --timeout TIME          seconds, or a time such as 500ms; default no limit
       --connect-timeout TIME  default 5s
-      --verify VALUE          yes, no or the path of a CA bundle
-      --insecure              same as --verify=no
+      --verify VALUE          yes, or the path of a CA file; https cannot skip the check
+      --insecure              not possible for https yet: use --verify=CA_FILE
       --proxy PROTOCOL:URL    use a proxy for http, https or all requests, such
                               as all:socks5://user:password@localhost:1080;
                               http://, socks5:// or socks5h:// (the proxy looks
@@ -120,8 +120,8 @@ Request:
 Network:
   -t, --timeout TIME          for each request; default no limit
       --connect-timeout TIME  default 5s
-      --insecure              accept any certificate
-      --verify VALUE          yes, no or the path of a CA bundle
+      --insecure              not possible for https yet: use --verify=CA_FILE
+      --verify VALUE          yes, or the path of a CA file; https cannot skip the check
       --proxy PROTOCOL:URL    --unix-socket PATH
       --http2                 use HTTP/2
       --default-scheme SCHEME --path-as-is
