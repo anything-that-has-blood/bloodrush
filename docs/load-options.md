@@ -15,7 +15,7 @@ bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
 | `-q N` | Requests per second for the whole test. No limit by default. |
 | `--latency-correction` | Measures from the time a request was due. Needs `-q`. |
 | `--disable-keepalive` | Opens a new connection for each request |
-| `--worker-threads=N` | Number of threads. By default one for every 8 connections, at most `3` for `http://` and `6` for `https://`. |
+| `--worker-threads=N` | Number of threads. By default one for every 4 connections, at most `3` for `http://` and `6` for `https://`. |
 
 ## Report
 

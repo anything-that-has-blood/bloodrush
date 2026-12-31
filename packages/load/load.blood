@@ -96,7 +96,7 @@ pub fn run(load: rush.core.Load) -> Stats
 /// One thread sends some 180,000 requests a second, and most of the time is spent in the kernel: more
 /// threads than needed only take cores from a server on the same machine. TLS handshakes need more of the
 /// processor. `--worker-threads` overrides it.
-priv fn usual_threads(connections: u64, https: bool) -> u64 { std.num.clamp(connections / 8, 1u64, if https { 6 } else { 3 }) }
+priv fn usual_threads(connections: u64, https: bool) -> u64 { std.num.clamp(connections / 4, 1u64, if https { 6 } else { 3 }) }
 
 priv fn show_target(r: rush.core.Request) -> str {
     let host = if r.url.host.contains(":") { "[${r.url.host}]" } else { r.url.host.clone() }
