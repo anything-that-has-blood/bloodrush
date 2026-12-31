@@ -2,7 +2,7 @@
 /// It is no part of the tool: Bloodrush has no server.
 ///
 /// The path selects the behaviour: `/` answers 200 with a fixed body, `/chunked` in chunks, `/close`
-/// closes after the response, `/until-close` ends the body by closing, `/drop` closes without a
+/// closes after the response, `/stay` says that it will and doesn't, `/until-close` ends the body by closing, `/drop` closes without a
 /// response, `/hang` never answers, `/slow` answers after 30 ms, `/garbage` is not HTTP, `/continue` sends a 103 first, `/404`
 /// answers with that status, `/split` sends one byte at a time.
 namespace rush.bench
@@ -175,6 +175,7 @@ priv fn reply(fd: std.os.Fd, path: str, replies: Replies) -> Next needs { std.sy
     match path {
         "/chunked" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n8\r\n, world!\r\n0\r\nX-End: yes\r\n\r\n")?; .Keep },
         "/close" => { std.sys.Net.send(fd, replies.close.view_of())?; .Close },
+        "/stay" => { std.sys.Net.send(fd, replies.close.view_of())?; .Keep },
         "/until-close" => { std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\n\r\nall of this")?; .Close },
         "/slow" => { std.sys.Clock.sleep(std.time.millis(30)); std.sys.Net.send(fd, replies.ok.view_of())?; .Keep },
         "/drop" => .Close,
