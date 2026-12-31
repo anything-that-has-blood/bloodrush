@@ -1,8 +1,8 @@
 # Terminal output on the homepage
 
-`request.txt`, `load.txt` and `offline.txt` are written by hand. They are examples, not measurements, and the homepage says so.
+`request.txt`, `load.txt` and `offline.txt` were recorded from version 0.1.0 against `tests/fixture` on port 8080. `load.txt` is the slowest of three runs on a busy Apple M4 Pro: it shows the format and is not a benchmark.
 
-To replace them, record the real program against a local server and keep the colour sequences:
+To record them again, run the real program against a local server and keep the colour sequences:
 
 ```sh
 bloodrush --pretty=all --print=hb POST :8080/users name=Ada age:=36 > site/samples/request.txt

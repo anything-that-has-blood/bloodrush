@@ -1,7 +1,7 @@
 HTTP/1.1 [32m201 Created[0m
 [36mContent-Type[0m: application/json
 [36mLocation[0m: /users/7
-[36mContent-Length[0m: 31
+[36mContent-Length[0m: 30
 
 {
     [36m"id"[0m: [33m7[0m,

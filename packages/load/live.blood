@@ -17,7 +17,7 @@ fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, widt
     let rate = if elapsed > oldest.0 { (s.completed - oldest.1).to_f64() * 1e9 / (elapsed - oldest.0).to_f64() } else { 0.0 }
     let average = if elapsed == 0 { 0.0 } else { s.completed.to_f64() * 1e9 / elapsed.to_f64() }
     v.erase(mut out)
-    v.row(mut out, width, "${v.target}  ${v.connections} connections, ${v.threads} threads")
+    v.row(mut out, width, "${v.target}  ${v.connections} ${if v.connections == 1 { "connection" } else { "connections" }}, ${v.threads} ${if v.threads == 1 { "thread" } else { "threads" }}")
     let done = s.completed + s.failed()
     match amount {
         .Duration(d) => v.row(mut out, width, "${bar(elapsed, d)}  ${clock(std.num.min(elapsed, d))} of ${clock(d)}"),
