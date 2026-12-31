@@ -1,0 +1,84 @@
+namespace rush.cli
+
+/// The URL written out in full, or the reason why it is refused.
+priv fn shown(u: rush.core.Url) -> str {
+    let scheme = match u.scheme { .Http => "http", .Https => "https" }
+    "$scheme ${u.host} ${u.port} ${u.target}"
+}
+
+priv fn parsed(text: str) -> str {
+    match try parse_url(text, "http") { .Ok(u) => shown(u), .Err(e) => describe(e) }
+}
+
+test "URLs and their short forms" {
+    assert parsed("example.org") == "http example.org 80 /"
+    assert parsed("HTTPS://Example.ORG:8443/A?b#c") == "https example.org 8443 /A?b"
+    assert parsed("://example.org/x") == "http example.org 80 /x"
+    assert parsed(":3000/x") == "http localhost 3000 /x"
+    assert parsed(":3000") == "http localhost 3000 /"
+    assert parsed(":/x") == "http localhost 80 /x"
+    assert parsed(":") == "http localhost 80 /"
+    assert parsed("localhost:3000?q=http://x") == "http localhost 3000 /?q=http://x"
+    assert parsed("example.org?a") == "http example.org 80 /?a"
+    assert parsed("example.org:/a") == "http example.org 80 /a"
+    assert parsed("https://[::1]:8080/a") == "https ::1 8080 /a"
+    assert parsed("[2001:db8::1]") == "http 2001:db8::1 80 /"
+    assert parsed("https://user:p@ss@example.org/a@b") == "https example.org 443 /a@b"
+    assert parsed("bücher.example") == "http xn--bcher-kva.example 80 /"
+    assert shown(parse_url("example.org", "https")?) == "https example.org 443 /"
+}
+
+test "paths are encoded and tidied" {
+    assert parsed("a.org/a b/ü?q=ä \"%zz%20") == "http a.org 80 /a%20b/%C3%BC?q=%C3%A4%20%22%25zz%20"
+    assert parsed("a.org/a/../b/./c/..") == "http a.org 80 /b/"
+    assert parsed("a.org/../../x?../y") == "http a.org 80 /x?../y"
+    assert parsed("a.org//a/.b/..c") == "http a.org 80 //a/.b/..c"
+    let Address { url, .. } = parse_address("a.org/a/../b", "http", true)?
+    assert url.target == "/a/../b"
+}
+
+test "URLs that are refused" {
+    assert parsed("ftp://a.org").contains("only http and https")
+    assert parsed("http://").contains("host is missing")
+    assert parsed("http://:80/").contains("host is missing")
+    assert parsed("::1").contains("needs brackets")
+    assert parsed("http://[::1").contains("not closed")
+    assert parsed("http://[::1]x").contains("expected a port")
+    assert parsed("http://[1.2.3.4]").contains("not an IPv6")
+    assert parsed("a.org:0").contains("not a port")
+    assert parsed("a.org:65536").contains("not a port")
+    assert parsed("a.org:+80").contains("not a port")
+    assert parsed("a b.org").contains("not a host name")
+    assert parsed("a.org\\@b.org").contains("ok") || !parsed("a.org\\@b.org").starts_with("http a.org")
+    assert parsed("a.org\r\nX: y").contains("invalid URL")
+}
+
+test "redirects" {
+    let base = parse_url("https://a.org:444/x/y?q=1", "http")?
+    let to = [
+        ("/z", "https a.org 444 /z"), ("z?a#f", "https a.org 444 /x/z?a"), ("../z", "https a.org 444 /z"), ("?n", "https a.org 444 /x/y?n"),
+        ("", "https a.org 444 /x/y?q=1"), ("//b.org/c", "https b.org 443 /c"), ("http://b.org", "http b.org 80 /"), ("/a b", "https a.org 444 /a%20b"),
+        ("#f", "https a.org 444 /x/y?q=1"), ("http://u:p@b.org/", "http b.org 80 /"), ("./t:x", "https a.org 444 /x/t:x"),
+    ]
+    for case in to { assert shown(resolve(base, case.0)?) == case.1 }
+    assert (try resolve(base, "ftp://b.org")).is_err()
+    assert (try resolve(base, "javascript:alert(1)")).is_err()
+    assert (try resolve(base, "http://")).is_err()
+}
+
+test "the Host header" {
+    assert host_header(parse_url("http://a.org", "http")?) == "a.org"
+    assert host_header(parse_url("https://a.org:80", "http")?) == "a.org:80"
+    assert host_header(parse_url("http://[::1]:3000", "http")?) == "[::1]:3000"
+}
+
+test "durations and counts" {
+    assert parse_duration("0") == .Some(0)
+    assert parse_duration("1.5") == .Some(1_500_000_000)
+    assert parse_duration("1h2m3s4ms5us6ns") == .Some(3_723_004_005_006)
+    assert parse_duration("1.2.3") == .None
+    assert parse_duration("") == .None
+    assert parse_count("3K") == .Some(3000)
+    assert parse_count("k") == .None
+    assert parse_count("1.5k") == .None
+}
