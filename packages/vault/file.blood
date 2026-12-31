@@ -1,0 +1,134 @@
+namespace rush.vault
+
+priv const MAX_FILE: u64 = 16 << 20
+priv const VERSION: u64 = 1
+priv const NONCE_LEN: u64 = 12
+
+/// One secret or token. `expires` is wall time in nanoseconds.
+@derive(std.Json)
+priv struct Entry { project: str, env: Option<str>, token: bool, name: str, value: str, expires: Option<i64> }
+
+/// `vault.json`. `data` is the JSON text of all entries, encrypted as a whole, so the file does not show names either.
+@derive(std.Json)
+priv struct Sealed { version: u64, nonce: str, data: str }
+
+priv struct Vault { key: Vec<u8>, entries: Vec<Entry> }
+
+/// The same directory as in `rush.store`.
+priv fn config_dir() -> str needs { std.sys.Env } fails { VaultError } {
+    if std.sys.Env.var_non_empty("BLOODRUSH_CONFIG_DIR") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(base) {
+        // The XDG specification says to ignore a relative path.
+        if base.starts_with("/") { return std.path.join(base, "bloodrush") }
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .NoHome }
+    std.path.join(home, ".config/bloodrush")
+}
+
+priv fn vault_path(dir: str) -> str { std.path.join(dir, "vault.json") }
+
+/// Waits for other processes that write. Readers need no lock, because the file is replaced in one step.
+priv fn lock_vault(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { VaultError } {
+    let path = vault_path(dir)
+    std.sys.Fs.lock_path(path) catch { e => fail io_error(path, e) }
+}
+
+/// Without a file there are no entries, and no key is needed.
+priv fn read_vault(dir: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VaultError } {
+    match open_vault(dir)? {
+        .Some(v) => v.entries,
+        .None => [],
+    }
+}
+
+/// `.None` if there is no file yet.
+priv fn open_vault(dir: str) -> Option<Vault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VaultError } {
+    let path = vault_path(dir)
+    let .Some(bytes) = read_optional(path)? else { return .None }
+    let .Some(key) = find_key(dir)? else {
+        fail .Key { detail: "$path exists, but its key is neither in ${key_path(dir)} nor in the keychain. Restore the key, or delete the vault and set the secrets again" }
+    }
+    let entries = unseal(path, bytes, key)?
+    .Some(Vault { key, entries })
+}
+
+priv fn write_vault(dir: str, vault: Vault) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let nonce = random(NONCE_LEN)?
+    write_private(vault_path(dir), std.bytes.of_str(seal(vault.entries, vault.key, nonce)?))?
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    std.sys.Random.bytes(n) catch { _ => fail .Key { detail: "the system gives no random numbers" } }
+}
+
+/// The version is authenticated with the data, so it can't be changed in the file.
+priv fn header(version: u64) -> str { "bloodrush vault $version" }
+
+priv fn seal(entries: Vec<Entry>, key: [u8], nonce: [u8]) -> str fails { VaultError } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(header(VERSION)), std.bytes.of_str(std.json.encode(entries)), mut out) catch { e => fail .Key { detail: "cannot encrypt: $e" } }
+    let text = std.json.encode(Sealed { version: VERSION, nonce: std.enc.base64_str(nonce, .Standard), data: std.enc.base64_str(out, .Standard) })
+    "$text\n"
+}
+
+priv fn unseal(path: str, bytes: [u8], key: [u8]) -> Vec<Entry> fails { VaultError } {
+    let file = std.json.decode_bytes<Sealed>(bytes) catch { _ => fail .Locked { path: path.clone() } }
+    if file.version > VERSION { fail .Io { path: path.clone(), detail: "written by a newer version of Bloodrush" } }
+    try {
+        let nonce = std.enc.base64_decode_vec(std.bytes.of_str(file.nonce), .Standard)?
+        let data = std.enc.base64_decode_vec(std.bytes.of_str(file.data), .Standard)?
+        let plain = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(key, nonce, std.bytes.of_str(header(file.version)), data, mut plain)?
+        std.json.decode_bytes<Vec<Entry>>(plain)?
+    } catch { _ => fail .Locked { path: path.clone() } }
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> VaultError {
+    VaultError.Io { path: path.clone(), detail: std.sys.IoKind.message(e.kind) }
+}
+
+/// Reads a file; `.None` if there is none.
+priv fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { VaultError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail io_error(path, e)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Replaces the file in one step. Only the user can read it. A link is kept: the file it names is replaced.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { VaultError } {
+    let target = std.sys.Fs.resolve(path) catch { e => {
+        if !(e.kind is .NotFound) { fail io_error(path, e) }
+        path.clone()
+    } }
+    let file = std.sys.AtomicFile.create(target, 0o600) catch { e => fail io_error(path, e) }
+    file.write_all(bytes) catch { e => {
+        std.sys.AtomicFile.abort(move file)
+        fail io_error(path, e)
+    } }
+    std.sys.AtomicFile.commit(move file) catch { e => fail io_error(path, e) }
+}
+
+/// Creates missing directories above `path`, open to the user only.
+priv fn make_private_dirs(path: str) needs { std.sys.Fs } fails { VaultError } {
+    let b: [u8] = path
+    let missing: Vec<str> = []
+    let end = std.bytes.rfind_byte(b, '/') ?? 0
+    while end > 0 {
+        let dir = path[0..end].clone()
+        if std.sys.Fs.exists(dir) catch { e => fail io_error(dir, e) } { break }
+        missing.push(dir)
+        end = std.bytes.rfind_byte(b[0..end], '/') ?? 0
+    }
+    while missing.len() > 0 {
+        let last = missing.len() - 1
+        std.sys.Fs.create_dir_mode(missing[last], 0o700) catch { e => {
+            // Another process may have been faster.
+            if !(e.kind is .Exists) { fail io_error(missing[last], e) }
+        } }
+        missing.truncate(last)
+    }
+}
