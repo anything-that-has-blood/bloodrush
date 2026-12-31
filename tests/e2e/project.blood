@@ -105,6 +105,13 @@ fn project_cases() -> Vec<Case> {
         Case { exact: .Some("{\"text\":\"hello big world\"}\n"), ..cmd("run: a value never becomes two words", ["run", "greet", "--select", "body"]) },
         Case { exact: .Some("{\"text\":\"{{who}}\"}\n"), ..cmd("run: a literal placeholder", ["run", "literal", "--select", "body"]) },
 
+        Case { out: ["GET /raw"], stdin: .Open, at_most_ms: 3000, ..cmd("run: does not wait for an open pipe", ["run", "who"]) },
+        Case { out: ["GET /raw", "GET /raw", "GET /raw"], then: "; printf '1\\n2\\n' | while read i; do bloodrush run who; done", ..cmd("run: leaves stdin to a loop", ["run", "who"]) },
+        Case { out: ["POST /raw", "\r\n\r\nfrom a pipe"], stdin: .Text("from a pipe"), ..cmd("run: @- is stdin", ["run", "who", "@-"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush run NAME --env staging"], ..cmd("run: --env in front of it", ["--env", "staging", "run", "who"]) },
+        Case { out: ["bloodrush: an HTTP client", "@- "], ..cmd("help: without dashes", ["help"]) },
+        Case { exact: .Some("a  example.org\n"), cd: "mark", files: [("mark/bloodrush.toml", "\u{feff}[request.a]\r\nsend = \"example.org\"\r\n")], ..cmd("file: from an editor on Windows", ["run"]) },
+
         Case { out: ["X-Who: Ada\r\n"], ..cmd("run: without an environment", ["run", "who"]) },
         Case { out: ["X-Who: Grace\r\n"], ..cmd("run: --env", ["run", "who", "--env", "staging"]) },
         Case { out: ["X-Who: Grace\r\n"], env: ["BLOODRUSH_ENV=staging"], ..cmd("run: BLOODRUSH_ENV", ["run", "who"]) },
@@ -150,6 +157,14 @@ password = "{{secret.password}}"
 
 [auth.fixed]
 token = "{{secret.password}}"
+
+[auth.secret-user]
+user = "{{secret.user}}"
+password = "x"
+
+[request.secret-user]
+send = "{{base}}/raw"
+auth = "secret-user"
 
 [request.key]
 send = "POST {{base}}/echo key={{secret.api-key}}"
@@ -201,6 +216,9 @@ fn vault_cases() -> Vec<Case> {
         Case { stdin: .Text("s3cr3t-word"), ..cmd("vault: set without a newline at the end", ["vault", "set", "password"]) },
         Case { out: ["api-key", "password"], out_not: ["it's", "s3cr3t-word"], ..cmd("vault: list shows no values", ["vault", "list"]) },
         Case { out: ["-rw-------"], out_not: ["-rw-r"], then: "; ls -l {dir}/.config/bloodrush", ..cmd("vault: only the user can read its files", ["vault", "list"]) },
+        Case { code: 1, stdin: .Open, at_most_ms: 3000, err: ["invalid name"], ..cmd("vault: set refuses a wrong name before it reads the value", ["vault", "set", "a/b"]) },
+        Case { code: 1, cd: "../empty", files: [("../empty/bloodrush.toml", "[env.staging]\n")], stdin: .Text("x"), err: ["did you mean \"staging\""], ..cmd("vault: set refuses an environment that is not there", ["vault", "set", "a", "--env", "stagin"]) },
+        Case { code: 1, exact: .Some(""), env: ["BLOODRUSH_SECRET_USER=ada:s3cr3t"], err: ["[auth.secret-user]"], err_not: ["s3cr3t"], ..cmd("vault: a colon in a user can't move into the password", ["run", "secret-user"]) },
         Case { code: 1, err_not: ["hunter2"], ..cmd("vault: a value as an argument is refused and not repeated", ["vault", "set", "other", "hunter2"]) },
 
         Case { exact: .Some("$SECRET\n"), then: "| sed 's/^{\"key\":\"//; s/\"}$$//; s/\\\\\\(.\\)/\\1/g'", ..cmd("vault: a secret arrives unchanged", ["run", "key", "--select", "body"]) },
@@ -278,6 +296,39 @@ command = "true"
 
 [auth.long]
 command = "head -c 300000 /dev/zero"
+
+[auth.slow]
+command = "echo made >> made.txt; sleep 0.5; echo slow-token"
+
+[auth.daemon]
+command = "sleep 5 & echo daemon-token"
+
+[auth.endless]
+command = "yes"
+
+[auth.twin]
+command = "cd twin; bloodrush run who --select headers.x-from"
+
+[request.slow]
+send = "{{base}}/raw"
+auth = "slow"
+
+[request.daemon]
+send = "{{base}}/raw"
+auth = "daemon"
+
+[request.endless]
+send = "{{base}}/raw"
+auth = "endless"
+
+[request.twin]
+send = "{{base}}/raw"
+auth = "twin"
+
+[load.refused]
+request = "closed"
+options = "-n 20 -c 2"
+expect.success = 100
 
 [request.login]
 send = "POST {{base}}/login user=ada"
@@ -388,6 +439,15 @@ fn token_cases() -> Vec<Case> {
         revoke(),
         Case { out: ["checked"], ..cmd("token: test renews it too", ["test", "checked"]) },
         so_far(11, 8),
+        Case { code: 1, out: ["FAIL", "0% of the requests", "401: 20 responses", "--refresh"], ..cmd("token: a load test says that it was refused", ["test", "refused"]) },
+        Case { code: 1, out: ["FAIL", "401: 20 responses"], out_not: ["--refresh"], ..cmd("token: and does not ask for --refresh twice", ["test", "refused", "--refresh"]) },
+
+        Case { exact: .Some("made\n"), then: "& bloodrush run slow -qq; wait; cat made.txt", ..cmd("token: two processes make one", ["run", "slow", "-qq"]) },
+        Case { out: ["Bearer daemon-token\r\n"], at_most_ms: 3000, ..cmd("token: a program in the background holds nothing up", ["run", "daemon"]) },
+        Case { code: 1, exact: .Some(""), at_most_ms: 5000, err: ["[auth.endless]", "far more than a token"], ..cmd("token: a command that never stops printing", ["run", "endless"]) },
+        Case { files: [("twin/bloodrush.toml", "[auth.twin]\ncommand = \"echo inner\"\n[request.who]\nsend = \"POST {http}/users headers[x-from]=twin-token\"\nauth = \"twin\"\n")], out: ["Bearer twin-token\r\n"], ..cmd("token: another project may use the same name", ["run", "twin"]) },
+        Case { cd: "changed", files: [("changed/bloodrush.toml", "[auth.a]\ncommand = \"echo as-ada\"\n[request.r]\nsend = \"{http}/raw\"\nauth = \"a\"\n")], out: ["Bearer as-ada\r\n"], ..cmd("token: made by one command", ["run", "r"]) },
+        Case { cd: "changed", files: [("changed/bloodrush.toml", "[auth.a]\ncommand = \"echo as-bob\"\n[request.r]\nsend = \"{http}/raw\"\nauth = \"a\"\n")], out: ["Bearer as-bob\r\n"], ..cmd("token: is not used after the command changed", ["run", "r"]) },
     ]
 }
 
@@ -413,6 +473,18 @@ body.tags = ["a", "b"]
 send = "{{base}}/status/404"
 [request.bad-status.expect]
 status = 201
+
+[request.either]
+send = "{{base}}/status/404"
+expect.status = [200, 404]
+
+[request.leak]
+send = "POST {{base}}/users t={{secret.long}}"
+expect.body.t = "x"
+
+[request.piped]
+send = "POST {{base}}/users @-"
+expect.status = 201
 
 [request.bad-header]
 send = "{{base}}/json"
@@ -479,6 +551,10 @@ fn test_cases() -> Vec<Case> {
     [
         Case { files: [("bloodrush.toml", TESTS)], out: ["good", "201"], out_not: ["FAIL", "bad-"], ..cmd("test: passes", ["test", "good"]) },
         Case { code: 1, out: ["FAIL", "bad-status", "404", "201"], ..cmd("test: a wrong status", ["test", "bad-status"]) },
+        Case { out: ["either", "404"], ..cmd("test: one of several statuses", ["test", "either"]) },
+        Case { code: 1, out: ["FAIL", "body t is \"***\""], out_not: ["s3cr3t"], env: ["BLOODRUSH_SECRET_LONG=s3cr3t\"/${"x".repeat(300)}"], ..cmd("test: a long secret in a response is hidden", ["test", "leak"]) },
+        Case { code: 1, stdin: .Open, at_most_ms: 3000, out: ["FAIL", "standard input"], ..cmd("test: never reads stdin", ["test", "piped"]) },
+        Case { code: 1, err: ["bloodrush run NAME"], ..cmd("test: an option of a request", ["test", "-v", "good"]) },
         Case { code: 1, out: ["FAIL", "bad-header", "text/html"], ..cmd("test: a wrong header", ["test", "bad-header"]) },
         Case { code: 1, out: ["FAIL", "bad-header", "x-missing"], ..cmd("test: a missing header", ["test", "bad-header"]) },
         Case { code: 1, out: ["FAIL", "bad-body", "name", "Bob"], ..cmd("test: a wrong value in the body", ["test", "bad-body"]) },

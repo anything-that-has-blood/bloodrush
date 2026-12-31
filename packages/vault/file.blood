@@ -4,9 +4,9 @@ priv const MAX_FILE: u64 = 16 << 20
 priv const VERSION: u64 = 1
 priv const NONCE_LEN: u64 = 12
 
-/// One secret or token. `expires` is wall time in nanoseconds.
+/// One secret, or the token that `command` printed. `expires` is wall time in nanoseconds.
 @derive(std.Json)
-priv struct Entry { project: str, env: Option<str>, token: bool, name: str, value: str, expires: Option<i64> }
+priv struct Entry { project: str, env: Option<str>, token: bool, name: str, value: str, expires: Option<i64>, command: Option<str> }
 
 /// `vault.json`. `data` is the JSON text of all entries, encrypted as a whole, so the file does not show names either.
 @derive(std.Json)

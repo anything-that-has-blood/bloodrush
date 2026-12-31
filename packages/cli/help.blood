@@ -5,28 +5,28 @@ pub fn help() -> str {
     r#"bloodrush: an HTTP client and load generator for the terminal
 
 Usage:
-  bloodrush [OPTIONS] [METHOD] URL [ITEM...]        send one request
-  bloodrush load [OPTIONS] [METHOD] URL [ITEM...]   send it many times and measure
-                                                    (see bloodrush load --help)
-  bloodrush run [NAME] [OPTION|ITEM...]             send a request saved in
-                                                    bloodrush.toml, or list them
-  bloodrush test [NAME...]                          check the saved requests
-  bloodrush vault set|get|remove|list               keep secrets for them
-                                                    (run, test and vault have
-                                                    a --help of their own)
+  bloodrush [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
+                                       send one request
+  bloodrush load ...                   send it many times and measure
+  bloodrush run [NAME] ...             send a request saved in bloodrush.toml, or
+                                       list them
+  bloodrush test [NAME...]             check the saved requests
+  bloodrush vault set|get|remove|list  keep secrets for them
+  load, run, test and vault have a --help of their own.
 
 METHOD is GET, or POST when there is data. Any other works too, such as PURGE;
 one with a hyphen must be in upper case, such as M-SEARCH.
 URL can leave out http://, and :3000/path is short for
 http://localhost:3000/path.
 
-Items:
+After the URL:
   Name:value       request header            Name:@file     value from a file
   Name:            leave a header out        Name;          send it empty
   name==value      URL parameter             name==@file    value from a file
   name=value       JSON string or form field name=@file     text of a file
   name:=json       number, true, [..], {..}  name:=@file    JSON from a file
   name@file        upload, with --form       @file          the file is the body
+                                             @-             stdin is the body
   a[b][0]=x        nested JSON; a[]=x appends
   A backslash escapes a separator: name\:x=value. -- ends the options.
 
@@ -39,7 +39,8 @@ Body:
   -x, --compress              compress the body with Deflate if that makes it
                               smaller; -xx always
       --chunked               send the body with chunked transfer encoding
-  -I, --ignore-stdin          do not read the body from stdin
+  -I, --ignore-stdin          do not read the body from stdin; without it, piped
+                              input is the body if nothing else gives one
 
 Output:
   -p, --print WHAT            H request headers, B request body, h response
@@ -102,9 +103,9 @@ pub fn help_load() -> str {
     r#"bloodrush load: send a request many times and measure the answers
 
 Usage:
-  bloodrush load [OPTIONS] [METHOD] URL [ITEM...]
+  bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 
-METHOD, URL and ITEM are those of a single request; see bloodrush --help.
+The request is written like a single one; see bloodrush --help.
 Load only servers that you may load.
 
 Load:
@@ -126,15 +127,14 @@ Output:
 Request:
   -j, --json  -f, --form  --multipart  --boundary TEXT  --raw TEXT
   -x, --compress  --chunked  -I, --ignore-stdin
-  -a, --auth USER:PASSWORD    -A, --auth-type basic|digest|bearer
+  -a, --auth USER:PASSWORD    -A, --auth-type basic|bearer
 
 Network:
   -t, --timeout TIME          for each request; default no limit
       --connect-timeout TIME  default 5s
       --insecure              not possible for https yet: use --verify=CA_FILE
       --verify VALUE          yes, or the path of a CA file; https cannot skip the check
-      --proxy PROTOCOL:URL    --unix-socket PATH
-      --http2                 use HTTP/2
+      --proxy PROTOCOL:URL    an http:// proxy, for http:// requests
       --default-scheme SCHEME --path-as-is
 
   -h, --help                  show this text
@@ -152,10 +152,12 @@ priv fn help_run() -> str {
 
 Usage:
   bloodrush run                              list the requests and load tests
-  bloodrush run NAME [OPTION|ITEM...]        send one
+  bloodrush run NAME [OPTIONS] [HEADER|PARAMETER|FIELD|FILE...]
+                                             send one
 
 A saved request is a command line, and what follows NAME is added to its end. A
-JSON field given again replaces the saved one.
+JSON field given again replaces the saved one. Stdin is read only for @-, which
+sends it as the body.
 
 Options:
       --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
@@ -168,6 +170,7 @@ Examples:
   bloodrush run create-user name=Bob
   bloodrush run create-user --env staging -v
   bloodrush run create-user --offline
+  cat users.json | bloodrush run import @-
 "#
 }
 

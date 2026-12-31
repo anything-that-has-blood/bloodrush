@@ -25,10 +25,10 @@ pub struct Listed { pub name: str, pub kind: Kind, pub send: str, pub has_expect
 @derive(Eq, Show)
 pub struct TokenCommand { pub name: str, pub command: str, pub lifetime: Option<u64> }
 
-/// Times are nanoseconds and upper limits. A header must contain its text, a value of the body must be equal: `body` is
+/// Any status of the list is right, and all if it is empty. Times are nanoseconds and upper limits. A header must contain its text, a value of the body must be equal: `body` is
 /// a path for `rush.render.select` and the JSON text of the value.
 pub struct Expect {
-    pub status: Option<u16> = .None, pub time: Option<u64> = .None, pub headers: Vec<(str, str)> = [], pub body: Vec<(str, str)> = [],
+    pub status: Vec<u16> = [], pub time: Option<u64> = .None, pub headers: Vec<(str, str)> = [], pub body: Vec<(str, str)> = [],
     /// For load tests: the lowest share of successful requests in percent, the lowest rate, and percentiles in millionths.
     pub success: Option<f64> = .None, pub rate: Option<f64> = .None, pub latency: Vec<(u64, u64)> = [],
 }
@@ -50,8 +50,8 @@ priv struct Var { name: str, value: Vec<Piece> }
 
 priv struct Environment { name: str, vars: Vec<Var> }
 
-/// Fixed credentials are options of the command line already.
-priv enum Way { Command(TokenCommand), Options(Vec<Vec<Piece>>) }
+/// Fixed credentials are options of the command line already. `user` is empty for a token.
+priv enum Way { Command(TokenCommand), Options { words: Vec<Vec<Piece>>, user: Vec<Piece> } }
 
 priv struct Auth { name: str, way: Way }
 
@@ -71,7 +71,11 @@ pub fn open(start: str) -> Project needs { std.sys.Fs } fails { ProjectError } {
         let found: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, MAX_FILE)?) } catch {
             e => { if e.kind is .NotFound { .None } else { fail io_error(path, e) } }
         }
-        if found is .Some(bytes) { return read(bytes, dir, path)? }
+        if found is .Some(bytes) {
+            // Some editors on Windows begin a file with a byte order mark.
+            let text: [u8] = bytes
+            return read(if text.starts_with([0xef, 0xbb, 0xbf]) { text[3..] } else { text }, dir, path)?
+        }
         dir = std.path.parent(dir) ?? { break }
     }
     fail .NotFound { dir: first }
@@ -85,6 +89,9 @@ priv fn io_error(path: str, e: std.sys.IoError) -> ProjectError {
 pub fn Project.list(p: Project) -> Vec<Listed> {
     [Listed { name: s.name.clone(), kind: s.kind, send: s.shown.clone(), has_expect: s.expect.is_some() } for s in p.saved]
 }
+
+/// Fails if there is no `[env.NAME]` for it.
+pub fn Project.check_env(p: Project, env: Option<str>) fails { ProjectError } { let _ = variables(p, env)? }
 
 /// The names of the `{{secret.NAME}}` that `expand` will need, each once.
 pub fn Project.secrets(p: Project, name: str, env: Option<str>) -> Vec<str> fails { ProjectError } {
@@ -112,21 +119,27 @@ pub fn Project.expand(p: Project, name: str, env: Option<str>, secrets: [(str, s
     let args: Vec<str> = []
     for word in command_line(p, s) {
         let arg = ""
-        for piece in word {
-            match piece {
-                .Text(t) => arg.push(t),
-                .Name(n) => if n.starts_with("secret.") || n.starts_with("$") { arg.push(rush.core.literal(outside(n, secrets)?)) } else {
-                    for inner in variable(p, vars, n)? {
-                        match inner { .Text(t) => arg.push(rush.core.literal(t)), .Name(o) => arg.push(rush.core.literal(outside(o, secrets)?)) }
-                    }
-                },
-            }
-        }
+        for piece in word { match piece { .Text(t) => arg.push(t), .Name(n) => arg.push(rush.core.literal(value_of(p, vars, secrets, n)?)) } }
         args.push(arg)
     }
     let token: Option<TokenCommand> = .None
-    if auth_of(p, s) is .Some(.Command(c)) { token = .Some(c) }
+    match auth_of(p, s) {
+        .Some(.Command(c)) => token = .Some(c),
+        .Some(.Options { user, .. }) => for piece in user {
+            // The first colon begins the password, so a part of the name would become one.
+            if piece is .Name(n) && value_of(p, vars, secrets, n)?.contains(":") { fail .Format { path: p.path.clone(), line: 0, detail: "the value of {{$n}} has a \":\", which the user of [auth.${s.auth ?? ""}] can't contain" } }
+        },
+        .None => {}
+    }
     Expanded { kind: s.kind, args, token, expect: s.expect.clone() ?? Expect {} }
+}
+
+/// The value of a placeholder.
+priv fn value_of(p: Project, vars: [Var], secrets: [(str, str)], name: str) -> str needs { std.sys.Env } fails { ProjectError } {
+    if name.starts_with("secret.") || name.starts_with("$") { return outside(name, secrets)? }
+    let out = ""
+    for inner in variable(p, vars, name)? { match inner { .Text(t) => out.push(t), .Name(o) => out.push(outside(o, secrets)?) } }
+    out
 }
 
 /// The whole command line without the token of a command. Credentials come before the request, so later options win.
@@ -134,7 +147,7 @@ priv fn command_line(p: Project, s: Saved) -> Vec<Vec<Piece>> {
     let words: Vec<Vec<Piece>> = []
     if s.kind == .Load { words.push([.Text("load")]) }
     words.append_cloned(s.options)
-    if auth_of(p, s) is .Some(.Options(options)) { words.append_cloned(options) }
+    if auth_of(p, s) is .Some(.Options { words: options, .. }) { words.append_cloned(options) }
     words.append_cloned(s.send)
     words
 }

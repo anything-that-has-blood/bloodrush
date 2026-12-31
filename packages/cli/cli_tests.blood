@@ -68,7 +68,7 @@ test "the method is optional and follows from the data" {
         assert refused(["POST"]).starts_with("a URL is needed")
         assert refused(["load"]).contains("bloodrush load [OPTIONS]")
         assert refused(["-v", "load", "example.org"]).starts_with("`load` must be the first word")
-        assert refused(["-v", "run", "login"]) == "`run` must be the first word: bloodrush run NAME [OPTION|ITEM...]"
+        assert refused(["-v", "run", "login"]) == "`run` must be the first word: bloodrush run NAME [OPTIONS] [HEADER|PARAMETER|FIELD|FILE...]"
         assert refused(["GET", "http://a", "http://b"]).contains("there is a URL already")
     }
 }
@@ -88,7 +88,7 @@ test "a method may have a hyphen, digits or an underscore" {
         assert send(["my-host", "name=Ada"])?.request.method == "POST"
         assert send(["localhost", "X-A:1"])?.request.url.host == "localhost"
         assert send(["M-SEARCH"])?.request.url.host == "m-search"
-        assert refused(["m-search", "example.org"]).contains("invalid item 'example.org'")
+        assert refused(["m-search", "example.org"]).contains("invalid argument 'example.org'")
         assert load(["load", "M-SEARCH", ":3000"])?.request.method == "M-SEARCH"
         assert head(send(["M-SEARCH", ":3000"])?.request, "Content-Length") == "0"
         for method in ["HEAD", "OPTIONS", "TRACE"] { assert head(send([method.clone(), ":3000"])?.request, "Content-Length") == "(none)" }
@@ -123,7 +123,7 @@ test "headers are replaced, left out, sent empty and repeated" {
         assert refused(["example.org", "a b:c"]).contains("not a header name")
         assert refused(["example.org", "X:a\r\nY: b"]).contains("line breaks")
         assert refused(["example.org", ":x"]).contains("not a header name")
-        assert refused(["example.org", "nothing"]).contains("invalid item 'nothing'")
+        assert refused(["example.org", "nothing"]).contains("invalid argument 'nothing'")
     }
 }
 
@@ -135,7 +135,7 @@ test "a backslash escapes separators" {
         assert json([r"path=C:\dir\new"]) == r#"{"path":"C:\\dir\\new"}"#
         assert json([r"é\=ü=ß\é"]) == r#"{"é=ü":"ß\\é"}"#
         assert send(["--", "example.org", "-x=1"])?.request.body.len() == 10
-        assert refused([r"example.org", r"a\"]).contains("invalid item")
+        assert refused([r"example.org", r"a\"]).contains("invalid argument")
     }
 }
 
@@ -159,7 +159,7 @@ test "nested JSON" {
         assert json(["a[2]=x", "a[0][k]=y"]) == r#"{"a":[{"k":"y"},null,"x"]}"#
         assert json(["[]:=1", "[]=two", "[3][x]=y"]) == r#"[1,"two",null,{"x":"y"}]"#
         assert json(["a=1", "a=2"]) == r#"{"a":"2"}"#
-        assert json(["=empty", "[x"]).contains("invalid item")
+        assert json(["=empty", "[x"]).contains("invalid argument")
         assert json([r"a\[b\]=1"]) == r#"{"a[b]":"1"}"#
         assert json([r"a[\1]=x"]) == r#"{"a":{"1":"x"}}"#
         assert json([r"a[\\]=x"]) == r#"{"a":{"\\":"x"}}"#
@@ -181,7 +181,7 @@ test "errors in nested JSON point at the column" {
         assert json(["é[[]=1"]) == "JSON key Syntax Error: Expecting a text, a number or ']'\né[[]\n  ^"
         assert json(["a[b]c=1"]) == "JSON key Syntax Error: Expecting '['\na[b]c\n    ^"
         assert json(["[x]=1"]) == "JSON key Syntax Error: Expecting a number or ']'\n[x]\n ^"
-        assert json(["["  , "x"]).contains("invalid item '['")
+        assert json(["["  , "x"]).contains("invalid argument '['")
         assert json(["a[-1]=x"]) == "JSON key Value Error: Negative indexes are not supported.\na[-1]\n  ^^"
         assert json(["a[99999999999999999999999]=x"]).contains("Indexes above 999999")
         assert json(["a[b]=1", "a[]=2"]) == "JSON key Type Error: Cannot perform 'append' based access on 'a' which has a type of 'object' but this operation requires a type of 'array'.\na[]\n ^^"
@@ -230,7 +230,7 @@ test "multipart bodies" {
         let f = send(["-f", "example.org", "f@/dir/p\"i.png", "Content-Type:multipart/related"])?
         assert head(f.request, "Content-Type").starts_with("multipart/related; boundary=")
         assert head(f.request, "Content-Type").len() == 28 + 32
-        assert refused(["--multipart", "--raw=x", "example.org"]).contains("needs items")
+        assert refused(["--multipart", "--raw=x", "example.org"]).contains("needs fields")
         assert refused(["--multipart", "--boundary=a\nb", "example.org"]).starts_with("invalid value")
         assert head(send(["--multipart", "--boundary=a b", "example.org", "a=b"])?.request, "Content-Type").ends_with("boundary=\"a b\"")
     }
@@ -244,8 +244,8 @@ test "a file, --raw and stdin as the body" {
         assert body(file.request) == "<a/>"
         assert head(file.request, "Content-Type").contains("xml")
         assert refused(["example.org", "@/a.xml", "@/a.xml"]).contains("one file only")
-        assert refused(["example.org", "@/a.xml", "a=b"]).contains("cannot be mixed")
-        assert refused(["example.org", "--raw=x", "a=b"]).contains("cannot be mixed")
+        assert refused(["example.org", "@/a.xml", "a=b"]).contains("cannot be combined")
+        assert refused(["example.org", "--raw=x", "a=b"]).contains("cannot be combined")
 
         let piped = Input { args: ["example.org"], stdin: .Some(std.bytes.of_str("hi")) }
         if parse(piped)? is .Send(s) {
@@ -258,17 +258,30 @@ test "a file, --raw and stdin as the body" {
         let empty = Input { args: ["example.org", "a=b"], stdin: .Some([]) }
         if parse(empty)? is .Send(s) { assert s.request.method == "POST" } else { assert false }
         let both = Input { args: ["example.org", "a=b"], stdin: .Some(std.bytes.of_str("hi")) }
-        assert (try parse(both)).is_err()
+        // Nobody asked for it, so it is as if it was not read.
+        if parse(both)? is .Send(s) { assert body(s.request) == "{\"a\":\"b\"}" } else { assert false }
+        let named = Input { args: ["-I", "example.org", "@-;type=text/csv"], stdin: .Some(std.bytes.of_str("hi")) }
+        if parse(named)? is .Send(s) {
+            assert body(s.request) == "hi"
+            assert head(s.request, "Content-Type") == "text/csv"
+        } else { assert false }
+        assert refused(["example.org", "@-"]).contains("standard input")
     }
 }
 
 test "whether stdin is read" {
-    assert wants_stdin(["example.org"], [])
-    assert !wants_stdin(["--ignore-stdin", "example.org"], [])
-    assert !wants_stdin(["example.org"], ["--ignore-stdin"])
-    assert !wants_stdin(["--help"], [])
-    assert !wants_stdin([], [])
-    assert !wants_stdin(["--nope", "example.org"], [])
+    assert wants_stdin(["example.org", "X-A:1", "a==b"], [], true)
+    assert wants_stdin(["load", "example.org"], [], true)
+    let without: Vec<Vec<str>> = [["example.org", "a=b"], ["example.org", "a:=1"], ["example.org", "@file"], ["--raw=x", "example.org"], ["-I", "example.org"], ["--nope", "example.org"], ["example.org", "nothing"], ["--help", "example.org"]]
+    for args in without {
+        assert !wants_stdin(args, [], true)
+    }
+    assert !wants_stdin(["example.org"], ["--ignore-stdin"], true)
+    assert !wants_stdin([], [], true)
+    // On a terminal and for a saved request.
+    assert !wants_stdin(["example.org"], [], false)
+    assert wants_stdin(["example.org", "@-"], ["--ignore-stdin"], false)
+    assert !wants_stdin(["example.org", "a@-"], [], false)
 }
 
 test "compression and chunks" {
@@ -309,7 +322,7 @@ test "authentication" {
         assert refused(["-a", "user", "example.org"]).contains("no password")
         assert refused(["-A", "digest", "example.org"]).contains("needs --auth")
         assert refused(["-A", "ntlm", "example.org"]).contains("basic, digest or bearer")
-        assert refused(["-A", "bearer", "-a", "x\ny", "example.org"]).contains("a token")
+        assert refused(["-A", "bearer", "-a", "x\ny", "example.org"]).contains("the token of --auth")
     }
 }
 
@@ -428,11 +441,11 @@ test "load has its own options" {
         assert d.connections == 50 && d.rate == 0 && d.threads == 0 && d.keep_alive && d.live
         assert d.report == .Text
         assert head(d.request, "Connection") == "(none)"
-        let l = load(["load", "-n10k", "-c", "7", "-q=300", "--latency-correction", "--disable-keepalive", "--no-tui", "--worker-threads=2", "-t", "3s", "--connect-timeout=100ms", "--insecure", "--http2", "-o", "out", "--output-format=json", "PUT", ":3000/x", "a=b"])?
+        let l = load(["load", "-n10k", "-c", "7", "-q=300", "--latency-correction", "--disable-keepalive", "--no-tui", "--worker-threads=2", "-t", "3s", "--connect-timeout=100ms", "--insecure", "-o", "out", "--output-format=json", "PUT", ":3000/x", "a=b"])?
         assert l.amount == .Requests(10_000)
         assert l.connections == 7 && l.rate == 300 && l.threads == 2 && l.correct_latency && !l.keep_alive && !l.live
         assert l.transport.timeout == 3_000_000_000 && l.transport.connect_timeout == 100_000_000
-        assert !l.transport.verify && l.transport.http2
+        assert !l.transport.verify
         assert l.report == .Json && l.file == .Some("out")
         assert l.request.method == "PUT" && l.request.url.port == 3000
         assert load(["load", "-z", "1m30s", "example.org"])?.amount == .Duration(90_000_000_000)
@@ -491,7 +504,7 @@ test "defaults come first and can be undone" {
         } else { assert false }
         // What means nothing to `load` is passed over, and -h is not its help.
         if parse(Input { args: ["load", "example.org"], defaults })? is .Load(l) {
-            assert l.transport.timeout == 5_000_000_000 && l.transport.http2
+            assert l.transport.timeout == 5_000_000_000 && !l.transport.http2
             assert l.file == .None
         } else { assert false }
         assert (try parse(Input { args: ["example.org"], defaults: ["oops"] })).is_err()
@@ -509,7 +522,7 @@ test "nothing a person types can trap" (seed: u64, mut t: std.Tape) {
                 for _ in 0..t.pick(7) { word.push(pieces[t.pick(pieces.len())]) }
                 args.push(word)
             }
-            let _ = wants_stdin(args, [])
+            let _ = wants_stdin(args, [], true)
             let _ = try project_command(args)
             assert refused(args).len() > 0
         }
@@ -527,5 +540,32 @@ test "a value marked as literal has no separators and no escapes" {
         }
         assert json(["key=${rush.core.literal(r"@\:=x")}"]) == r#"{"key":"@\\:=x"}"#
         assert refused(["example.org", "n:=${rush.core.literal("@x")}"]).contains("'n:=@x'")
+    }
+}
+
+test "no message repeats a password" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let tries: Vec<Vec<str>> = [["-a", "hunter2", "example.org"], ["-A", "bearer", "-a", "hunter2\n", "example.org"], ["http://ada:hunter2@h:99999/"], ["example.org", "http://ada:hunter2@h/"], ["--proxy=ftp://ada:hunter2@h", "example.org"], ["--proxy=nope:http://ada:hunter2@h", "example.org"]]
+        for args in tries {
+            assert !refused(args.clone()).contains("hunter2")
+        }
+        assert refused(["http://ada:x@h:99999/a@b"]).contains("'http://ada:***@b'")
+        assert refused(["http://h:99999/"]).contains("'http://h:99999/'")
+    }
+}
+
+test "what only a single request can do is no option of load" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for option in ["--http2", "--unix-socket=/s"] {
+            assert refused(["load", option.clone(), "example.org"]).contains("not with `bloodrush load`")
+        }
+        for line in help_load().lines() { assert !line.contains("--http2") && !line.contains("--unix-socket") && !line.contains("digest") }
+    }
+}
+
+test "an option of run in front of it" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert refused(["--env", "x", "run", "read"]).contains("bloodrush run NAME --env staging")
+        assert refused(["--refresh", "run", "read"]).contains("bloodrush run NAME --refresh")
     }
 }

@@ -32,7 +32,7 @@ fn failure_text(f: Failure) -> str {
 priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } fails { Failure } {
     let args = std.os.args()
     let command = rush.cli.project_command(args) catch { u => fail .Usage(u) }
-    let .Some(c) = command else { return act(parse(args, true)?, .None)? }
+    let .Some(c) = command else { return act(parse(args, .Any)?, .None)? }
     match c {
         .Run { name, env, refresh, rest } => run_saved(name, env, refresh, rest)?,
         .Test { names, env, load, refresh } => test_saved(names, env, load, refresh)?,
@@ -44,11 +44,15 @@ priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std
     }
 }
 
-/// The plan of a command line. `may_read` allows a body from stdin.
-fn parse(args: Vec<str>, may_read: bool) -> rush.core.Plan needs { std.sys.Host, std.sys.Threads } fails { Failure } {
+/// When stdin is read: whenever it could be the body, only for `@-`, or never.
+@derive(Copy, Eq)
+enum Stdin { Any, Named, Never }
+
+/// The plan of a command line.
+fn parse(args: Vec<str>, from: Stdin) -> rush.core.Plan needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     let defaults = rush.store.default_options() catch { e => fail .Store(e) }
     let stdin: Option<Vec<u8>> = .None
-    if may_read && rush.cli.wants_stdin(args, defaults) && !std.sys.Stdio.is_tty(0) { stdin = .Some(read_input()?) }
+    if from != .Never && rush.cli.wants_stdin(args, defaults, from == .Any && !std.sys.Stdio.is_tty(0)) { stdin = .Some(read_input()?) }
     let input = rush.cli.Input {
         args: args.clone(), stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
     }

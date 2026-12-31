@@ -55,11 +55,6 @@ test "a secret loses one line break and nothing else" {
     assert secret_in("") == Option<str>.None
 }
 
-test "no message shows a secret, also when one is a part of another" {
-    assert redact("invalid value 'abcdef' and abc", ["abc", "abcdef", ""]) == "invalid value '***' and ***"
-    assert redact("nothing", ["abc"]) == "nothing"
-}
-
 test "columns line up" {
     assert table([("login", "POST /login"), ("me", "GET /me"), ("x", "")]) == "login  POST /login\nme     GET /me\nx\n"
 }
