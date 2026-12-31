@@ -1,0 +1,68 @@
+namespace rush.load
+
+/// Rates are taken over the last ten drawings, about a second.
+priv const WINDOW: u64 = 10
+
+/// The lines that show a run while it goes on. They are drawn over again in place with cursor movements
+/// alone: no other screen, no hidden cursor and no raw mode, so there is nothing to restore whatever
+/// ends the program.
+struct Live { target: str, connections: u64, threads: u64, lines: u64 = 0, marks: Vec<(u64, u64)> = [], drawn: u64 = 0 }
+
+/// Appends one drawing to `out`; `width` is that of the terminal.
+fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, width: u64, mut out: std.bytes.Bytes) {
+    let mark = (elapsed, s.completed)
+    if v.marks.len() < WINDOW { v.marks.push(mark) } else { v.marks[v.drawn % WINDOW] = mark }
+    v.drawn += 1
+    let oldest = if v.marks.len() < WINDOW { v.marks[0] } else { v.marks[v.drawn % WINDOW] }
+    let rate = if elapsed > oldest.0 { (s.completed - oldest.1).to_f64() * 1e9 / (elapsed - oldest.0).to_f64() } else { 0.0 }
+    let average = if elapsed == 0 { 0.0 } else { s.completed.to_f64() * 1e9 / elapsed.to_f64() }
+    v.erase(mut out)
+    v.row(mut out, width, "${v.target}  ${v.connections} connections, ${v.threads} threads")
+    let done = s.completed + s.failed()
+    match amount {
+        .Duration(d) => v.row(mut out, width, "${bar(elapsed, d)}  ${clock(std.num.min(elapsed, d))} of ${clock(d)}"),
+        .Requests(n) => v.row(mut out, width, "${bar(done, n)}  $done of $n requests  ${clock(elapsed)}"),
+    }
+    v.row(mut out, width, "Requests/sec  ${rate.to_u64()} now, ${average.to_u64()} on average")
+    let l = s.latency
+    v.row(mut out, width, "Latency       50% ${duration(l.percentile(500_000))}   90% ${duration(l.percentile(900_000))}   99% ${duration(l.percentile(990_000))}   max ${duration(l.max)}")
+    let answers = "Responses    "
+    for c in s.statuses { answers.push(" ${c.count} × ${c.status}  ") }
+    if s.statuses.is_empty() { answers.push(" none yet") }
+    v.row(mut out, width, answers)
+    let errors = "Errors       "
+    for kind in ERROR_KINDS { if s.errors[kind.index()] > 0 { errors.push(" ${s.errors[kind.index()]} × ${kind.text()}  ") } }
+    if s.failed() == 0 { errors.push(" none") }
+    v.row(mut out, width, errors)
+}
+
+/// Takes the drawing off the screen.
+fn Live.erase(mut v: Live, mut out: std.bytes.Bytes) {
+    if v.lines > 0 { out.push_str("\r\u{1b}[${v.lines}A\u{1b}[J") }
+    v.lines = 0
+}
+
+/// A line cut to the terminal, because a wrapped one would break the way back up.
+priv fn Live.row(mut v: Live, mut out: std.bytes.Bytes, width: u64, text: str) {
+    let room = std.num.max(width, 2u64) - 1
+    for c in text.chars() {
+        if room == 0 { break }
+        let code: u32 = c
+        let _ = out.push_scalar(if code < 32 || code >= 127 && code < 160 { 0xfffd } else { code })
+        room -= 1
+    }
+    out.push_byte('\n')
+    v.lines += 1
+}
+
+priv fn bar(done: u64, all: u64) -> str {
+    let full = if all == 0 { 24u64 } else { std.num.min((done.to_f64() / all.to_f64() * 24.0).to_u64(), 24u64) }
+    let s = ""
+    for i in 0u64..24 { s.push(if i < full { "█" } else { "░" }) }
+    s
+}
+
+priv fn clock(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    if tenths < 600 { "${tenths / 10}.${tenths % 10} s" } else { "${tenths / 600} min ${tenths / 10 % 60} s" }
+}

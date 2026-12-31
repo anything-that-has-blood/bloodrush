@@ -1,0 +1,7 @@
+/// Requests that go out: the answer, redirects, credentials, codings, errors.
+namespace e2e
+fn offline_cases() -> Vec<Case> { [] }
+fn send_cases() -> Vec<Case> { [] }
+fn store_cases() -> Vec<Case> { [] }
+fn terminal_cases() -> Vec<Case> { [] }
+fn load_cases() -> Vec<Case> { [] }

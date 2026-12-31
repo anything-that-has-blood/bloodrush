@@ -103,6 +103,13 @@ pub fn Histogram.rows(h: Histogram, parts: u64) -> Vec<(u64, u64)> {
         while row < parts && rows[row].0 < at { row += 1 }
         rows[row].1 += h.buckets[i]
     }
+    // The fastest value itself belongs to the first row; its bucket may lie just above it.
+    if rows[0].1 == 0 {
+        let k: u64 = 1
+        while rows[k].1 == 0 { k += 1 }
+        rows[k].1 -= 1
+        rows[0].1 = 1
+    }
     rows
 }
 
