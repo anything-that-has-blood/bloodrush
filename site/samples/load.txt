@@ -1,0 +1,16 @@
+Summary:
+  Success rate:  100.00%
+  Total:         400.0000 ms
+  Slowest:       34.0000 ms
+  Fastest:       4.0000 ms
+  Average:       9.9000 ms
+  Requests/sec:  5000.0000
+
+Response time distribution:
+  50.00% in 9.0000 ms
+  90.00% in 14.0000 ms
+  99.00% in 21.0000 ms
+  99.90% in 30.0000 ms
+
+Status code distribution:
+  [32m[201][0m 2000 responses

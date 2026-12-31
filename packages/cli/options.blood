@@ -82,7 +82,7 @@ priv const MISSING: [Missing; 56] = [
     Missing { name: "--response-charset" }, Missing { name: "--response-mime" },
     Missing { name: "--format-options" },
     Missing { name: "--history-print" }, Missing { name: "-P" },
-    Missing { name: "--ignore-netrc", instead: ".netrc files are never read" },
+    Missing { name: "--ignore-netrc", instead: "use --auth to override the entry in .netrc" },
     Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
     Missing { name: "--ciphers" },
     Missing { name: "--cert" }, Missing { name: "--cert-key" }, Missing { name: "--cert-key-pass" }, Missing { name: "--key" },

@@ -1,0 +1,71 @@
+namespace rush.site
+
+priv fn book() -> Book { Book { links: [] } }
+
+priv fn html(text: str) -> str fails { Problem } {
+    let b = book()
+    render(mut b, text)?.html
+}
+
+test "inline text is escaped and marked up" {
+    let b = book()
+    assert inline(mut b, "a < b & **c** \"d\"") == "a &lt; b &amp; <strong>c</strong> \"d\""
+    assert inline(mut b, "`Vec<str>` and `**x**`") == "<code class=\"short\">Vec&lt;str&gt;</code> and <code class=\"short\">&#42;&#42;x&#42;&#42;</code>"
+    assert inline(mut b, "`a_name_that_is_rather_long`") == "<code>a_name_that_is_rather_long</code>"
+    assert inline(mut b, "**[`x`](y)**") == "<strong><a href=\"y\"><code class=\"short\">x</code></a></strong>"
+    for same in ["**", "** a", "a `b", "[a]", "[a](b c)", "[a](", "**a\nb**"] { assert inline(mut b, same) == same }
+}
+
+test "links to other pages are collected, others are not" {
+    let b = book()
+    let _ = inline(mut b, "[a](routing#groups), [b](/), [c](https://example.com) and [d](/start)")
+    assert b.links == ["routing#groups", "index", "start"]
+}
+
+test "blocks" {
+    assert html("one\ntwo\n\n> note")? == "<p>one\ntwo</p>\n<p class=\"note\">note</p>"
+    assert html("- a\n- b\n\n1. c\n2. d")? == "<ul><li>a</li><li>b</li></ul>\n<ol><li>c</li><li>d</li></ol>"
+    assert html("## The `x` part")? == "<h2 id=\"the-x-part\"><a href=\"#the-x-part\">The <code class=\"short\">x</code> part</a></h2>"
+    assert html("| a | b |\n|---|---|\n| 1 | 2 |")? == "<div class=\"table\" tabindex=\"0\"><table><thead><tr><th scope=\"col\">a</th><th scope=\"col\">b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>"
+    assert html("<div>\n**raw**\n</div>")? == "<div>\n**raw**\n</div>"
+    assert html("```text\na\n\n## b\n```")? == "<figure class=\"code\"><pre tabindex=\"0\"><code>a\n\n## b</code></pre></figure>"
+}
+
+test "what is not supported is refused" {
+    for text in ["# title", "* item", "  indented", "2. two", "#### deep", "```text\nno end"] {
+        let accepted: Option<str> = try html(text)
+        assert accepted is .None
+    }
+}
+
+test "a section becomes plain text for the search" {
+    assert plain("See [the `x`](y).\n\n- **one**\n- two\n\n| a | b |\n|---|---|\n\nfourth") == "See the x. one two a b"
+}
+
+test "the template takes each value once" {
+    assert fill("<{{a}}|{{b}}>", [("a", "{{b}}"), ("b", "2")])? == "<{{b}}|2>"
+    assert (try fill("{{c}}", [])) is .Err(_)
+}
+
+test "a title that comes back gets an anchor of its own" {
+    let book = Book { links: [] }
+    assert render(mut book, "## 2\n\n### Added\n\n## 1\n\n### Added\n\n### Added")?.anchors == ["added", "added-2", "added-3"]
+}
+
+test "code is highlighted" {
+    assert highlight("# note\nbloodrush load :/ 'a b' # y", "sh") == "<span class=\"c\"># note</span>\nbloodrush <span class=\"k\">load</span> :/ <span class=\"s\">&#x27;a b&#x27;</span> # y"
+    assert highlight("load \"open", "sh") == "load &quot;open"
+    assert highlight("{\"a\": 15}", "json") == "{<span class=\"s\">&quot;a&quot;</span>: <span class=\"n\">15</span>}"
+    assert highlight("let <x>", "text") == "let &lt;x&gt;"
+}
+
+test "a cell can contain a bar" {
+    assert html("| a |\n|---|\n| `x\\|y` |")?.contains("<td><code class=\"short\">x|y</code></td>")
+}
+
+test "broken links are found" {
+    let anchors: Map<str, Vec<str>> = Map.new()
+    anchors.insert("start", ["install"])
+    let b = Book { links: ["start", "start#install", "start#nope", "nowhere"] }
+    assert problems(b, anchors) == ["broken link: start#nope", "broken link: nowhere"]
+}

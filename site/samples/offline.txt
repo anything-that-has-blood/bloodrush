@@ -1,0 +1,13 @@
+[1mPUT[0m /users/7 HTTP/1.1
+[36mHost[0m: localhost:8080
+[36mUser-Agent[0m: bloodrush/0.1.0
+[36mAccept-Encoding[0m: gzip, deflate
+[36mAccept[0m: application/json, */*;q=0.5
+[36mConnection[0m: keep-alive
+[36mContent-Type[0m: application/json
+[36mContent-Length[0m: 14
+[36mX-Team[0m: core
+
+{
+    [36m"name"[0m: [32m"Ada"[0m
+}

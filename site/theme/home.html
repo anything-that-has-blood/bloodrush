@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodrush</title>
+<meta name="description" content="Bloodrush is an HTTP client and load generator for the terminal, written in Blood.">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/home.css">
+<script src="/home.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="in"><a class="name" href="/"><svg width="16" height="20" viewBox="0 0 8 10" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 0h2v2H3zM2 2h4v2H2zM1 4h6v1H1zM0 5h8v2H0zM0 7h1v1H0zM2 7h6v1H2zM0 8h2v1H0zM3 8h5v1H3zM1 9h6v1H1z"/></svg>bloodrush</a><nav aria-label="Site"><a href="/quick-start">Documentation</a><a href="/options">Reference</a><a href="https://github.com/anything-that-has-blood/bloodrush">GitHub</a></nav></header>
+<main id="main" class="in">
+<div class="intro"><h1>Bloodrush is an HTTP client and load generator for the terminal, written in Blood.</h1>
+<div class="acts"><a class="btn main" href="#install">Install</a><a class="btn" href="/quick-start">Documentation</a></div></div>
+
+<!-- The outputs are examples from site/samples, not measurements. See the README there before changing a caption. -->
+<div class="pair">
+<section aria-labelledby="one"><h2 id="one" class="big">blood<b>rush</b></h2><p>Sends a request and prints the response.</p>
+<figure class="term"><pre class="ask" tabindex="0"><code>bloodrush
+<b>POST :8080/users name=Ada age:=36</b></code></pre><pre class="out" tabindex="0"><code>{{request}}</code></pre><figcaption>Example output</figcaption></figure></section>
+<section aria-labelledby="two"><h2 id="two" class="big">bloodrush <b>load</b></h2><p>Repeats the same request and reports the latency.</p>
+<figure class="term"><pre class="ask" tabindex="0"><code>bloodrush <b class="red">load</b> -n 2000 -c 50
+<b>POST :8080/users name=Ada age:=36</b></code></pre><pre class="out" tabindex="0"><code>{{load}}</code></pre><figcaption>Example output, shortened</figcaption></figure></section>
+</div>
+
+<section class="row"><div class="about"><h2>Request syntax</h2><p>Headers, query parameters and body fields are arguments. The separator decides what each one becomes.</p><a href="/request-items">Request items</a></div>
+<ul class="framed items"><li><code>name=Ada</code><i></i><code>"name": "Ada"</code><span>JSON string</span></li><li><code>age:=36</code><i></i><code>"age": 36</code><span>JSON value</span></li><li><code>geo[lat]:=41.9</code><i></i><code>"geo": {"lat": 41.9}</code><span>Nested JSON</span></li><li><code>page==2</code><i></i><code>?page=2</code><span>Query parameter</span></li><li><code>X-Team:core</code><i></i><code>X-Team: core</code><span>Header</span></li></ul></section>
+
+<section class="row"><div class="about"><h2>Constant rate</h2><p>When the server stalls, requests have to wait for a free connection. Latency correction includes that wait, so the percentiles show what your users would see.</p><a href="/latency">Coordinated omission</a></div>
+<div class="shown"><div class="framed"><div class="wait" role="img" aria-label="Seven requests are due at even intervals. The second one stalls, so the next four are sent late. Corrected latency starts when each request was due, and includes the wait."><span>Due</span><svg class="grey" viewBox="0 0 648 12"><circle cx="6" cy="6" r="6"/><circle cx="110" cy="6" r="6"/><circle cx="214" cy="6" r="6"/><circle cx="318" cy="6" r="6"/><circle cx="422" cy="6" r="6"/><circle cx="526" cy="6" r="6"/><circle cx="630" cy="6" r="6"/></svg><span>Sent</span><svg class="grey" viewBox="0 0 648 12"><rect x="0" y="0" width="24" height="12" rx="6"/><rect x="104" y="0" width="336" height="12" rx="6"/><rect x="444" y="0" width="24" height="12" rx="6"/><rect x="472" y="0" width="24" height="12" rx="6"/><rect x="500" y="0" width="24" height="12" rx="6"/><rect x="528" y="0" width="24" height="12" rx="6"/><rect x="624" y="0" width="24" height="12" rx="6"/></svg><span>Corrected</span><svg class="red" viewBox="0 0 648 64"><rect x="0" y="0" width="24" height="8" rx="4"/><rect x="104" y="0" width="336" height="8" rx="4"/><rect x="208" y="14" width="260" height="8" rx="4"/><rect x="312" y="28" width="184" height="8" rx="4"/><rect x="416" y="42" width="108" height="8" rx="4"/><rect x="520" y="56" width="32" height="8" rx="4"/><rect x="624" y="0" width="24" height="8" rx="4"/></svg></div></div><pre class="cmd" tabindex="0"><code>bloodrush load -z 30s -q 200 --latency-correction :8080/users</code></pre></div></section>
+
+<section class="row"><div class="about"><h2>Sessions</h2><p>A named session keeps headers, cookies and credentials between requests to the same host.</p><a href="/sessions">Working with sessions</a></div>
+<pre class="framed" tabindex="0"><code><span class="a8"># The server sets a cookie, and the session stores it.</span>
+bloodrush --session=ada POST :8080/login user=ada password=secret
+
+<span class="a8"># Later requests send it again.</span>
+bloodrush --session=ada :8080/account</code></pre></section>
+
+<section class="row"><div class="about"><h2>Offline mode</h2><p>Prints a request without sending it, so you can check it before a load test.</p><a href="/offline">Building requests offline</a></div>
+<figure class="term"><pre class="ask" tabindex="0"><code>bloodrush --offline PUT :8080/users/7 name=Ada X-Team:core</code></pre><pre class="out" tabindex="0"><code>{{offline}}</code></pre><figcaption>Example output</figcaption></figure></section>
+
+<section class="row" id="install"><div class="about"><h2>Install</h2><p>For macOS on Apple silicon and Linux on x86-64.</p><a href="/installation">Installation</a></div>
+<div class="cmd copyable"><div><code>curl -fsSL https://github.com/anything-that-has-blood/bloodrush/releases/latest/download/install.sh | sh</code><span role="alert"></span></div><button class="copy" type="button" hidden><b>Copy</b><b aria-hidden="true">Copied</b></button></div></section>
+</main>
+<footer class="in"><p>MIT licence</p><nav aria-label="Project"><a href="https://anything-that-has-blood.github.io/bloodline/">Bloodline, for servers</a><a href="https://anything-that-has-blood.github.io/">More projects</a><a href="https://blood-lang.org">Blood language</a></nav></footer>
+</body>
+</html>

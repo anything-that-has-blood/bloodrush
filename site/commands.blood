@@ -1,0 +1,127 @@
+/// Finds the `bloodrush` commands in the `sh` blocks of a page, so that a check can give them to the real parser.
+namespace rush.site
+
+/// The arguments of each command, without `bloodrush` itself.
+pub fn commands(page: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let inside = false
+    let pending = ""
+    for line in page.lines() {
+        if line.starts_with("```") { inside = line == "```sh"; pending = ""; continue }
+        if !inside || line.trim().starts_with("#") { continue }
+        if line.ends_with("\\") { pending.push(line[..line.len() - 1]); continue }
+        pending.push(line)
+        // A quote that is open goes on in the next line.
+        let .Some(parts) = shell_words(pending) else { pending.push("\n"); continue }
+        for words in parts {
+            let from: u64 = 0
+            while from < words.len() && (words[from] == "if" || words[from] == "then" || words[from] == "!" || is_assignment(words[from])) { from += 1 }
+            if from < words.len() && words[from] == "bloodrush" { out.push(words[from + 1..].to_vec()) }
+        }
+        pending = ""
+    }
+    out
+}
+
+/// What the parser of Bloodrush says against a command, or nothing. The files that it names count as there.
+pub fn refusal(args: Vec<str>) -> Option<str> {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Every file that a command can name in the documentation is valid JSON, which is also valid text.
+        for arg in args {
+            let at = arg.find("@") ?? continue
+            let path = std.text.split_once("${arg[at + 1..]};", ";") ?? continue
+            if path.before.contains("/") || path.before.is_empty() { continue }
+            std.sys.write_text(path.before, "{}") catch { std.sys.IoError { kind, .. } => return .Some("${path.before}: ${kind.message()}") }
+        }
+        let read = try { let _ = rush.cli.parse(rush.cli.Input { args: args.clone() })? }
+        match read {
+            .Ok(_) => .None
+            .Err(e) => .Some(rush.cli.describe(e))
+        }
+    }
+}
+
+/// `NAME=value` before a command sets a variable of its environment.
+priv fn is_assignment(word: str) -> bool {
+    let pair = std.text.split_once(word, "=") ?? return false
+    if pair.before.is_empty() { return false }
+    for i in 0..pair.before.len() { let b = pair.before.byte(i); if !is_word(b) { return false } }
+    true
+}
+
+/// Splits a line as a shell does: quotes, backslashes, and a new list after `|`, `;` and `&&`. A redirection and its
+/// file are left out. `None` if a quote is still open.
+pub fn shell_words(line: str) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let skip = false // the next word is the file of a redirection
+    let i: u64 = 0
+    while i <= line.len() {
+        let b = if i < line.len() { line.byte(i) } else { 10 }
+        if b == 39 || b == 34 {
+            started = true
+            let from = i + 1
+            i = from
+            let piece = ""
+            while i < line.len() && line.byte(i) != b {
+                if b == 34 && line.byte(i) == 92 && i + 1 < line.len() && (line.byte(i + 1) == 34 || line.byte(i + 1) == 92 || line.byte(i + 1) == 36) {
+                    piece.push(line[from..i])
+                    from = i + 1
+                    i += 1
+                }
+                i += 1
+            }
+            if i >= line.len() { return .None }
+            piece.push(line[from..i])
+            word.push(piece)
+            i += 1
+            continue
+        }
+        if b == 92 && i + 1 < line.len() {
+            let next = i + 2
+            while next < line.len() && (line.byte(next) & 192) == 128 { next += 1 }
+            word.push(line[i + 1..next])
+            started = true
+            i = next
+            continue
+        }
+        let ends = b == 32 || b == 9 || b == 10 || b == 124 || b == 59 || b == 38 || b == 62 || b == 60
+        if !ends {
+            let next = i + 1
+            while next < line.len() && (line.byte(next) & 192) == 128 { next += 1 }
+            word.push(line[i..next])
+            started = true
+            i = next
+            continue
+        }
+        // `2>` names a stream, it is no argument.
+        if started && !(b == 62 && word == "2") { if skip { skip = false } else { words.push(word.clone()) } }
+        word = ""
+        started = false
+        if b == 62 || b == 60 { skip = true }
+        if b == 38 && i > 0 && line.byte(i - 1) == 62 { i += 1; continue }
+        if (b == 124 || b == 59 || b == 38 || i >= line.len()) && !words.is_empty() { out.push(std.mem.take(mut words)); skip = false }
+        i += 1
+    }
+    .Some(out)
+}
+
+test "words, quotes and pipes" {
+    assert shell_words("a 'b c' \"d \\\"e\\\"\" f\\ g") == .Some([["a", "b c", "d \"e\"", "f g"].to_vec()])
+    assert shell_words("echo '{\"a\": 1}' | bloodrush :/x > out 2>&1") == .Some([["echo", "{\"a\": 1}"].to_vec(), ["bloodrush", ":/x"].to_vec()])
+    assert shell_words("bloodrush :/x < in.json && echo é") == .Some([["bloodrush", ":/x"].to_vec(), ["echo", "é"].to_vec()])
+    assert shell_words("a 'b") is .None
+}
+
+test "commands come from sh blocks only" {
+    let page = "`bloodrush no`\n\n```sh\n# bloodrush no\nbloodrush :/a \\\n  b=1\nTOKEN=x bloodrush :/c 'x=1\n2'\nif bloodrush --check-status :/d; then echo ok; fi\ncurl x\n```\n\n```text\nbloodrush no\n```\n"
+    assert commands(page) == [[":/a", "b=1"].to_vec(), [":/c", "x=1\n2"].to_vec(), ["--check-status", ":/d"].to_vec()]
+}
+
+test "commands go through the real parser" {
+    assert refusal(["POST", ":/x", "a=@notes.txt", "b:=@b.json"]) is .None
+    assert refusal(["load", "-n", "10", ":/x"]) is .None
+    assert refusal(["--nope", ":/x"]) == .Some("unknown option --nope")
+}
