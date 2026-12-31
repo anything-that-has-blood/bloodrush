@@ -6,6 +6,11 @@ priv fn shown(u: rush.core.Url) -> str {
     "$scheme ${u.host} ${u.port} ${u.target}"
 }
 
+priv fn parse_url(text: str, default_scheme: str) -> rush.core.Url fails { Usage } {
+    let Address { url, .. } = parse_address(text, default_scheme, false)?
+    url
+}
+
 priv fn parsed(text: str) -> str {
     match try parse_url(text, "http") { .Ok(u) => shown(u), .Err(e) => describe(e) }
 }
@@ -51,19 +56,6 @@ test "URLs that are refused" {
     assert parsed("a b.org").contains("not a host name")
     assert parsed("a.org\\@b.org").contains("ok") || !parsed("a.org\\@b.org").starts_with("http a.org")
     assert parsed("a.org\r\nX: y").contains("invalid URL")
-}
-
-test "redirects" {
-    let base = parse_url("https://a.org:444/x/y?q=1", "http")?
-    let to = [
-        ("/z", "https a.org 444 /z"), ("z?a#f", "https a.org 444 /x/z?a"), ("../z", "https a.org 444 /z"), ("?n", "https a.org 444 /x/y?n"),
-        ("", "https a.org 444 /x/y?q=1"), ("//b.org/c", "https b.org 443 /c"), ("http://b.org", "http b.org 80 /"), ("/a b", "https a.org 444 /a%20b"),
-        ("#f", "https a.org 444 /x/y?q=1"), ("http://u:p@b.org/", "http b.org 80 /"), ("./t:x", "https a.org 444 /x/t:x"),
-    ]
-    for case in to { assert shown(resolve(base, case.0)?) == case.1 }
-    assert (try resolve(base, "ftp://b.org")).is_err()
-    assert (try resolve(base, "javascript:alert(1)")).is_err()
-    assert (try resolve(base, "http://")).is_err()
 }
 
 test "the Host header" {

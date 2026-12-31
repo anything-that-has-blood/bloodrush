@@ -3,40 +3,6 @@ namespace rush.cli
 /// A URL with the credentials that were written in it.
 priv struct Address { url: rush.core.Url, user: Option<(str, str)> }
 
-/// Reads an absolute URL, or one without a scheme that gets `default_scheme` (`http` or `https`).
-/// Knows `:3000/path` for localhost and a pasted `://host`. Credentials and the fragment are left out.
-pub fn parse_url(text: str, default_scheme: str) -> rush.core.Url fails { Usage } {
-    let Address { url, .. } = parse_address(text, default_scheme, false)?
-    url
-}
-
-/// Resolves the `Location` of a redirect against the URL that was requested (RFC 3986, section 5).
-pub fn resolve(base: rush.core.Url, location: str) -> rush.core.Url fails { Usage } {
-    let whole = location.trim()
-    let end = whole.find("#") ?? whole.len()
-    let text = whole[0..end].clone()
-    if scheme_len(text) is .Some(n) {
-        // `http:` and `https:` are the only ones that can be followed; parse_address says so for `ftp://`.
-        if !text[n..].starts_with("://") { fail .InvalidUrl { url: location.clone(), reason: "only http and https can be used" } }
-        return parse_url(text, "http")?
-    }
-    let scheme = match base.scheme { .Http => "http", .Https => "https" }
-    if text.starts_with("//") { return parse_url("$scheme:$text", scheme)? }
-    let query_at = base.target.find("?") ?? base.target.len()
-    let base_path: view str = base.target[0..query_at]
-    let joined = if text.is_empty() {
-        base.target.clone()
-    } else if text.starts_with("/") {
-        text
-    } else if text.starts_with("?") {
-        "${base_path}$text"
-    } else {
-        let slash = std.text.rfind(base_path, "/") ?? 0
-        "${base_path[0..slash]}/$text"
-    }
-    rush.core.Url { scheme: base.scheme, host: base.host.clone(), port: base.port, target: normal_target(joined, false) }
-}
-
 /// The value of the Host header: brackets for IPv6, and the port unless it is the default one.
 priv fn host_header(url: rush.core.Url) -> str {
     let host = if url.host.contains(":") { "[${url.host}]" } else { url.host.clone() }
@@ -44,6 +10,8 @@ priv fn host_header(url: rush.core.Url) -> str {
     if url.port == usual { host } else { "$host:${url.port}" }
 }
 
+/// Reads an absolute URL, or one without a scheme that gets `default_scheme` (`http` or `https`).
+/// Knows `:3000/path` for localhost and a pasted `://host`. The fragment is left out.
 priv fn parse_address(text: str, default_scheme: str, as_is: bool) -> Address fails { Usage } {
     let rest = text.trim()
     if rest.starts_with("://") { rest = rest[3..].clone() }
