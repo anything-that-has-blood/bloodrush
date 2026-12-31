@@ -1,1 +1,44 @@
+/// What stays on disk: sessions, configuration, `.netrc` and downloads.
 namespace rush.store
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// A session name may hold letters, digits, `_`, `.` and `-`.
+    SessionName { name: str },
+    /// A file that isn't what it should be: a session, `config.json` or `.netrc`.
+    Format { path: str, detail: str },
+    /// The operating system refused.
+    Io { path: str, detail: str },
+    /// Neither `BLOODRUSH_CONFIG_DIR`, `XDG_CONFIG_HOME` nor `HOME` is set.
+    NoHome,
+    /// The server's answer doesn't continue the part that is already in the file.
+    Resume { path: str, detail: str },
+    /// The body ended early. What was received stays in the file.
+    Incomplete { path: str, received: u64, expected: u64 },
+}
+
+/// The error as a sentence for people, without control characters.
+pub fn message(e: StoreError) -> str {
+    match e {
+        .SessionName { name } => "invalid session name \"${printable(name)}\": use letters, digits, \"_\", \".\" and \"-\", or a path with \"/\"",
+        .Format { path, detail } => "${printable(path)}: ${printable(detail)}",
+        .Io { path, detail } => "${printable(path)}: ${printable(detail)}",
+        .NoHome => "no configuration directory: set HOME or BLOODRUSH_CONFIG_DIR",
+        .Resume { path, detail } => "can't resume ${printable(path)}: ${printable(detail)}",
+        .Incomplete { path, received, expected } => "incomplete download of ${printable(path)}: ${size_text(received)} of ${size_text(expected)} received",
+    }
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> StoreError {
+    StoreError.Io { path: path.clone(), detail: std.sys.IoKind.message(e.kind) }
+}
+
+/// `text` with every character that could drive a terminal replaced by `?`.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 10 || u == 9 || std.text.is_term_hazard(u) { out.push("?") } else { std.text.push_scalar(mut out, u) }
+    }
+    out
+}

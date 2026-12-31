@@ -1,0 +1,117 @@
+namespace rush.store
+
+/// Files that people edit by hand; anything larger is a mistake.
+priv const MAX_FILE: u64 = 16 << 20
+
+/// The directory of sessions and `config.json`.
+pub fn config_dir() -> str needs { std.sys.Env } fails { StoreError } {
+    if std.sys.Env.var_non_empty("BLOODRUSH_CONFIG_DIR") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(base) {
+        // The XDG specification says to ignore a relative path.
+        if base.starts_with("/") { return std.path.join(base, "bloodrush") }
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .NoHome }
+    std.path.join(home, ".config/bloodrush")
+}
+
+/// Reads a file; `.None` if there is none.
+priv fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail io_error(path, e)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// `default_options` of `config.json`: arguments that go before those of the command line.
+pub fn default_options() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
+    let dir = config_dir() catch { StoreError.NoHome => return [], _ => ? }
+    let path = std.path.join(dir, "config.json")
+    let .Some(bytes) = read_optional(path)? else { return [] }
+    parse_options(bytes) catch { e => fail .Format { path, detail: e.format_in(bytes) } }
+}
+
+priv fn parse_options(bytes: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let options: Vec<str> = []
+    // The whole file must be valid, not only the part that is read.
+    let doc = std.json.Doc.parse_bytes(bytes)?
+    let _ = doc.is_empty()
+    if std.json.Cursor.new(bytes).opt_field("default_options")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(item) { options.push(item.as_str()?) }
+    }
+    options
+}
+
+/// User and password for `host` from `$NETRC`, else `~/.netrc`.
+pub fn netrc(host: str) -> Option<rush.core.Auth> needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
+    let path = match std.sys.Env.var_non_empty("NETRC") {
+        .Some(p) => p.clone(),
+        .None => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            std.path.join(home, ".netrc")
+        }
+    }
+    let .Some(bytes) = read_optional(path)? else { return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .Format { path, detail: "not UTF-8 text" } }
+    find_netrc(text, host)
+}
+
+/// The entry for `host`, else the entry called `default`. The first match counts.
+priv fn find_netrc(text: str, host: str) -> Option<rush.core.Auth> {
+    let at: u64 = 0
+    let login: Option<str> = .None
+    let password: Option<str> = .None
+    // Whether the entry being read is the wanted one.
+    let ours = false
+    while netrc_word(text, mut at, true) is .Some(word) {
+        if word == "machine" || word == "default" {
+            if ours { break }
+            ours = if word == "default" { true } else { (netrc_word(text, mut at, false) ?? "").eq_ignore_ascii_case(host) }
+        } else if word == "macdef" {
+            // A macro ends at an empty line.
+            let b: [u8] = text
+            at = std.num.min(std.bytes.find(b, at, b.len, "\n\n") + 2, b.len)
+        } else if word == "login" || word == "user" {
+            let v = netrc_word(text, mut at, false)
+            if ours { login = move v }
+        } else if word == "password" {
+            let v = netrc_word(text, mut at, false)
+            if ours { password = move v }
+        } else if word == "account" {
+            let _ = netrc_word(text, mut at, false)
+        }
+    }
+    if !ours || (login.is_none() && password.is_none()) { return .None }
+    .Some(rush.core.Auth.Basic { user: login ?? "", password: password ?? "" })
+}
+
+/// The next word. It may be in double quotes, with `\` before a character that is meant literally.
+/// With `comments`, `#` before a keyword starts a comment; a password may begin with it.
+priv fn netrc_word(text: str, mut at: u64, comments: bool) -> Option<str> {
+    let b: [u8] = text
+    while at < b.len && (std.bytes.is_space(b[at]) || (comments && b[at] == '#')) {
+        if b[at] == '#' { at = std.bytes.find_byte(b, at, b.len, '\n') } else { at += 1 }
+    }
+    if at >= b.len { return .None }
+    let quoted = b[at] == '"'
+    if quoted { at += 1 }
+    let word = std.bytes.Bytes.new()
+    while at < b.len {
+        let c = b[at]
+        if quoted && c == '"' {
+            at += 1
+            break
+        }
+        if !quoted && std.bytes.is_space(c) { break }
+        if c == '\\' && at + 1 < b.len {
+            at += 1
+            c = b[at]
+        }
+        word.push_byte(c)
+        at += 1
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move word))
+}

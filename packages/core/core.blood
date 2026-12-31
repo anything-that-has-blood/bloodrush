@@ -51,7 +51,8 @@ pub enum Pretty { All, Colors, Format, None }
 
 pub struct Output { pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0 }
 
-pub struct Session { pub name: str, pub read_only: bool = false }
+/// `given` names the headers that the command line sets or leaves out: they win over those kept in the session.
+pub struct Session { pub name: str, pub read_only: bool = false, pub given: Vec<str> = [] }
 
 /// `bloodrush [METHOD] URL [ITEM...]`.
 pub struct Send { pub request: Request, pub auth: Auth, pub transport: Transport, pub output: Output, pub session: Option<Session> = .None, pub follow: bool = false, pub max_redirects: u32 = 30, pub show_all: bool = false, pub check_status: bool = false, pub offline: bool = false }

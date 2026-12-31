@@ -1,4 +1,6 @@
+/// The command line: arguments, configuration defaults and stdin become a `rush.core.Plan`. No network.
 Package {
     name: "rush.cli"
-    deps: [Dep { name: "rush.core" }]
+    caps: [.Fs, .Random]
+    deps: [Dep { name: "rush.core", caps: [] }]
 }

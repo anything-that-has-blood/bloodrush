@@ -1,1 +1,264 @@
+/// The command line of Bloodrush: arguments become a complete `rush.core.Plan`, or a `Usage` that says what is wrong.
 namespace rush.cli
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Input {
+    /// Without the name of the program.
+    pub args: Vec<str>,
+    /// What was piped in; `.None` on a terminal. Empty input counts as none.
+    pub stdin: Option<Vec<u8>> = .None,
+    pub stdout_tty: bool = true,
+    /// Options from the configuration file, read before `args`.
+    pub defaults: Vec<str> = [],
+    /// For `~/` in the paths of `@file` items.
+    pub home: Option<str> = .None,
+}
+
+/// Whether to read stdin before calling `parse`: not for `--ignore-stdin`, help, or options that are wrong anyway.
+/// Reading blocks until the other side closes, so check that stdin is not a terminal as well.
+pub fn wants_stdin(args: [str], defaults: [str]) -> bool {
+    let command = command_of(args)
+    let s = Settings {}
+    let words: Vec<str> = []
+    let read = try {
+        read_options(defaults, command, true, mut s, mut words)?
+        read_options(args[skipped(command)..], command, false, mut s, mut words)?
+    }
+    read.is_ok() && !s.ignore_stdin && !s.help && !s.version && words.len() > 0
+}
+
+/// Everything that goes on the wire is decided here, except the answer to a Digest challenge and what a session adds.
+pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random } fails { Usage } {
+    let command = command_of(input.args)
+    let s = Settings {}
+    let words: Vec<str> = []
+    read_options(input.defaults, command, true, mut s, mut words)?
+    s.help = false
+    s.version = false
+    read_options(input.args.view_of()[skipped(command)..], command, false, mut s, mut words)?
+    if s.help { return .Help(if command == .Load { help_load() } else { help() }) }
+    if s.version { return .Version }
+    check_options(s)?
+
+    let line = read_words(words, command)?
+    let kind = s.kind
+    let address = parse_address(line.url, s.default_scheme, s.path_as_is)?
+    let items = read_items(line.items, kind, input.home)?
+    let auth = read_auth(s, address.user)?
+
+    let piped = !s.ignore_stdin && input.stdin is .Some(bytes) && bytes.len() > 0
+    let has_items = false
+    for i in line.items { if is_data(i.kind) { has_items = true } }
+    if (piped && s.raw.is_some()) || ((piped || s.raw.is_some()) && has_items) { fail .TwoBodies }
+
+    let url = move address.url
+    if !items.query.is_empty() {
+        if !url.target.contains("?") { url.target.push("?") } else if !url.target.ends_with("?") { url.target.push("&") }
+        url.target.push(items.query)
+    }
+
+    let content = if s.raw is .Some(text) {
+        plain_content(kind, std.bytes.of_str(text))?
+    } else if piped {
+        plain_content(kind, input.stdin.clone() ?? [])?
+    } else {
+        item_content(s, items)?
+    }
+    let has_data = has_items || piped || s.raw.is_some()
+    let method = line.method ?? (if has_data { "POST" } else { "GET" })
+    let headers = build_headers(s, command, method, url, auth, items.headers, has_data, mut content)?
+    let transport = rush.core.Transport {
+        timeout: s.timeout,
+        connect_timeout: s.connect_timeout,
+        verify: s.verify,
+        ca_file: s.ca_file.clone(),
+        proxy: pick_proxy(s.proxies, url.scheme)?,
+        unix_socket: s.unix_socket.clone(),
+        http2: s.http2,
+    }
+    let request = rush.core.Request { method, url: move url, headers, body: move content.body }
+    if command == .Load {
+        return .Load(rush.core.Load {
+            request: move request,
+            auth,
+            transport,
+            amount: if s.duration is .Some(d) { .Duration(d) } else { .Requests(s.requests ?? 200) },
+            connections: s.connections,
+            threads: s.threads,
+            rate: s.rate,
+            correct_latency: s.correct_latency,
+            keep_alive: s.keep_alive,
+            live: s.live && s.report == .Text,
+            report: s.report,
+            file: s.output.clone(),
+        })
+    }
+    let session: Option<rush.core.Session> = .None
+    if s.session is .Some(kept) {
+        session = .Some(rush.core.Session { name: kept.name.clone(), read_only: kept.read_only, given: [h.name.clone() for h in items.headers] })
+    }
+    .Send(rush.core.Send {
+        request: move request,
+        auth,
+        transport,
+        output: read_output(s, input.stdout_tty),
+        session,
+        // A download follows redirects and fails on an error status, as in HTTPie.
+        follow: s.follow || (s.download && !s.offline),
+        max_redirects: s.max_redirects,
+        show_all: s.show_all || s.verbose > 0,
+        check_status: s.check_status || (s.download && !s.offline),
+        offline: s.offline,
+    })
+}
+
+priv fn command_of(args: [str]) -> Command {
+    if args.len() > 0 && args[0] == "load" { .Load } else { .Send }
+}
+
+priv fn skipped(command: Command) -> u64 { if command == .Load { 1 } else { 0 } }
+
+/// Options that exclude or need each other.
+priv fn check_options(s: Settings) fails { Usage } {
+    if s.requests.is_some() && s.duration.is_some() { fail .Conflict { message: "-n and -z cannot be combined: the run ends after a number of requests or after a time" } }
+    if s.compress > 0 && s.chunked { fail .Conflict { message: "--compress and --chunked cannot be combined" } }
+    if s.compress > 0 && s.kind == .Multipart { fail .Conflict { message: "--compress and --multipart cannot be combined" } }
+    if s.unix_socket.is_some() && s.proxies.len() > 0 { fail .Conflict { message: "--unix-socket and --proxy cannot be combined" } }
+    if s.resume && !s.offline {
+        if !s.download { fail .Conflict { message: "--continue works only with --download" } }
+        if s.output.is_none() { fail .Conflict { message: "--continue needs --output with the file to continue" } }
+    }
+}
+
+priv struct Line { method: Option<str>, url: str, items: Vec<Item> }
+
+priv const METHODS: [str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
+
+/// `[METHOD] URL [ITEM...]`. The first word is the method if it has only letters and something follows.
+priv fn read_words(words: [str], command: Command) -> Line fails { Usage } {
+    if words.len() == 0 || (words.len() == 1 && is_one_of(METHODS, words[0])) { fail .MissingUrl { load: command == .Load } }
+    if command == .Send && words.len() > 1 && words[0] == "load" {
+        fail .Conflict { message: "`load` must be the first word: bloodrush load [OPTIONS] [METHOD] URL [ITEM...]" }
+    }
+    let letters = std.text.skip_bytes(words[0], 0) { b => std.text.is_ascii_alpha(b) }
+    let has_method = words.len() > 1 && letters == words[0].len() && letters > 0 && !words[0].eq_ignore_ascii_case("localhost")
+    let at = if has_method { 1u64 } else { 0u64 }
+    let items: Vec<Item> = []
+    for i in at + 1..words.len() {
+        // As an item this would be a header called `http`; nobody means that.
+        if words[i].starts_with("http://") || words[i].starts_with("https://") {
+            fail .InvalidItem { item: words[i].clone(), reason: "there is a URL already, '${words[at]}'" }
+        }
+        items.push(parse_item(words[i])?)
+    }
+    Line { method: if has_method { .Some(std.text.ascii_upper_str(words[0])) } else { .None }, url: words[at].clone(), items }
+}
+
+priv fn is_one_of(set: [str], word: str) -> bool {
+    for s in set { if s == word { return true } }
+    false
+}
+
+/// `--auth` wins over credentials in the URL.
+priv fn read_auth(s: Settings, in_url: Option<(str, str)>) -> rush.core.Auth fails { Usage } {
+    let auth_type = s.auth_type ?? AuthType.Basic
+    if s.auth is .Some(text) {
+        if auth_type == .Bearer {
+            if text.is_empty() || !is_header_value(text) { fail invalid("--auth", text, "a token") }
+            return .Bearer { token: text.clone() }
+        }
+        let b: [u8] = text
+        let colon = 0u64
+        // `\:` is a colon in the user name.
+        while colon < b.len() && b[colon] != ':' { colon += if b[colon] == '\\' && colon + 1 < b.len() && b[colon + 1] == ':' { 2u64 } else { 1u64 } }
+        if colon >= b.len() {
+            fail .Conflict { message: "--auth has no password; write --auth '$text:PASSWORD', or '$text:' for an empty one" }
+        }
+        let user = std.text.replace(text[0..colon].clone(), "\\:", ":")
+        return credentials(auth_type, user, text[colon + 1..].clone())
+    }
+    if in_url is .Some(pair) {
+        if auth_type != .Bearer { return credentials(auth_type, pair.0, pair.1) }
+    }
+    if s.auth_type.is_some() {
+        fail .Conflict { message: if auth_type == .Bearer { "--auth-type bearer needs --auth TOKEN" } else { "--auth-type needs --auth USER:PASSWORD" } }
+    }
+    .None
+}
+
+priv fn credentials(auth_type: AuthType, user: str, password: str) -> rush.core.Auth {
+    if auth_type == .Digest {
+        .Digest { user: user.clone(), password: password.clone() }
+    } else {
+        .Basic { user: user.clone(), password: password.clone() }
+    }
+}
+
+/// `--proxy http:URL`, with `http`, `https` or `all` in front for the requests it is for; a plain URL is for all.
+/// The address goes to the client as written, with its credentials: `http://`, `socks5://` or `socks5h://`.
+priv fn pick_proxy(proxies: [str], scheme: rush.core.Scheme) -> Option<str> fails { Usage } {
+    let wanted = match scheme { .Http => "http", .Https => "https" }
+    let exact: Option<str> = .None
+    let general: Option<str> = .None
+    for p in proxies {
+        let colon = p.find(":") ?? p.len()
+        let name = std.text.ascii_lower_str(p[0..colon].clone())
+        let address = p.clone()
+        if colon < p.len() && !p[colon..].starts_with("://") && digits_from(p, colon + 1) < p.len() {
+            address = p[colon + 1..].clone()
+            if name != "http" && name != "https" && name != "all" { fail invalid("--proxy", p, "http:URL, https:URL, all:URL or a URL") }
+        } else {
+            name = "all"
+        }
+        if !address.contains("://") { address = "http://$address" }
+        check_proxy(p, address)?
+        if name == wanted { exact = .Some(address) } else if name == "all" { general = .Some(address) }
+    }
+    if exact.is_some() { exact } else { general }
+}
+
+/// Refuses now what the client could not use later. `given` is the value as typed.
+priv fn check_proxy(given: str, address: str) fails { Usage } {
+    let end = address.find("://") ?? 0
+    let socks = match std.text.ascii_lower_str(address[0..end].clone()) {
+        "http" => false,
+        "socks5" | "socks5h" => true,
+        _ => { fail invalid("--proxy", given, "an address with http://, socks5:// or socks5h://") }
+    }
+    // The part behind the scheme has the same rules for all of them.
+    let Address { user, .. } = parse_address("http${address[end..]}", "http", false) catch {
+        Usage.InvalidUrl { reason, .. } => { fail invalid("--proxy", given, "a proxy such as http://localhost:3128 or socks5://localhost:1080 ($reason)") }
+        _ => ?
+    }
+    if (try std.url.parse(address)).is_err() {
+        fail invalid("--proxy", given, "a valid URL; special characters in the user or password must be percent-encoded")
+    }
+    if user is .Some(pair) {
+        if socks && (pair.0.len() > 255 || pair.1.len() > 255) { fail invalid("--proxy", given, "a user and password of at most 255 bytes each") }
+    }
+}
+
+/// What to print. A file or a pipe gets the plain body, a terminal the formatted head and body.
+priv fn read_output(s: Settings, stdout_tty: bool) -> rush.core.Output {
+    let download = s.download && !s.offline
+    let tty = stdout_tty && (download || s.output.is_none())
+    let parts = s.print ?? (if s.verbose > 0 {
+        rush.core.Parts { request_head: true, request_body: true, head: true, body: true, meta: s.verbose > 1 }
+    } else if s.offline {
+        rush.core.Parts { request_head: true, request_body: true }
+    } else {
+        // With --download the body goes to the file and the head to the terminal.
+        rush.core.Parts { head: tty || download, body: true }
+    })
+    if download { parts.body = false }
+    rush.core.Output {
+        parts,
+        pretty: s.pretty ?? (if tty { rush.core.Pretty.All } else { rush.core.Pretty.None }),
+        stream: s.stream,
+        file: s.output.clone(),
+        download,
+        resume: s.resume && download,
+        quiet: s.quiet,
+    }
+}
