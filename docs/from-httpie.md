@@ -47,5 +47,6 @@ An option that is not available is refused with a message, never ignored.
 
 - [`bloodrush load`](first-load-test) repeats a request as a load test
 - [`bloodrush run`](saved-requests) and [`bloodrush test`](tests) for requests in a file, with a vault and tokens that refresh
+- [`--curl`](curl) prints a request as a curl command, and `bloodrush curl` converts one
 - [`--select`](output#print-one-value) prints one value of a JSON response
 - `--unix-socket`, `--http2` and `--connect-timeout`

@@ -95,8 +95,8 @@ pub fn inline(mut book: Book, text: str) -> str {
         let code = text[open + 1..close]
         // Short names stay on one line; long ones may wrap.
         let short = if std.text.char_count(code) <= 18 { " class=\"short\"" } else { "" }
-        // The stars must survive the search for bold text below.
-        joined.push("<code$short>${escape(code).replace("**", "&#42;&#42;")}</code>")
+        // Stars and brackets must survive the search for bold text and links below.
+        joined.push("<code$short>${escape(code).replace("**", "&#42;&#42;").replace("[", "&#91;")}</code>")
         at = close + 1
     }
     joined.push(bold(escape_text(text[at..])))

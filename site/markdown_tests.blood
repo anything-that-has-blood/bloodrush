@@ -69,3 +69,8 @@ test "broken links are found" {
     let b = Book { links: ["start", "start#install", "start#nope", "nowhere"] }
     assert problems(b, anchors) == ["broken link: start#nope", "broken link: nowhere"]
 }
+
+test "brackets in code do not begin a link" {
+    let book = Book { links: [] }
+    assert inline(mut book, "`[a]` and [b](c)") == "<code class=\"short\">&#91;a]</code> and <a href=\"c\">b</a>"
+}

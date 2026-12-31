@@ -87,19 +87,22 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | Option | Meaning |
 |---|---|
 | `--offline` | Prints the request without sending it |
+| `--curl` | Prints a [curl command](curl#print-a-curl-command) for the request, with its credentials, without sending it |
 | `--ignore-stdin`, `-I` | Does not read [standard input](scripting#standard-input), which is otherwise the body if it is piped and nothing else gives one |
 | `--help` | Prints the options. `bloodrush help` does the same, and `bloodrush help load` prints those of `load`. |
 | `--version` | Prints the version |
 
-## Projects
+## Other commands
 
 | Command | Meaning |
 |---|---|
+| `bloodrush load` | Repeats a request as a [load test](first-load-test) |
+| `bloodrush curl` | Turns a [curl command](curl) into a Bloodrush command |
 | `bloodrush run NAME` | Sends a [saved request](saved-requests) |
 | `bloodrush test` | [Checks](tests) the responses of saved requests |
 | `bloodrush vault` | Stores [secrets](secrets) |
 
-[bloodrush.toml](project-file) lists their options.
+[bloodrush.toml](project-file) lists the options of `run`, `test` and `vault`.
 
 ## Times
 

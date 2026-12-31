@@ -25,6 +25,8 @@ Content-Length: 40
 
 Use it to check quotes and nested JSON, or to look at a request before a [load test](first-load-test) repeats it. In a pipe or a file, the body is not indented; it has exactly the bytes that would be sent.
 
+To get the request as a curl command instead, use [`--curl`](curl#print-a-curl-command).
+
 ## Only the body
 
 `--print=B` prints the body alone, for example to write a file:
