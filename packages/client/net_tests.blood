@@ -304,6 +304,33 @@ test "a name with several addresses goes on to the one that answers" {
     }
 }
 
+test "an address that does not answer holds nothing up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let pieces: Vec<str> = [OK]
+        let talk = provide { std.sys.Dns.Memory } {
+            // 192.0.2.0/24 is reserved for documentation, so nobody answers there.
+            std.sys.DnsTable.set("slow.example", ["192.0.2.1", "192.0.2.2", "127.0.0.1"])
+            let r = n_request(.Http, "slow.example")
+            r.url.port = port
+            scope {
+                let server = fork { t_serve(listener, pieces)? }
+                let result = try send(r, rush.core.Transport {})
+                Talk { result, request: t_text(server.join()?) }
+            }
+        }
+        assert t_ok(talk) == "200 hello"
+        assert talk.result is .Ok(r) && r.timing.connect < 2_000_000_000
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("slow.example", ["192.0.2.1", "192.0.2.2"])
+            let result = try send(n_request(.Http, "slow.example"), rush.core.Transport { connect_timeout: 400_000_000 })
+            assert result is .Err(.Timeout { phase }) && phase == "connecting" || result is .Err(.Connect { .. })
+        }
+    }
+}
+
 test "addresses alternate between the families" {
     let v4 = std.sys.SocketAddr.localhost(1)
     let v6 = std.sys.SocketAddr.localhost_v6(1)
