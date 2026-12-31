@@ -283,8 +283,8 @@ priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, 
         if failed.is_none() && !binary { try { decoder.finish(mut plain)? } catch { x => { failed = .Some(x) } } }
         out.clear()
         if !live {
-            // Formatted JSON is up to twice as long. Room for it at once saves the copies of a growing buffer.
-            out.reserve(plain.len() * 2)
+            // Formatted and coloured JSON is up to three times as long. Room for it at once saves the copies of a growing buffer.
+            out.reserve(plain.len() * 3)
             // Also what came before the connection broke. A binary body becomes a notice.
             rush.render.body(content_type, plain, p.style, mut out)
         } else if !binary {
