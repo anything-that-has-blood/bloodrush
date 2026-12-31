@@ -64,8 +64,10 @@ pub fn begin(url: rush.core.Url, head: rush.core.Head, target: Target, have: u64
             // Nothing is missing.
             expected = .Some(have)
             from = have
-        } else if head.status < 200 || head.status >= 300 {
+        } else if head.status != 200 {
             fail .Resume { path, detail: "the server answered ${head.status}" }
+        } else if expected == Option.Some(0) {
+            fail .Resume { path, detail: "the server answered 200 without a body" }
         }
     }
     let file: Option<std.os.Fd> = match target {
