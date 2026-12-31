@@ -1,0 +1,392 @@
+/// TLS, HTTP/2, proxies and Unix sockets, against servers in the same process.
+namespace rush.client
+
+priv fn n_key(n: u8) -> [u8; 32] { let k: [u8; 32] = [0; 32]; k[31] = n; k }
+
+priv fn n_serial(n: u8) -> [u8; 16] { let s: [u8; 16] = [0; 16]; s[0] = 1; s[15] = n; s }
+
+priv fn n_validity(from: i64, to: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from * 1_000_000_000 }, not_after: std.time.Timestamp { ns: to * 1_000_000_000 } }
+}
+
+priv fn n_root() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "bloodrush test root", key: n_key(1), serial: n_serial(1), validity: n_validity(1_600_000_000, 4_000_000_000) })?
+}
+
+priv fn n_identity(host: str, until: i64) -> tls.ServerIdentity fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root = n_root()?
+    let leaf = tls.cert_leaf_p256(host, n_validity(1_600_000_000, until), root, n_key(1), n_key(2), n_serial(2))?
+    tls.ServerIdentity.from_pem(tls.cert_pem(leaf), tls.p256_pkcs8_pem(n_key(2))?, [])?
+}
+
+/// What stands between the socket and HTTP in a test server.
+@derive(Copy)
+priv enum Front { Plain, HttpProxy, Socks }
+
+/// How the TLS server ends, and what its certificate says.
+@derive(Copy)
+priv struct TlsPlan { on: bool = true, close_notify: bool = true, host: view str = "127.0.0.1", until: i64 = 4_000_000_000 }
+
+priv fn n_recv(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    (std.sys.Net.recv_upto(fd, mut into, 65_536) ?? 0) > 0
+}
+
+priv fn n_serve_tls(fd: std.os.Fd, host: str, until: i64, close_notify: bool, pieces: Vec<str>) -> str
+    needs { std.sys.Net } fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError, tls.Error }
+{
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [n_identity(host, until)?], fallback: .Some(0), alpn: ["http/1.1"] })?
+    defer server.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let session = loop (hs: tls.ServerHandshake = server.handshake(n_key(9))) {
+        let step = try hs.step(mut rx, mut tx)
+        let _ = try std.sys.Net.send(fd, tx.view_of())
+        tx.clear()
+        match move step {
+            .Err(e) => return "handshake failed",
+            .Ok(.Established { session, .. }) => break session,
+            .Ok(.NeedMore { hs: more }) => {
+                if !n_recv(fd, mut rx) {
+                    let _ = more.abort()
+                    return "client left"
+                }
+                continue(more)
+            }
+        }
+    }
+    let got = std.bytes.Bytes.new()
+    while !t_whole(got.view_of()) {
+        let opened = try session.open(mut rx, mut got, mut tx)
+        if opened is .Ok(.NeedMore) { if !n_recv(fd, mut rx) { break } }
+        if opened is .Err(_) | .Ok(.PeerClosed) { break }
+    }
+    for p in pieces {
+        tx.reserve(tls.sealed_len(p.len()))
+        let _ = session.seal(p, mut tx)
+    }
+    if close_notify { session.close_notify(mut tx) } else { session.abort() }
+    let _ = try std.sys.Net.send(fd, tx.view_of())
+    t_text(got.view_of())
+}
+
+/// Accepts one client, plays the proxy, and then answers with `pieces`. Returns everything it was
+/// told before the request, and the request.
+priv fn n_serve(listener: std.os.Fd, front: Front, plan: TlsPlan, pieces: Vec<str>) -> str
+    needs { std.sys.Net } fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError, tls.Error }
+{
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let said = std.bytes.Bytes.new()
+    match front {
+        .Plain => (),
+        .HttpProxy => {
+            while head_end(said.view_of(), 0) is .None { if !n_recv(fd, mut said) { return "client left" } }
+            std.sys.Net.send(fd, "HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n")?
+        }
+        .Socks => {
+            // Method 2, user and password; then the request for a domain name.
+            if !n_recv(fd, mut said) { return "client left" }
+            std.sys.Net.send(fd, b"\x05\x02")?
+            if !n_recv(fd, mut said) { return "client left" }
+            std.sys.Net.send(fd, b"\x01\x00")?
+            if !n_recv(fd, mut said) { return "client left" }
+            std.sys.Net.send(fd, b"\x05\x00\x00\x03\x04name\x00\x50")?
+        }
+    }
+    let before = std.enc.hex_str(said.view_of())
+    if front is .HttpProxy { before = t_text(said.view_of()) }
+    if plan.on { return "$before${n_serve_tls(fd, plan.host.to_owned(), plan.until, plan.close_notify, pieces)?}" }
+    let got = std.bytes.Bytes.new()
+    while !t_whole(got.view_of()) { if !n_recv(fd, mut got) { break } }
+    for p in pieces { std.sys.Net.send(fd, p)? }
+    "$before${t_text(got.view_of())}"
+}
+
+priv fn n_talk(front: Front, plan: TlsPlan, pieces: Vec<str>, move request: rush.core.Request, move transport: rush.core.Transport) -> Talk
+    needs { TestNet, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.CertWriteError }
+{
+    let dir = std.r#test.TempDir.with_prefix("rush-client")?
+    defer { let _ = try dir.close() }
+    let ca = dir.join("ca.pem")?
+    std.sys.Fs.write(ca, tls.cert_pem(n_root()?))?
+    if transport.ca_file is .None { transport.ca_file = .Some(ca) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    match front {
+        .Plain => request.url.port = port,
+        .HttpProxy => transport.proxy = .Some("http://us%20er:pw@127.0.0.1:$port"),
+        .Socks => transport.proxy = .Some("socks5h://user:pw@127.0.0.1:$port"),
+    }
+    scope {
+        let server = fork { n_serve(listener, front, plan, pieces) catch { _ => "the server failed" } }
+        let result = try send(request, transport)
+        Talk { result, request: server.join_ok() }
+    }
+}
+
+priv fn n_request(scheme: rush.core.Scheme, host: str) -> rush.core.Request {
+    rush.core.Request { method: "GET", url: rush.core.Url { scheme, host: host.clone(), port: default_port(scheme), target: "/x" }, headers: [w_field("Host", host)] }
+}
+
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+priv const NO_LENGTH: str = "HTTP/1.1 200 OK\r\n\r\nhello"
+
+test "https with a CA file of one's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let talk = n_talk(.Plain, TlsPlan {}, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?
+        assert t_ok(talk) == "200 hello"
+        assert talk.request == "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        assert talk.result is .Ok(r) && r.timing.tls > 0
+    }
+}
+
+test "a TLS body without a length needs the close_notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert t_ok(n_talk(.Plain, TlsPlan {}, [NO_LENGTH], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?) == "200 hello"
+        assert t_ok(n_talk(.Plain, TlsPlan { close_notify: false }, [NO_LENGTH], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?).contains("before the body was complete")
+        // With a length the end is known.
+        assert t_ok(n_talk(.Plain, TlsPlan { close_notify: false }, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?) == "200 hello"
+    }
+}
+
+test "certificates that do not fit are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert t_ok(n_talk(.Plain, TlsPlan { host: "other.example" }, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?).contains("for another host")
+        assert t_ok(n_talk(.Plain, TlsPlan { until: 1_700_000_000 }, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?).contains("has expired")
+        let other = std.r#test.TempDir.with_prefix("rush-client")?
+        defer { let _ = try other.close() }
+        let ca = other.join("ca.pem")?
+        let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "somebody else", key: n_key(5), serial: n_serial(5), validity: n_validity(1_600_000_000, 4_000_000_000) })?
+        std.sys.Fs.write(ca, tls.cert_pem(root))?
+        assert t_ok(n_talk(.Plain, TlsPlan {}, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport { ca_file: .Some(ca) })?).contains("not signed by a trusted authority")
+    }
+}
+
+test "settings that cannot work fail without a connection" {
+    provide { std.sys.Host } {
+        let r = n_request(.Https, "127.0.0.1")
+        assert (try send(r, rush.core.Transport { verify: false })) is .Err(.Tls { detail }) && detail.contains("cannot be turned off")
+        assert (try send(r, rush.core.Transport { ca_file: .Some("/no/such/file") })) is .Err(.Tls { detail }) && detail.contains("/no/such/file")
+        assert (try send(r, rush.core.Transport { ca_file: .Some("/etc/hosts") })) is .Err(.Tls { .. })
+        for p in ["", "ftp://a", "http://", "https://a:1", "http://a:b:c"] { assert (try send(r, rush.core.Transport { proxy: .Some(p.clone()) })) is .Err(.Protocol { .. }) }
+    }
+}
+
+/// Reads the ClientHello and answers with `bytes`.
+priv fn n_canned(listener: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let _ = n_recv(fd, mut got)
+    if bytes.is_empty() { return }
+    std.sys.Net.send(fd, bytes)?
+    let _ = n_recv(fd, mut got)
+}
+
+priv fn n_answer(bytes: Vec<u8>) -> Result<rush.core.Response, rush.core.NetError> needs { TestNet, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let r = n_request(.Https, "127.0.0.1")
+    r.url.port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { n_canned(listener, bytes)? }
+        let result = try send(r, rush.core.Transport { timeout: 5_000_000_000 })
+        let _ = server.join()
+        result
+    }
+}
+
+test "a server without TLS 1.3 is named as such" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The alert protocol_version.
+        assert n_answer([0x15, 3, 3, 0, 2, 2, 70])? is .Err(.TlsVersion { host }) && host == "127.0.0.1"
+        // A ServerHello of TLS 1.2: no supported_versions.
+        let hello: Vec<u8> = [0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3]
+        for i in 0..32u64 { hello.push(7) }
+        for b in b"\x00\xc0\x2f\x00" { hello.push(b) }
+        hello[4] = (hello.len() - 5).to_u8()
+        hello[8] = (hello.len() - 9).to_u8()
+        assert n_answer(hello)? is .Err(.TlsVersion { .. })
+        // handshake_failure can mean many things.
+        assert n_answer([0x15, 3, 3, 0, 2, 2, 40])? is .Err(.Tls { .. })
+        assert n_answer(std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n"))? is .Err(.Tls { .. })
+        assert n_answer([])? is .Err(.Tls { .. })
+    }
+}
+
+test "an HTTP proxy gets the whole URL for http and a CONNECT for https" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let secure = n_talk(.HttpProxy, TlsPlan {}, [OK], n_request(.Https, "127.0.0.1"), rush.core.Transport {})?
+        assert t_ok(secure) == "200 hello"
+        assert secure.request == "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nProxy-Authorization: Basic dXMgZXI6cHc=\r\n\r\nGET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        // For http there is no tunnel: the front only sees the request.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let pieces: Vec<str> = [OK]
+        let talk = scope {
+            let server = fork { t_serve(listener, pieces)? }
+            let result = try send(n_request(.Http, "name.invalid"), rush.core.Transport { proxy: .Some("u:p@127.0.0.1:$port"), http2: true })
+            Talk { result, request: t_text(server.join()?) }
+        }
+        assert t_ok(talk) == "200 hello"
+        assert talk.request == "GET http://name.invalid/x HTTP/1.1\r\nHost: name.invalid\r\nProxy-Authorization: Basic dTpw\r\n\r\n"
+    }
+}
+
+test "a proxy that refuses is a connection error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let pieces: Vec<str> = ["HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"]
+        let result = scope {
+            let server = fork { t_serve(listener, pieces)? }
+            let result = try send(n_request(.Https, "name.invalid"), rush.core.Transport { proxy: .Some("http://127.0.0.1:$port") })
+            let _ = server.join()?
+            result
+        }
+        assert result is .Err(.Connect { address, detail }) && address == "name.invalid:443" && detail.contains("407")
+    }
+}
+
+test "SOCKS5 with a login, and names resolved by the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let talk = n_talk(.Socks, TlsPlan { on: false }, [OK], n_request(.Http, "name.invalid"), rush.core.Transport {})?
+        assert t_ok(talk) == "200 hello"
+        // Greeting, "user" and "pw", then CONNECT to the domain name.invalid, port 80.
+        assert talk.request.starts_with("05020002010475736572027077050100030c6e616d652e696e76616c69640050GET /x")
+    }
+}
+
+test "a Unix socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "rush")?
+        defer { let _ = try dir.close() }
+        let path = dir.join("s")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let pieces: Vec<str> = [OK]
+        let talk = scope {
+            let server = fork { t_serve(listener, pieces)? }
+            let result = try send(n_request(.Http, "docker"), rush.core.Transport { unix_socket: .Some(path) })
+            Talk { result, request: t_text(server.join()?) }
+        }
+        assert t_ok(talk) == "200 hello" && talk.request.contains("Host: docker\r\n")
+        assert (try send(n_request(.Http, "docker"), rush.core.Transport { unix_socket: .Some(dir.join("none")?) })) is .Err(.Connect { .. })
+        assert (try send(n_request(.Http, "docker"), rush.core.Transport { unix_socket: .Some("/tmp/${"x".repeat(500)}") })) is .Err(.Connect { .. })
+    }
+}
+
+test "a name with several addresses goes on to the one that answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let pieces: Vec<str> = [OK]
+        let talk = provide { std.sys.Dns.Memory } {
+            // Nobody listens on ::1 at this port.
+            std.sys.DnsTable.set("two.example", ["::1", "127.0.0.1"])
+            let r = n_request(.Http, "two.example")
+            r.url.port = port
+            scope {
+                let server = fork { t_serve(listener, pieces)? }
+                let result = try send(r, rush.core.Transport {})
+                Talk { result, request: t_text(server.join()?) }
+            }
+        }
+        assert t_ok(talk) == "200 hello"
+        provide { std.sys.Dns.Memory } {
+            assert (try send(n_request(.Http, "gone.example"), rush.core.Transport {})) is .Err(.Dns { host }) && host == "gone.example"
+        }
+    }
+}
+
+test "addresses alternate between the families" {
+    let v4 = std.sys.SocketAddr.localhost(1)
+    let v6 = std.sys.SocketAddr.localhost_v6(1)
+    let kinds = [a.is_v6() for a in alternate([v6, v6, v6, v4, v4])]
+    assert kinds == [true, false, true, false, true]
+    assert alternate([]).is_empty()
+}
+
+/// Serves one HTTP/2 stream without TLS: answers with the body it got, `reset` in the middle of it.
+priv fn n_serve2(listener: std.os.Fd, reset: bool) -> str needs { std.sys.Net } fails { std.sys.IoError, http.H2Error } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Server, http.H2Config { max_send_body: 1 << 24, max_send_buffered: 1 << 24, ..http.H2Config.streaming() }, mut out)
+    let seen = ""
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    while true {
+        std.sys.Net.send(fd, out.view_of()) catch { _ => break }
+        out.clear()
+        if done && conn.active() == 0 { break }
+        rx.clear()
+        if !n_recv(fd, mut rx) { break }
+        let at: u64 = 0
+        while at < rx.len() {
+            match move conn.receive_stream(rx.view_of(), mut at, mut out)? {
+                .None => break,
+                .Some(.Headers { stream, headers, end_stream }) => {
+                    seen = std.text.join(["${t_text(f.name)}=${t_text(f.value)}" for f in headers], "|")
+                    conn.send_headers(stream, [http.H2Field.new(":status", "103"), http.H2Field.new("link", "x")], false, mut out)?
+                    conn.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("x-a", "1")], end_stream, mut out)?
+                    done = end_stream
+                }
+                .Some(.Data { stream, bytes, end_stream }) => {
+                    conn.release_stream_capacity(stream, bytes.len(), mut out)?
+                    if reset {
+                        conn.reset(stream, .Internal, mut out)
+                        done = true
+                    } else {
+                        conn.send_data(stream, bytes, end_stream, mut out)?
+                        done = end_stream
+                    }
+                }
+                .Some(_) => (),
+            }
+        }
+    }
+    seen
+}
+
+priv fn n_talk2(body: str, reset: bool) -> Talk needs { TestNet, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let r = t_request("POST", std.sys.Net.local_port(listener)?, body)
+    r.headers.push(w_field("Connection", "keep-alive"))
+    r.headers.push(w_field("X-B", "2"))
+    scope {
+        let server = fork { n_serve2(listener, reset) catch { _ => "the server failed" } }
+        let result = try send(r, rush.core.Transport { http2: true, timeout: 20_000_000_000 })
+        Talk { result, request: server.join_ok() }
+    }
+}
+
+test "HTTP/2 without TLS, with prior knowledge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let none = n_talk2("", false)?
+        assert t_ok(none) == "200 "
+        assert none.request.starts_with(":method=POST|:scheme=http|:authority=127.0.0.1:") && none.request.ends_with("|:path=/x|x-b=2")
+        assert none.result is .Ok(r) && r.head.version is .Http2 && rush.core.header(r.head.headers, "x-a") == Option.Some("1")
+        assert t_ok(n_talk2("hello", false)?) == "200 hello"
+    }
+}
+
+test "a body larger than every HTTP/2 window comes back whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let big = "0123456789abcdef".repeat(400_000)
+        let talk = n_talk2(big, false)?
+        assert talk.result is .Ok(r) && t_text(r.body) == big
+    }
+}
+
+test "a reset HTTP/2 stream is an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert t_ok(n_talk2("hello", true)?).contains("reset the HTTP/2 stream")
+    }
+}

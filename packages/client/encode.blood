@@ -2,6 +2,7 @@
 /// this is where a line break in a header is kept from starting a header of its own.
 namespace rush.client
 
+@derive(Copy)
 priv enum TargetForm { Path, Absolute }
 
 /// The request as it goes over the wire. A body is framed as one chunk when the request has

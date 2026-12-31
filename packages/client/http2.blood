@@ -8,8 +8,10 @@ priv const SEND_AHEAD: u64 = 262_144
 priv struct Stream2 {
     conn: http.H2Conn,
     id: u32,
-    /// Body bytes received before anybody asked for them. Flow control bounds them.
+    /// Body bytes received before anybody asked for them.
     held: std.bytes.Bytes,
+    /// How many received bytes the server has not been given new room for.
+    owed: u64,
     head: Option<rush.core.Head>,
     done: bool,
 }
@@ -32,7 +34,7 @@ priv fn stream2_open(mut l: Link, request: rush.core.Request, until: Until) -> (
     let size = request.body.len()
     let id = conn.open_stream(fields2(request), size == 0, mut out) catch { e => fail refused2(e) }
     link_queue(mut l, out.view_of())?
-    let s = Stream2 { conn, id, held: std.bytes.Bytes.new(), head: .None, done: false }
+    let s = Stream2 { conn, id, held: std.bytes.Bytes.new(), owed: 0, head: .None, done: false }
     let body: [u8] = request.body
     let at: u64 = 0
     loop {
@@ -51,6 +53,9 @@ priv fn stream2_open(mut l: Link, request: rush.core.Request, until: Until) -> (
             if l.inbox.is_empty() { fail .Closed }
         }
         stream2_feed(mut s, mut l)?
+        // A server that echoes stops reading once it cannot write, so while there is a body to send
+        // it gets room, and the answer waits in memory.
+        if at < size || s.conn.stream_pending(id) > 0 { stream2_make_room(mut s, mut l)? }
     }
     let .Some(head) = std.mem.take(mut s.head) else { fail .Closed }
     (s, head)
@@ -61,12 +66,16 @@ priv fn stream2_ended(s: Stream2) -> bool { s.done && s.held.is_empty() }
 /// Moves what has arrived to `into` and gives the server room for more.
 priv fn stream2_take(mut s: Stream2, mut l: Link, mut into: std.bytes.Bytes) fails { rush.core.NetError } {
     stream2_feed(mut s, mut l)?
-    let n = s.held.len()
-    if n == 0 { return }
     into.push_bytes(s.held.view_of())
     s.held.clear()
+    stream2_make_room(mut s, mut l)?
+}
+
+priv fn stream2_make_room(mut s: Stream2, mut l: Link) fails { rush.core.NetError } {
+    if s.owed == 0 { return }
     let out = std.bytes.Bytes.new()
-    s.conn.release_stream_capacity_lazy(s.id, n, mut out) catch { e => fail refused2(e) }
+    s.conn.release_stream_capacity_lazy(s.id, s.owed, mut out) catch { e => fail refused2(e) }
+    s.owed = 0
     link_queue(mut l, out.view_of())?
 }
 
@@ -84,6 +93,7 @@ priv fn stream2_feed(mut s: Stream2, mut l: Link) fails { rush.core.NetError } {
             }
             .Some(.Data { stream, bytes, end_stream }) if stream == s.id => {
                 s.held.push_bytes(bytes)
+                s.owed += bytes.len()
                 s.done = end_stream
             }
             .Some(.Trailers { stream, .. }) if stream == s.id => s.done = true,

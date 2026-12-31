@@ -132,3 +132,45 @@ test "malformed chunks are refused" {
     // As large as a size can be, which must not overflow.
     assert w_chunks("ffffffffffffffff\r\nab", 100) == "ab Body.Chunked { 0: ChunkAt.Data { 0: 18446744073709551613 } } 0"
 }
+
+/// `text` with some bytes replaced, taken out or cut off.
+priv fn w_damaged(text: [u8], mut state: u64) -> Vec<u8> {
+    let out = text.to_vec()
+    for _ in 0..4 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        if out.is_empty() { break }
+        let r = state >> 24
+        let i = r % out.len()
+        match (r >> 20) % 4 {
+            0 => out.truncate(i),
+            1 => { let _ = out.remove(i) ?? 0 }
+            _ => out[i] = (r >> 28).to_u8(),
+        }
+    }
+    out
+}
+
+test "damaged input is refused and never traps" {
+    let head = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 12, 12\r\nTransfer-Encoding: chunked\r\nA: gr\u{fc}n\r\n b\r\n\r\n")
+    let chunks = std.bytes.of_str("5;a=b\r\nhello\r\n00A\r\n0123456789\r\n0\r\nT: 1\r\n\r\n")
+    let ask = std.bytes.of_str("Digest realm=\"a\\\"\", nonce=\"n\", qop=\"auth\", Basic x==, Digest realm=b, nonce=c, algorithm=MD5-sess")
+    let place = std.bytes.of_str("https://us:er@b\u{fc}cher.example:8443/a/../b?c=%zz#d")
+    let gzip = std.compress.gzip.compress("hello hello hello")
+    let zstd = std.compress.zstd.compress("hello hello hello")
+    let state: u64 = 42
+    for _ in 0..20_000 {
+        if (try parse_head(w_damaged(head, mut state))) is .Ok(.Some((h, _))) { let _ = try framing(h, "GET") }
+        let inbox = std.bytes.Bytes.from_vec(w_damaged(chunks, mut state))
+        let body: Body = .Chunked(.Size)
+        let into = std.bytes.Bytes.new()
+        let _ = try take_body(mut inbox, mut body, mut into)
+        for c in challenges(text_of(w_damaged(ask, mut state))) { assert answer(c, "GET", "/", "u", "p", "c").starts_with("Digest ") }
+        let to = text_of(w_damaged(place, mut state))
+        if resolve(rush.core.Url { scheme: .Http, host: "a", port: 80, target: "/" }, to) is .Some(u) { assert u.target.starts_with("/") && !u.host.is_empty() }
+        let _ = f_coded("gzip", w_damaged(gzip, mut state), 1_000)
+        let _ = f_coded("zstd", w_damaged(zstd, mut state), 1_000)
+        let _ = f_coded("deflate", w_damaged(gzip, mut state), 1_000)
+        let _ = f_coded("br", w_damaged(zstd, mut state), 1_000)
+        let _ = try parse_proxy(to)
+    }
+}

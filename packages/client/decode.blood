@@ -1,0 +1,150 @@
+/// Undoes the Content-Encoding of a body.
+namespace rush.client
+
+/// The body behind `head` without its gzip, deflate, br or zstd coding, in the order the header
+/// names them. More than `max` bytes, also between two codings, is an error, so that a small response
+/// cannot fill the memory. An empty body stays empty.
+pub fn decode_body(head: rush.core.Head, body: [u8], max: u64) -> Vec<u8> fails { rush.core.NetError } {
+    let d = Decoder.new(head, max)?
+    let out = std.bytes.Bytes.new()
+    d.push(body, mut out)?
+    d.finish(mut out)?
+    out.into_vec()
+}
+
+/// Decodes a body that comes in pieces. gzip and zstd come out as they go in; deflate and br are
+/// kept until `finish`, because their decoders want the whole input.
+pub struct Decoder { priv stages: Vec<Stage>, priv max: u64, priv out: u64 = 0, priv empty: bool = true }
+
+priv enum Stage {
+    Gzip { d: std.compress.gzip.Decoder },
+    Zstd { d: std.compress.zstd.Decoder },
+    Whole { kind: Held, input: std.bytes.Bytes },
+}
+
+@derive(Copy, Eq)
+priv enum Held { Deflate, Brotli }
+
+/// The most codings that are undone; real responses have one.
+priv const MAX_CODINGS: u64 = 4
+priv const STEP: u64 = 1_048_576
+
+/// `max` bounds the decoded body as a whole.
+pub fn Decoder.new(head: rush.core.Head, max: u64) -> Decoder fails { rush.core.NetError } {
+    let names: Vec<str> = []
+    for h in head.headers {
+        if !h.name.eq_ignore_ascii_case("content-encoding") { continue }
+        for part in h.value.split(",") {
+            let name = std.text.ascii_lower_str(part.trim())
+            if name.is_empty() || name == "identity" { continue }
+            if names.len() == MAX_CODINGS { fail .Protocol { detail: "the response has more than $MAX_CODINGS content codings" } }
+            names.push(name)
+        }
+    }
+    let stages: Vec<Stage> = []
+    // The coding named last was applied last, so it is undone first.
+    for i in 0..names.len() {
+        let name = names[names.len() - 1 - i]
+        stages.push(match name {
+            "gzip" | "x-gzip" => .Gzip { d: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max }) },
+            "zstd" => .Zstd { d: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: max }) },
+            "deflate" => .Whole { kind: .Deflate, input: std.bytes.Bytes.new() },
+            "br" => .Whole { kind: .Brotli, input: std.bytes.Bytes.new() },
+            _ => fail .Protocol { detail: "the content coding \"${printable(name)}\" is not supported" }
+        })
+    }
+    Decoder { stages, max }
+}
+
+/// Whether there is anything to undo.
+pub fn Decoder.is_plain(d: Decoder) -> bool { d.stages.is_empty() }
+
+/// Takes the next bytes of the body and appends what they decode to.
+pub fn Decoder.push(mut d: Decoder, bytes: [u8], mut into: std.bytes.Bytes) fails { rush.core.NetError } {
+    if bytes.len == 0 { return }
+    d.empty = false
+    decoder_run(mut d, bytes, false, mut into)?
+}
+
+/// Appends what is left at the end of the body, and fails when the coded body is cut off.
+pub fn Decoder.finish(mut d: Decoder, mut into: std.bytes.Bytes) fails { rush.core.NetError } {
+    if d.empty { return }
+    decoder_run(mut d, b"", true, mut into)?
+}
+
+priv fn decoder_run(mut d: Decoder, bytes: [u8], last: bool, mut into: std.bytes.Bytes) fails { rush.core.NetError } {
+    let n = d.stages.len()
+    let before = into.len()
+    if n == 0 {
+        into.push_bytes(bytes)
+    } else {
+        let current: Vec<u8> = []
+        stage_run(mut d.stages[0], bytes, last, d.max, mut current)?
+        for i in 1..n {
+            let next: Vec<u8> = []
+            stage_run(mut d.stages[i], current, last, d.max, mut next)?
+            current = next
+        }
+        into.push_bytes(current)
+    }
+    d.out += into.len() - before
+    if d.out > d.max { fail too_large(d.max) }
+}
+
+priv fn too_large(max: u64) -> rush.core.NetError { .Protocol { detail: "the decoded body is larger than $max bytes" } }
+
+priv fn stage_run(mut stage: Stage, bytes: [u8], last: bool, max: u64, mut out: Vec<u8>) fails { rush.core.NetError } {
+    let taken = std.mem.replace<Stage>(mut stage, .Whole { kind: .Deflate, input: std.bytes.Bytes.new() })
+    match move taken {
+        .Gzip { d } => {
+            let r = try gzip_run(mut d, bytes, last, mut out)
+            stage = .Gzip { d }
+            if r is .Err(e) { fail if e is .OutputTooLarge { too_large(max) } else { damaged("gzip") } }
+        }
+        .Zstd { d } => {
+            let r = try zstd_run(mut d, bytes, last, mut out)
+            stage = .Zstd { d }
+            if r is .Err(e) { fail if e is .OutputTooLarge { too_large(max) } else { damaged("zstd") } }
+        }
+        .Whole { kind, input } => {
+            input.push_bytes(bytes)
+            if last { whole_run(kind, input.view_of(), max, mut out)? }
+            stage = .Whole { kind, input }
+        }
+    }
+}
+
+priv fn damaged(name: str) -> rush.core.NetError { .Protocol { detail: "the $name data of the body is damaged or cut off" } }
+
+priv fn gzip_run(mut d: std.compress.gzip.Decoder, bytes: [u8], last: bool, mut out: Vec<u8>) fails { std.compress.gzip.Error } {
+    let (_, made) = d.push_bounded(bytes, STEP, mut out)?
+    // A step that made nothing has nothing pending.
+    while made > 0 {
+        let (_, more) = d.push_bounded(b"", STEP, mut out)?
+        made = more
+    }
+    if last { while !d.is_finished() { let _ = d.finish_bounded(STEP, mut out)? } }
+}
+
+priv fn zstd_run(mut d: std.compress.zstd.Decoder, bytes: [u8], last: bool, mut out: Vec<u8>) fails { std.compress.zstd.Error } {
+    if bytes.len > 0 { d.push(bytes, mut out)? }
+    if last { let _ = d.finish_reuse(mut out)? }
+}
+
+priv fn whole_run(kind: Held, input: [u8], max: u64, mut out: Vec<u8>) fails { rush.core.NetError } {
+    match kind {
+        .Brotli => {
+            let _ = brotli.decompress_into(input, max, mut out) catch {
+                brotli.Error.OutputTooLarge => fail too_large(max),
+                brotli.Error.Truncated | brotli.Error.InvalidStream | brotli.Error.TrailingGarbage => fail damaged("br"),
+            }
+        }
+        .Deflate => {
+            // RFC 9110 means the zlib format, but some servers send the bare data.
+            let options = std.compress.deflate.Options { max_out: max }
+            let zlib = input.len >= 2 && input[0] & 0x0f == 8 && (input[0].to_u64() * 256 + input[1].to_u64()) % 31 == 0
+            let r = if zlib { try std.compress.deflate.inflate_zlib_into(input, options, mut out) } else { try std.compress.deflate.inflate_into(input, options, mut out) }
+            if r is .Err(e) { fail if e is .OutputTooLarge { too_large(max) } else { damaged("deflate") } }
+        }
+    }
+}
