@@ -59,7 +59,14 @@ priv fn run_command(command: std.sys.Command, busy: Busy) -> (Option<std.sys.Exi
                 busy.on(.Request)
             }
         }
-    } catch { e => { std.sys.IoChild.abort(move child); fail e } }
+    } catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            // `wait_within` reads too, and has a limit of its own: EFBIG, on Linux as on macOS.
+            if e.kind is .Other { code: 27 } { return (.None, []) }
+            fail e
+        }
+    }
     if exit is .None { std.sys.IoChild.abort(move child) } else { let _ = std.sys.IoChild.wait(move child)? }
     (exit, std.bytes.Bytes.into_vec(move printed))
 }
