@@ -1,0 +1,80 @@
+namespace rush.load
+
+/// Runs `load` over https against a server of its own that shows itself as `front`.
+priv fn sealed(front: rush.bench.Front, path: str, load: rush.core.Load) -> Result<Stats, rush.core.NetError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Env }
+    fails { std.sys.IoError, tls.CertWriteError }
+{
+    let dir = std.r#test.TempDir.with_prefix("rush-load-tls")?
+    defer dir.close()?
+    let ca = "${dir.path()}/ca.pem"
+    std.sys.Fs.write(ca, rush.bench.ca_pem()?)?
+    let server = rush.bench.Server.start(rush.bench.Config { threads: 2, front })?
+    let l = load.clone()
+    l.request.url.scheme = .Https
+    l.request.url.port = server.port
+    l.request.url.target = path.clone()
+    if l.request.body.len() > 0 { l.request.headers.push(header("Content-Length", "${l.request.body.len()}")) }
+    l.transport.ca_file = .Some(ca)
+    let result = try run(l)
+    server.stop()
+    result
+}
+
+test "https: exact counts, one session per connection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = (sealed(.Tls, "/", of(3000, 12, 3))?)?
+        assert s.completed == 3000 && s.failed() == 0
+        assert s.bytes == 3000 * 13
+        assert s.connect.count <= 12
+    }
+}
+
+test "https: the server may close after each response, or end a body with close_notify" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for c in [("/close", 13u64), ("/until-close", 11)] {
+            let s = (sealed(.Tls, c.0, of(20, 3, 1))?)?
+            assert s.completed == 20 && s.failed() == 0 && s.bytes == 20 * c.1
+        }
+        let l = of(20, 3, 1)
+        l.keep_alive = false
+        let s = (sealed(.Tls, "/", l)?)?
+        assert s.completed == 20 && s.connect.count == 20
+    }
+}
+
+test "https: a body cut off without close_notify is an error" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = (sealed(.Tls, "/cut", of(10, 2, 1))?)?
+        assert s.completed == 0 && s.failed() == 10
+    }
+}
+
+test "https: what cannot be trusted or spoken to ends the run before it starts" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        assert (sealed(.OldTls, "/", of(10, 2, 1))?) is .Err(rush.core.NetError.TlsVersion { .. })
+        assert (sealed(.OtherHost, "/", of(10, 2, 1))?) is .Err(rush.core.NetError.Tls { .. })
+        let l = of(10, 2, 1)
+        // A server without TLS waits for the rest of a request.
+        l.transport.connect_timeout = 150_000_000
+        assert (sealed(.Plain, "/", l)?) is .Err(rush.core.NetError.Timeout { .. })
+        l.transport.verify = false
+        assert (sealed(.Tls, "/", l)?) is .Err(rush.core.NetError.Tls { .. })
+    }
+}
+
+test "https: requests allocate nothing once the connections are up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let name = tls.ServerName.parse("127.0.0.1")?
+        let store = tls.TrustStore.from_pem(rush.bench.ca_pem()?)?
+        let server = rush.bench.Server.start(rush.bench.Config { threads: 1, front: .Tls })?
+        let trust = Trust { name, roots: std.sync.Shared.new(move store) }
+        let few = allocations(server.port, 400, .Some(trust.client()))
+        let many = allocations(server.port, 20_000, .Some(trust.client()))
+        server.stop()
+        trust.free()
+        assert few.1 == 400 && many.1 == 20_000
+        // Handshakes differ by a few allocations, but nothing may grow with the requests.
+        assert many.0 < few.0 + 200
+    }
+}

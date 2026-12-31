@@ -1,0 +1,210 @@
+namespace rush.load
+
+/// Runs `load` against a server of its own, and tells how many requests and connections that saw.
+fn against(path: str, load: rush.core.Load) -> (Stats, u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
+    fails { rush.core.NetError, std.sys.IoError }
+{
+    let server = rush.bench.Server.start(rush.bench.Config { threads: 2 })?
+    let l = sample(load.report)
+    l.request.url.port = server.port
+    l.request.url.target = path.clone()
+    l.request.headers.push(header("Host", "localhost"))
+    l.request.body = load.request.body.clone()
+    if l.request.body.len() > 0 { l.request.headers.push(header("Content-Length", "${l.request.body.len()}")) }
+    l.request.method = load.request.method.clone()
+    l.transport.timeout = load.transport.timeout
+    l.amount = load.amount
+    l.connections = load.connections
+    l.threads = load.threads
+    l.rate = load.rate
+    l.correct_latency = load.correct_latency
+    l.keep_alive = load.keep_alive
+    l.file = load.file.clone()
+    let result = try run(l)
+    // The probe that finds the address is a connection of its own.
+    let seen = (server.served(), server.accepted())
+    server.stop()
+    match result { .Ok(s) => (s, seen.0, seen.1), .Err(e) => fail e }
+}
+
+fn of(n: u64, connections: u32, threads: u32) -> rush.core.Load {
+    let l = sample(.Quiet)
+    l.amount = .Requests(n)
+    l.connections = connections
+    l.threads = threads
+    l
+}
+
+test "a fixed number of requests is exact, whatever the threads and connections" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for shape in [(1u64, 50u32, 4u32), (3, 2, 2), (200, 50, 3), (5000, 7, 3), (20_001, 64, 5)] {
+            let (s, served, accepted) = against("/", of(shape.0, shape.1, shape.2))?
+            assert s.completed == shape.0
+            assert served == shape.0
+            assert s.failed() == 0 && s.aborted == 0
+            assert s.latency.count == shape.0
+            assert s.bytes == shape.0 * 13
+            assert accepted <= shape.1.to_u64() + 1
+            assert s.good() == shape.0
+        }
+    }
+}
+
+test "every kind of framing is read to its end" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for c in [("/chunked", 13u64, true), ("/continue", 2, true), ("/split", 2, true), ("/until-close", 11, false), ("/close", 13, false)] {
+            let (s, _served, accepted) = against(c.0, of(40, 4, 2))?
+            assert s.completed == 40 && s.failed() == 0
+            assert s.bytes == 40 * c.1
+            assert if c.2 { accepted <= 5 } else { accepted >= 41 }
+        }
+    }
+}
+
+test "without keep-alive every request has a connection of its own" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(60, 5, 2)
+        l.keep_alive = false
+        let (s, _served, _accepted) = against("/", l)?
+        assert s.completed == 60
+        assert s.connect.count == 60
+    }
+}
+
+test "a server that announces to close and doesn't holds nothing up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (s, _served, accepted) = against("/stay", of(200, 4, 1))?
+        assert s.completed == 200 && s.failed() == 0 && accepted >= 201
+        // Only the first round waits for the server.
+        assert s.elapsed < 1_000_000_000
+    }
+}
+
+test "a request larger than the socket buffers arrives whole" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(12, 3, 1)
+        l.request.body = Vec.filled(3_000_000, 'b')
+        l.request.method = "POST"
+        let (s, served, _accepted) = against("/", l)?
+        assert s.completed == 12 && served == 12
+        assert s.sent > 36_000_000
+    }
+}
+
+test "a connection without a response is an error, not a success" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for c in [("/drop", ErrorKind.Closed), ("/garbage", ErrorKind.Protocol)] {
+            let (s, _served, _accepted) = against(c.0, of(30, 3, 1))?
+            assert s.completed == 0 && s.latency.count == 0
+            // A server that closes with unread data resets the connection.
+            assert s.errors[c.1.index()] + s.errors[ErrorKind.Reset.index()] == 30
+        }
+    }
+}
+
+test "requests time out, and the run ends" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(6, 3, 1)
+        l.transport.timeout = 60_000_000
+        let (s, _served, _accepted) = against("/hang", l)?
+        assert s.errors[ErrorKind.Timeout.index()] == 6
+        assert s.elapsed >= 120_000_000 && s.elapsed < 2_000_000_000
+    }
+}
+
+test "the deadline ends the run and running requests count apart" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(0, 5, 2)
+        l.amount = .Duration(200_000_000)
+        let (s, _served, _accepted) = against("/hang", l)?
+        assert s.aborted == 5 && s.completed == 0 && s.failed() == 0
+        assert s.elapsed >= 200_000_000 && s.elapsed < 1_000_000_000
+        let (t, _served2, _accepted2) = against("/", l)?
+        assert t.completed > 100 && t.failed() == 0 && t.aborted <= 5
+    }
+}
+
+test "the rate holds over all connections and threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(100, 10, 3)
+        l.rate = 500
+        let (s, _served, _accepted) = against("/", l)?
+        assert s.completed == 100
+        // The last of 100 requests starts after 99/500 s.
+        assert s.elapsed >= 198_000_000 && s.elapsed < 1_000_000_000
+    }
+}
+
+test "corrected latency counts the wait behind slow responses" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // One connection, 100 requests a second, and every response takes 30 ms.
+        let l = of(10, 1, 1)
+        l.rate = 100
+        let (plain, _s1, _a1) = against("/slow", l)?
+        l.correct_latency = true
+        let (corrected, _s2, _a2) = against("/slow", l)?
+        assert plain.latency.min >= 30_000_000 && corrected.latency.min >= 30_000_000
+        // The tenth request was due after 90 ms and could only start after 270.
+        assert corrected.latency.max >= 210_000_000
+        assert plain.latency.max < corrected.latency.max
+    }
+}
+
+test "nobody listening is an error at once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = of(1000, 10, 2)
+        l.request.url.port = 1
+        assert (try run(l)) is .Err(.Connect { .. })
+    }
+}
+
+test "CSV has a header and a row for every request" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("rush-load")?
+        defer dir.close()?
+        let path = "${dir.path()}/rows.csv"
+        let l = of(3000, 20, 3)
+        l.report = .Csv
+        l.file = .Some(path.clone())
+        let (s, _served, _accepted) = against("/", l)?
+        assert s.completed == 3000
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        assert lines.len() == 3001
+        for line in lines { assert line.split(",").len() == 8 }
+    }
+}
+
+/// Runs one thread's work on this thread and counts its allocations.
+fn allocations(port: u16, requests: u64, move client: Option<tls.Client>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
+    let messages = std.sync.Channel.new<Message>(4)
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let plan = Plan {
+        start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
+        bodyless: false, dns: 0, rows: false, parts: false, index: 0, threads: 1, connections: 20,
+    }
+    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink(), client: move client }
+    let before = std.perf.heap_allocs()
+    work(move job)
+    let after = std.perf.heap_allocs()
+    let done: u64 = 0
+    if messages.try_recv() is .Ok(m) { if m is .End { stats, .. } { done = stats.completed } }
+    std.sync.Channel.release(move messages)
+    std.sync.Shared.release(move control)
+    (after - before, done)
+}
+
+test "requests allocate nothing once the connections are up" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let server = rush.bench.Server.start(rush.bench.Config { threads: 1 })?
+        let port = server.port
+        let few = allocations(port, 200, .None)
+        let many = allocations(port, 20_000, .None)
+        server.stop()
+        assert few.1 == 200 && many.1 == 20_000
+        assert few.0 > 0
+        assert many.0 == few.0
+    }
+}

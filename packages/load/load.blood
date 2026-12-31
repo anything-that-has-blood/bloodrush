@@ -1,1 +1,174 @@
+/// `bloodrush load`: sends one request over many connections and measures it.
 namespace rush.load
+
+/// How often the live view is drawn, and how often threads report to it.
+priv const FRAME: u64 = 100_000_000
+
+/// Runs `load` to its end, or until Ctrl-C, and returns what was measured. While it runs, CSV rows go to
+/// `load.file` or stdout, and the live view to stderr when that is a terminal. The caller prints `report`.
+pub fn run(load: rush.core.Load) -> Stats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
+    fails { rush.core.NetError }
+{
+    check_plan(load)?
+    let Wire { host, port, payload } = encode(load)?
+    let (names, dns) = look_up(host)?
+    let trust: Option<Trust> = if load.request.url.scheme == .Https { .Some(load_trust(load)?) } else { .None }
+    defer { if move trust is .Some(t) { t.free() } }
+    let address = find_server(names, port, load.transport.connect_timeout, trust, load.request.url.host)?
+    let connections = load.connections.to_u64()
+    let threads = std.num.clamp(if load.threads == 0 { usual_threads(connections, trust is .Some(_)) } else { load.threads.to_u64() }, 1u64, connections)
+    let rows: Option<std.os.Fd> = if load.report == .Csv { open_rows(load.file)? } else { .None }
+    defer { if move rows is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let show = load.live && std.sys.Stdio.is_tty(2)
+    let view = Live { target: show_target(load.request), connections, threads }
+    // Before the threads start, so that they inherit the blocked signals on Linux.
+    let watch: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([.Int, .Term])) { .Ok(s) => .Some(move s), .Err(_) => .None }
+    let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
+    let messages = std.sync.Channel.new<Message>(threads * 4)
+    let start = std.perf.now_ns()
+    let plan = Plan {
+        start,
+        deadline: if load.amount is .Duration(d) { start.saturating_add(d) } else { NEVER },
+        requests: if load.amount is .Requests(n) { n } else { NEVER },
+        rate: load.rate, correct_latency: load.correct_latency, keep_alive: load.keep_alive,
+        timeout: load.transport.timeout, connect_timeout: load.transport.connect_timeout,
+        bodyless: load.request.method == "HEAD", dns, rows: load.report == .Csv, parts: show,
+        index: 0, threads, connections: 0,
+    }
+    let trouble: Option<rush.core.NetError> = .None
+    let handles = Vec.new_linear<std.sys.Thread<()>>()
+    for index in 0..threads {
+        let share = Plan { index, connections: connections / threads + (if index < connections % threads { 1 } else { 0 }), ..plan }
+        let job = Job { plan: share, address, payload: payload.clone(), control: control.share(), out: messages.sink(), client: client_of(trust) }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("load"), stack_bytes: .Some(524_288) }, { move j => work(move j) }) {
+            .Ok(t) => handles.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Job { control: c, out, client, .. } = move arg
+                close_client(move client)
+                std.sync.Shared.release(move c)
+                std.sync.Sink.release(move out)
+                trouble = .Some(.Connect { address: address.text(), detail: "cannot start a thread: $error" })
+            },
+        }
+    }
+    let total = Stats.new()
+    let running = handles.len_linear()
+    let next_frame = start
+    let screen = std.bytes.Bytes.new()
+    while running > 0 {
+        let now = std.perf.now_ns()
+        if show && now >= next_frame {
+            next_frame = now + FRAME
+            screen.clear()
+            view.draw(total, load.amount, now - start, screen_width(), mut screen)
+            let _ = try std.sys.Stdio.write_err_bytes(screen.view_of())
+        }
+        if messages.recv_timeout(FRAME) is .Ok(m) {
+            match move m {
+                .Part(s) => total.merge(s),
+                .Rows(block) => if trouble is .None && !write_rows(rows, block, load.file, mut trouble) { total.interrupted = true },
+                .End { stats, fatal } => {
+                    total.merge(stats)
+                    running -= 1
+                    if fatal is .Some(e) { trouble = .Some(e.clone()) }
+                },
+            }
+        }
+        if watch is .Some(s) && (std.sys.Signals.try_recv(s) catch { _ => .None }) is .Some(_) { total.interrupted = true }
+        if total.interrupted || trouble is .Some(_) { control.with({ c => c.stop.store(true, .Relaxed) }) }
+    }
+    if show {
+        screen.clear()
+        view.erase(mut screen)
+        let _ = try std.sys.Stdio.write_err_bytes(screen.view_of())
+    }
+    handles.drain_with({ move t => std.sys.Thread.join(move t) })
+    std.sync.Channel.release(move messages)
+    std.sync.Shared.release(move control)
+    match move watch { .Some(s) => { let _ = try std.sys.Signals.close(move s) }, .None => () }
+    if trouble is .Some(e) { fail e.clone() }
+    total.dns = dns
+    total
+}
+
+/// One thread sends some 180,000 requests a second, and most of the time is spent in the kernel: more
+/// threads than needed only take cores from a server on the same machine. TLS handshakes need more of the
+/// processor. `--worker-threads` overrides it.
+priv fn usual_threads(connections: u64, https: bool) -> u64 { std.num.clamp(connections / 4, 1u64, if https { 6 } else { 3 }) }
+
+priv fn show_target(r: rush.core.Request) -> str {
+    let host = if r.url.host.contains(":") { "[${r.url.host}]" } else { r.url.host.clone() }
+    "${r.method} ${if r.url.scheme == .Https { "https" } else { "http" }}://$host:${r.url.port}${r.url.target}"
+}
+
+priv fn screen_width() -> u64 needs { std.sys.Tty } {
+    let err = std.os.from_raw(2)
+    let size = try std.sys.Tty.winsize(err)
+    let _ = std.os.into_raw(move err)
+    match size { .Ok(s) => if s.cols == 0 { 80 } else { s.cols.to_u64() }, .Err(_) => 80 }
+}
+
+priv const CSV_HEAD: str = "request-start,DNS,DNS+dialup,Response-delay,request-duration,bytes,status,error\n"
+
+/// Opens the file for the rows, if there is one, and writes the names of the columns.
+priv fn open_rows(file: Option<str>) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { rush.core.NetError } {
+    match file {
+        .None => { let _ = try std.sys.Stdio.write_out_no_sigpipe(CSV_HEAD); .None },
+        .Some(path) => {
+            let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail cannot_write(path, e) }
+            std.sys.Fs.write_all(fd, CSV_HEAD) catch { e => { std.sys.Fs.close_quiet(move fd); fail cannot_write(path, e) } }
+            .Some(move fd)
+        },
+    }
+}
+
+/// False when nobody reads the output any more, as with `| head`: that ends the run, but is no failure.
+priv fn write_rows(rows: Option<std.os.Fd>, block: std.bytes.Bytes, file: Option<str>, mut trouble: Option<rush.core.NetError>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let done = if rows is .Some(fd) { try std.sys.Fs.write_all(fd, block) } else { try std.sys.Stdio.write_out_no_sigpipe(block) }
+    match done {
+        .Ok(_) => true,
+        .Err(e) => {
+            if e.kind is .BrokenPipe { return false }
+            trouble = .Some(cannot_write(file ?? "the standard output", e))
+            true
+        },
+    }
+}
+
+priv fn cannot_write(path: str, e: std.sys.IoError) -> rush.core.NetError { rush.core.NetError.Protocol { detail: "cannot write $path: ${e.kind}" } }
+
+/// The addresses of `host` and how long it took to find them.
+priv fn look_up(host: str) -> (Vec<str>, u64) needs { std.sys.Dns } fails { rush.core.NetError } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return ([host.clone()].to_vec(), 0) }
+    let from = std.perf.now_ns()
+    let names = std.sys.Dns.resolve(host) catch { _ => fail rush.core.NetError.Dns { host: host.clone() } }
+    if names.is_empty() { fail rush.core.NetError.Dns { host: host.clone() } }
+    (move names, std.perf.now_ns() - from)
+}
+
+/// The first address that accepts a connection, so that a server that isn't there is an error right away
+/// and not a report full of failures.
+priv fn find_server(names: [str], port: u16, timeout: u64, trust: Option<Trust>, host: str) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { rush.core.NetError } {
+    let last: rush.core.NetError = .Closed
+    let limit: Option<std.os.Timespec> = if timeout == 0 { .None } else { .Some(std.os.Timespec { sec: (timeout / 1_000_000_000).to_i64(), nsec: (timeout % 1_000_000_000).to_i64() }) }
+    for name in names {
+        let ip = std.sys.IpAddr.parse(name) catch { _ => continue }
+        let address = std.sys.SocketAddr.from_ip(ip, port)
+        match (try std.sys.Net.connect(address, limit)) {
+            .Ok(fd) => {
+                let secured: Result<(), rush.core.NetError> = match client_of(trust) {
+                    .Some(c) => { let r = try try_handshake(fd, c, host, timeout); c.close(); r },
+                    .None => .Ok(()),
+                }
+                std.sys.Net.close_quiet(move fd)
+                match secured { .Ok(_) => return address, .Err(e) => fail e.clone() }
+            },
+            .Err(e) => last = if e.kind is .TimedOut { .Timeout { phase: "connect" } } else { .Connect { address: address.text(), detail: e.kind.message() } },
+        }
+    }
+    fail last
+}
+
+priv fn client_of(trust: Option<Trust>) -> Option<tls.Client> { match trust { .Some(t) => .Some(t.client()), .None => .None } }

@@ -1,0 +1,83 @@
+namespace rush.load
+
+fn sample(report: rush.core.Report) -> rush.core.Load {
+    rush.core.Load {
+        request: rush.core.Request { method: "GET", url: rush.core.Url { scheme: .Http, host: "127.0.0.1", port: 80, target: "/" }, headers: [] },
+        auth: .None, transport: rush.core.Transport {}, amount: .Requests(200), report, live: false,
+    }
+}
+
+fn filled() -> Stats {
+    let s = Stats.new()
+    for i in 1u64..=1000 { s.latency.record(i * 1_000_000); s.first_byte.record(i * 500_000) }
+    s.completed = 1000
+    s.bytes = 5_000_000
+    s.elapsed = 2_000_000_000
+    s.add_status(500, 10)
+    s.add_status(200, 990)
+    s.errors[ErrorKind.Timeout.index()] = 1000
+    s.aborted = 7
+    s.connect.record(1_500_000)
+    s
+}
+
+fn text_of(s: Stats, r: rush.core.Report, color: bool) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    report(s, sample(r), color, mut out)
+    out.to_str()?
+}
+
+test "the text report has the figures" {
+    let t = text_of(filled(), .Text, false)?
+    for want in ["Success rate:  50.00%", "Total:         2.0000 s", "Requests/sec:  500.0000", "Size/request:  4.88 KiB", "Slowest:       1.0000 s", "50.00% in 5", "[200] 990 responses\n  [500] 10 responses", "[1000] request timeout", "[7] aborted due to deadline"] {
+        assert t.contains(want)
+    }
+    assert !t.contains("\u{1b}")
+    assert text_of(filled(), .Text, true)?.contains("\u{1b}[31m[500]\u{1b}[0m")
+}
+
+test "a run without responses has no latencies and no NaN" {
+    for r in [rush.core.Report.Text, .Json] {
+        let t = text_of(Stats.new(), r, false)?
+        assert !t.contains("NaN") && !t.contains("inf") && !t.contains("Slowest")
+    }
+    assert text_of(Stats.new(), .Json, false)?.contains("\"fastest\": null")
+}
+
+test "the JSON report parses and uses seconds" {
+    let bytes = std.bytes.of_str(text_of(filled(), .Json, false)?)
+    let root = std.json.Cursor.new(bytes)
+    assert root.field("summary")?.field("totalData")?.as_u64()? == 5_000_000
+    assert root.field("statusCodeDistribution")?.field("500")?.as_u64()? == 10
+    assert root.field("errorDistribution")?.field("request timeout")?.as_u64()? == 1000
+    assert text_of(filled(), .Json, false)?.contains("\"total\": 2.000000000")
+    let _ = std.json.format_pretty(text_of(filled(), .Json, false)?)?
+}
+
+test "csv and quiet have no summary" {
+    assert text_of(filled(), .Csv, false)? == "" && text_of(filled(), .Quiet, false)? == ""
+}
+
+test "the live view keeps to the width and goes back up by as many lines" {
+    let v = Live { target: "GET http://exämple/\u{1b}[31m", connections: 5, threads: 1 }
+    let out = std.bytes.Bytes.new()
+    let s = filled()
+    for k in 0u64..30 {
+        out.clear()
+        s.completed += 10
+        v.draw(s, .Requests(100_000), k * 100_000_000, 40, mut out)
+        let text = out.to_str()?
+        let lines: u64 = 0
+        for l in text.lines() {
+            let n: u64 = 0
+            for _c in l.chars() { n += 1 }
+            assert n <= 39 + 8
+            lines += 1
+        }
+        assert lines == 6
+        assert k == 0 || text.starts_with("\r\u{1b}[6A\u{1b}[J")
+        assert !text.contains("[31m") || !text.contains("\u{1b}[31m")
+        if k > 12 { assert text.contains("Requests/sec  100 now") }
+    }
+    v.draw(s, .Duration(0), 0, 0, mut out)
+}

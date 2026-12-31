@@ -9,15 +9,16 @@ lead: What a load test with Bloodrush does not do, and what limits its results.
 
 ## Protocols
 
-`bloodrush load` uses HTTP/1.1 without TLS. These are refused before anything is sent:
+`bloodrush load` uses HTTP/1.1, over plain TCP or TLS 1.3. These are refused before anything is sent:
 
-- `https://` URLs
+- `https://` URLs through a proxy
+- `https://` URLs with `--insecure` or `--verify=no`, because the certificate is always verified
 - `--http2`
 - `--unix-socket`
-- SOCKS5 proxies; an `http://` proxy works
+- SOCKS5 and `https://` proxies; an `http://` proxy works for `http://` URLs
 - Digest authentication, because each request would need a challenge of its own
 
-A single request supports all of them.
+A single request supports HTTPS through a proxy, HTTP/2, unix sockets, SOCKS5 and Digest.
 
 ## Requests
 

@@ -17,7 +17,13 @@ A server that offers only TLS 1.2 or older cannot be reached. The error says tha
 
 ## Load tests
 
-`bloodrush load` does not support HTTPS. [Limits](load-limits) lists what it refuses.
+`bloodrush load` measures HTTPS servers with the same rules: TLS 1.3 only, and certificates are always verified. It uses HTTP/1.1.
+
+```sh
+bloodrush load -z 10s -c 50 --verify=ca.pem https://localhost:8443
+```
+
+Before the test, one connection checks the server. If the certificate is not valid or the server does not offer TLS 1.3, the test does not start. Each connection does its own handshake, without session resumption. The time of the handshake is part of the connection time. [Limits](load-limits) lists what is not supported.
 
 ## HTTP/2
 

@@ -45,7 +45,7 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 
 - `-n` and `-z` cannot be combined. In oha, `-z` overrides `-n`.
 - `load` must be the first argument.
-- By default, Bloodrush uses at most 3 threads. oha uses one for each physical core.
+- By default, Bloodrush uses at most 3 threads, or 6 for `https://`. oha uses one for each physical core.
 
 ## Not available
 
@@ -54,10 +54,10 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 - `--burst-delay` and `--burst-rate`
 - `--rand-regex-url`, `--urls-from-file` and `-Z`
 - `--redirect`: redirects are counted, not followed
-- `--insecure`: HTTPS, which needs it, is not supported under load
+- `--insecure`: certificates are always verified. `--verify=PATH` replaces `--cacert`, and trusts only that file.
 - `--connect-to`, `--ipv4`, `--ipv6` and `--no-pre-lookup`
 - `--stats-success-breakdown`, `--db-url` and `--time-unit`
-- HTTPS, HTTP/2, HTTP/3 and unix sockets under load. [A single request](https) supports HTTPS, HTTP/2 and unix sockets.
+- HTTP/2, HTTP/3, unix sockets and TLS 1.2 under load. [A single request](https) supports HTTP/2 and unix sockets.
 - Client certificates and AWS signatures
 
 An option that is not available is refused with a message, never ignored.
