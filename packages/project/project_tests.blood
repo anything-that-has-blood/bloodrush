@@ -1,0 +1,208 @@
+namespace rush.project
+
+priv const EXAMPLE: str = r#"[vars]
+host = "http://localhost:8080"
+port = 8080
+key = "k-{{secret.api-token}}"
+
+[env.staging]
+host = "https://staging.example.com"
+only = "{{$REGION}}"
+
+[auth.api]
+command = "bloodrush run login --select access_token"
+expires = "50m"
+
+[auth.basic]
+user = "ada"
+password = "{{secret.password}}"
+
+[auth.fixed]
+token = "{{key}}"
+
+[request.login]
+send = "POST {{host}}/login user=ada password={{secret.password}} again={{secret.password}}"
+
+[load.create-user-load]
+request = "create-user"
+options = "-n 2000 -c 50"
+[load.create-user-load.expect]
+success = 100
+rate = 1000
+p50 = "50ms"
+"p99.9" = "1m30s"
+
+[request.create-user]
+send = ["POST", "{{host}}/users", "name=Ada Lovelace"]
+auth = "api"
+[request.create-user.expect]
+status = 201
+time = "500ms"
+headers.content-type = "application/json"
+body."user.name" = "Ada"
+body.user.age = 36
+body.tags = ["a", { b = true }]
+
+[request.me]
+send = "{{host}}/me x={{only}}"
+auth = "basic"
+
+[load.own]
+send = "{{host}}/"
+auth = "fixed"
+"#
+
+priv fn sample(text: str) -> Project fails { ProjectError } { read(text, "/p", "/p/bloodrush.toml")? }
+
+/// The message of the error, or nothing.
+priv fn wrong(text: str) -> str {
+    let _ = sample(text) catch { e => return message(e) }
+    ""
+}
+
+/// The message when `name` is expanded, or nothing.
+priv fn why_not(p: Project, name: str, env: Option<str>, secrets: [(str, str)]) -> str needs { std.sys.Env } {
+    let _ = p.expand(name, env, secrets) catch { e => return message(e) }
+    ""
+}
+
+test "everything is listed in the order of the file" {
+    let rows = ["${l.name} ${l.kind == .Load} ${l.has_expect} ${l.send}" for l in sample(EXAMPLE)?.list()]
+    assert rows == [
+        "login false false POST {{host}}/login user=ada password={{secret.password}} again={{secret.password}}",
+        "create-user-load true true -n 2000 -c 50 POST {{host}}/users 'name=Ada Lovelace'",
+        "create-user false true POST {{host}}/users 'name=Ada Lovelace'",
+        "me false false {{host}}/me x={{only}}",
+        "own true false {{host}}/",
+    ]
+}
+
+test "the secrets a name needs, also through variables and credentials" {
+    let p = sample(EXAMPLE)?
+    assert p.secrets("login", .None)? == ["password"]
+    assert p.secrets("create-user", .None)?.is_empty()
+    assert p.secrets("me", .Some("staging"))? == ["password"]
+    assert p.secrets("own", .None)? == ["api-token"]
+}
+
+test "a request with a token command" {
+    provide { std.sys.Env.Test } {
+        let x = sample(EXAMPLE)?.expand("create-user", .None, [])?
+        assert x.kind == .Request
+        assert x.args == ["POST", "http://localhost:8080/users", "name=Ada Lovelace"]
+        assert x.token == Option.Some(TokenCommand { name: "api", command: "bloodrush run login --select access_token", lifetime: .Some(3_000_000_000_000) })
+        assert x.expect.status == Option.Some(201u16) && x.expect.time == Option.Some(500_000_000u64)
+        assert x.expect.headers == [("content-type", "application/json")]
+        assert x.expect.body == [("user.name", "\"Ada\""), ("user.age", "36"), ("tags", "[\"a\",{\"b\":true}]")]
+    }
+}
+
+test "an environment wins over the variables, and a value stays one word" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("REGION", "eu west")
+        let p = sample(EXAMPLE)?
+        let secrets: Vec<(str, str)> = [("password", "a 'b\" {{host}} \\"), ("api-token", "t")]
+        assert p.expand("me", .Some("staging"), secrets)?.args == [
+            "--auth-type=basic", "--auth=ada:a 'b\" {{host}} \\", "https://staging.example.com/me", "x=eu west",
+        ]
+        assert p.expand("own", .Some("staging"), secrets)?.args == ["load", "--auth-type=bearer", "--auth=k-t", "https://staging.example.com/"]
+    }
+}
+
+test "a load test takes over the request and its credentials" {
+    provide { std.sys.Env.Test } {
+        let x = sample(EXAMPLE)?.expand("create-user-load", .None, [])?
+        assert x.kind == .Load
+        assert x.args == ["load", "-n", "2000", "-c", "50", "POST", "http://localhost:8080/users", "name=Ada Lovelace"]
+        assert x.token is .Some(_)
+        assert x.expect.status is .None
+        assert x.expect.success == Option.Some(100.0) && x.expect.rate == Option.Some(1000.0)
+        assert x.expect.latency == [(500_000u64, 50_000_000u64), (999_000u64, 90_000_000_000u64)]
+    }
+}
+
+test "what is missing when a name is expanded" {
+    provide { std.sys.Env.Test } {
+        let p = sample(EXAMPLE)?
+        let cases: Vec<(str, Option<str>, str)> = [
+            ("create-usr", .None, "there is no request or load test \"create-usr\"; did you mean \"create-user\"?"),
+            ("login", .Some("stagin"), "there is no environment \"stagin\"; did you mean \"staging\"?"),
+            ("login", .None, "no value for {{secret.password}}: store it with `bloodrush vault set password`"),
+            ("me", .None, "no value for {{only}}: add it to [vars], or choose an environment that has it, such as --env staging"),
+            ("me", .Some("staging"), "no value for {{$$REGION}}: the environment variable REGION is not set"),
+        ]
+        for c in cases {
+            let secrets: Vec<(str, str)> = if c.0 == "me" { [("password", "x")] } else { [] }
+            assert why_not(p, c.0, c.1, secrets) == c.2
+        }
+        let q = sample("[vars]\nhost = \"x\"\n[request.a]\nsend = \"{{hsot}}\"")?
+        assert why_not(q, "a", .None, []) == "no value for {{hsot}}: add it to [vars] in bloodrush.toml; did you mean \"host\"?"
+    }
+}
+
+test "a damaged file names the line" {
+    let cases: Vec<(str, str)> = [
+        ("[request.a]\nsend = \"x\"\n[request.a.expect]\nstauts = 200", "4: unknown key \"stauts\" in [request.a.expect]; did you mean \"status\"?"),
+        ("\n[requests.a]\nsend = \"x\"", "2: unknown key \"requests\"; did you mean \"request\"?"),
+        ("request.a = { send = \"x\", bdoy = 1 }", "1: unknown key \"bdoy\" in [request.a]"),
+        ("[request.a]\nauth = \"b\"", "1: [request.a] needs send"),
+        ("[request.a]\nsend = \"GET 'x\"", "2: a ' is not closed"),
+        ("[request.a]\nsend = \" \"", "2: send is empty"),
+        ("[request.a]\nsend = \"load x\"", "2: send is a single request; write a load test as [load.NAME]"),
+        ("[request.a]\nsend = [\"GET\", 1]", "2: send must be a string or a list of strings"),
+        ("[request.\"a b\"]\nsend = \"x\"", "1: invalid name \"a b\": use letters, digits, \"-\", \"_\" and \".\""),
+        ("[auth.api]\ntoken = \"t\"\n[request.a]\nsend = \"x\"\nauth = \"apii\"", "5: there is no [auth.apii]; did you mean \"api\"?"),
+        ("[load.a]\nsend = \"x\"\n[request.a]\nsend = \"x\"", "1: \"a\" is already the name of a request"),
+        ("[load.a]\nrequest = \"b\"", "2: there is no [request.b]"),
+        ("[load.a]\noptions = \"-n 5\"", "1: [load.a] needs either request or send"),
+        ("[load.a]\nsend = \"x\"\nexpect.status = 200", "3: unknown key \"status\" in [load.a.expect]"),
+        ("[load.a]\nsend = \"x\"\nexpect.p99.9 = \"1s\"", "3: a percentile with a dot needs quotes: \"p99.9\" = \"50ms\""),
+        ("[load.a]\nsend = \"x\"\nexpect.success = 101", "3: success must be a percentage from 0 to 100"),
+        ("[request.a]\nsend = \"x\"\nexpect.time = 5", "3: time must be a time such as \"500ms\" or \"2m\""),
+        ("[request.a]\nsend = \"x\"\nexpect.status = \"200\"", "3: status must be a number such as 200"),
+        ("[request.a]\nsend = \"x\"\nexpect.body.n = nan", "3: the value of \"n\" does not exist in JSON"),
+        ("[vars]\na = \"{{b}}\"", "2: a variable can't use another one, {{b}}; only {{secret.NAME}} and {{$$NAME}}"),
+        ("[vars]\na = 1.5", "2: \"a\" in [vars] must be a string, a whole number, true or false"),
+        ("[env]\nstaging = 1", "2: staging must be a table, [env.staging]"),
+        ("[auth.a]\ntoken = \"t\"\nuser = \"u\"", "1: [auth.a] needs one of: command; token; user and password"),
+        ("[auth.a]\nuser = \"u\"", "1: [auth.a] needs password"),
+        ("[auth.a]\ntoken = \"t\"\ntype = \"basic\"", "3: type \"basic\" needs user and password"),
+        ("[auth.a]\ntoken = \"t\"\nexpires = \"5m\"", "3: expires works only with command"),
+        ("[auth.a]\nuser = \"a:b\"\npassword = \"\"", "2: a user can't contain \":\""),
+    ]
+    for c in cases { assert wrong(c.0) == "/p/bloodrush.toml:${c.1}" }
+    // The words of the parser for the rest; only the line is ours to promise.
+    assert wrong("[vars]\na = 1\nb = \n").starts_with("/p/bloodrush.toml:3: ")
+    assert wrong("[request.a]\nsend = \"x\"\n\n[request.a]\nsend = \"y\"").starts_with("/p/bloodrush.toml:4: ")
+}
+
+test "times" {
+    assert parse_time("1m30s") == Option.Some(90_000_000_000u64)
+    assert parse_time("2.5ms") == Option.Some(2_500_000u64)
+    for bad_time in ["", "5", "s", "5 s", "-1s", "0s", "1w", "1s2"] { assert parse_time(bad_time) is .None }
+}
+
+test "the nearest file above counts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/b/c")?
+        let none = ""
+        let _ = open("/a/b/c") catch { e => { none = message(e); sample("")? } }
+        assert none == "no bloodrush.toml in /a/b/c or above it"
+        std.sys.Fs.write("/a/bloodrush.toml", b"[request.x]\nsend = \"y\"")?
+        let p = open("/a/b/c")?
+        assert p.dir == "/a" && p.path == "/a/bloodrush.toml" && p.list().len() == 1
+        std.sys.Fs.write("/a/b/bloodrush.toml", b"")?
+        assert open("/a/b/c")?.dir == "/a/b"
+    }
+}
+
+test "a folder on the disk is resolved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("in"))?
+        std.sys.Fs.write(t.join(FILE), b"")?
+        let p = open(t.join("in/."))?
+        assert p.dir == std.path.resolve(t.path())?
+    }
+}
