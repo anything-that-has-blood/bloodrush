@@ -259,6 +259,7 @@ priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, 
         if n == 0 { break }
         busy.got(n)
         if !parts.body { continue }
+        let seen = plain.len()
         try { decoder.push(wire, mut plain)? } catch { x => { failed = .Some(x) } }
         if live {
             out.clear()
@@ -268,7 +269,7 @@ priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, 
             p.put(out)?
             if animated { busy.on(.Request) }
             if !more { binary = true; break }
-        } else if rush.render.is_binary(content_type, plain) {
+        } else if rush.render.is_binary(content_type, plain.view_range(seen, plain.len())) {
             binary = true
             break
         }
