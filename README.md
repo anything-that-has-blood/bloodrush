@@ -14,6 +14,8 @@ Repeat the same request under load and get a latency report:
 bloodrush load -z 30s -c 100 POST :8080/users name=Ada age:=36
 ```
 
+![The live view of a load test: progress, rate, percentiles, status codes and two charts](docs/live.svg)
+
 Save requests in `bloodrush.toml`, send them by name, and check their responses:
 
 ```sh

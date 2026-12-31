@@ -73,6 +73,7 @@ main h2 { margin: 3.25rem 0 0.75rem; font-size: 1.5rem; line-height: 1.25; font-
 main h2 a { color: inherit; text-decoration: none; }
 main h2 a:hover { text-decoration: underline; }
 main h3 { margin: 2.25rem 0 0.5rem; font-size: 1.125rem; line-height: 1.35; font-weight: 650; text-wrap: balance; }
+.live { display: block; max-width: 100%; height: auto; margin: 0 0 1.5rem; }
 main p, main ul, main > ol { max-width: 41rem; margin: 0 0 1.1rem; text-wrap: pretty; }
 main .lead { margin: 0.75rem 0 2.25rem; font-size: 1.25rem; line-height: 1.5; color: var(--soft); }
 main ul, main > ol { padding-left: 1.25rem; }

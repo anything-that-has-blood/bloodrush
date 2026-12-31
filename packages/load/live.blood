@@ -1,16 +1,27 @@
+/// The live view of a run: a dashboard that fills the terminal. `screen.blood` puts it there and takes it away again.
 namespace rush.load
 
-/// The charts need this much of the terminal; a smaller one gets the figures alone.
-priv const CHART_COLS: u64 = 64
-priv const CHART_ROWS: u64 = 20
-/// Rows of the columns, without the two rows of text below them.
-priv const HIGH: u64 = 7
+/// The panels need this much of the terminal; a smaller one gets the figures alone.
+priv const PANEL_COLS: u64 = 76
+priv const PANEL_ROWS: u64 = 22
+/// The cells that a column in the chart of the rate can have, without the space after it. They get thinner before each stands for
+/// more time.
+priv const COLUMNS: [u64; 3] = [6, 3, 1]
+/// How many seconds a column of the chart can stand for.
+priv const SCALES: [(u64, str); 6] = [(1, "1 s"), (5, "5 s"), (10, "10 s"), (60, "1 min"), (300, "5 min"), (600, "10 min")]
+priv const SECOND: u64 = 1_000_000_000
 
-/// The lines that show a run while it goes on. They are drawn over again in place with cursor movements
-/// alone: no other screen, no hidden cursor and no raw mode, so there is nothing to restore whatever
-/// ends the program. `seconds` has the responses of each second. Rates are taken over the last `window` drawings, about a second.
-/// `late` is how old a response is on average when it is drawn.
-struct Live { target: str, connections: u64, threads: u64, streams: u64 = 1, color: bool = false, unit: Option<str> = .None, window: u64 = 10, late: u64 = 150_000_000, lines: u64 = 0, marks: Vec<(u64, u64)> = [], drawn: u64 = 0, seconds: Vec<u64> = [], counted: u64 = 0, until: u64 = 0 }
+/// What a thread reported at once, for the figures of the last second. In a sum of them, `at` is the time that it covers and `sum` the
+/// average latency.
+@derive(Copy)
+struct Note { at: u64, completed: u64, bytes: u64, sum: u64, min: u64, max: u64 }
+
+/// `seconds` has the responses of each second. `every` is the time from one report of a thread to the next. `scale` is an index of
+/// `SCALES` chosen with a key, `keys` whether keys can be pressed.
+struct Live {
+    target: str, connections: u64, threads: u64, streams: u64 = 1, color: bool = false, unit: Option<str> = .None, every: u64 = 100_000_000, keys: bool = false,
+    scale: Option<u64> = .None, shown: u64 = 0, notes: Vec<Note> = [], seconds: Vec<u64> = [], until: u64 = 0,
+}
 
 /// A part of a line, in the color of the terminal if it has no tone.
 priv struct Piece { text: str, tone: Option<Tone> = .None }
@@ -18,135 +29,349 @@ priv struct Piece { text: str, tone: Option<Tone> = .None }
 priv fn plain(text: str) -> Piece { Piece { text: text.clone() } }
 priv fn toned(text: str, tone: Tone) -> Piece { Piece { text: text.clone(), tone: .Some(tone) } }
 
-/// Appends one drawing to `out`; `width` and `height` are those of the terminal.
-fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, width: u64, height: u64, mut out: std.bytes.Bytes) {
-    let mark = (elapsed, s.completed)
-    if v.marks.len() < v.window { v.marks.push(mark) } else { v.marks[v.drawn % v.window] = mark }
-    v.drawn += 1
-    let oldest = if v.marks.len() < v.window { v.marks[0] } else { v.marks[v.drawn % v.window] }
-    let rate = if elapsed > oldest.0 { (s.completed - oldest.1).to_f64() * 1e9 / (elapsed - oldest.0).to_f64() } else { 0.0 }
-    let average = if elapsed == 0 { 0.0 } else { s.completed.to_f64() * 1e9 / elapsed.to_f64() }
-    while v.seconds.len() <= elapsed / 1_000_000_000 { v.seconds.push(0) }
-    // The new responses came evenly since the last drawing; some may belong to the second before.
-    let to = elapsed.saturating_sub(v.late)
-    let second = to / 1_000_000_000
-    let fresh = s.completed - v.counted
-    let before = if second > 0 && v.until < second * 1_000_000_000 { (fresh.to_f64() * (second * 1_000_000_000 - v.until).to_f64() / (to - v.until).to_f64()).to_u64() } else { 0u64 }
+/// Takes in what a thread reported.
+fn Live.note(mut v: Live, part: Stats, elapsed: u64) {
+    if part.completed == 0 { return }
+    // They came evenly since the last report of the thread, and so some perhaps in the second before.
+    let second = elapsed / SECOND
+    while v.seconds.len() <= second { v.seconds.push(0) }
+    let young = elapsed % SECOND
+    let before = if second > 0 && young < v.every { (part.completed.to_f64() * (v.every - young).to_f64() / v.every.to_f64()).to_u64() } else { 0u64 }
     if before > 0 { v.seconds[second - 1] += before }
-    v.seconds[second] += fresh - before
-    v.counted = s.completed
-    v.until = to
+    v.seconds[second] += part.completed - before
+    v.notes = [n for n in v.notes if n.at + SECOND + 2 * v.every >= elapsed]
+    v.notes.push(Note { at: elapsed, completed: part.completed, bytes: part.bytes, sum: part.latency.sum, min: part.latency.min, max: part.latency.max })
+}
 
-    let charts = width >= CHART_COLS && height >= CHART_ROWS
-    let lines: Vec<Vec<Piece>> = []
-    lines.push([plain("${v.target}  "), toned("${v.connections} ${if v.connections == 1 { "connection" } else { "connections" }}${if v.streams > 1 { " × ${v.streams} requests" } else { "" }}, ${v.threads} ${if v.threads == 1 { "thread" } else { "threads" }}", .Dim)])
-    let done = s.completed + s.failed()
-    let wide = if charts { std.num.min(width, 100u64) - 34 } else { 24u64 }
-    lines.push(match amount {
-        .Duration(d) => bar(elapsed, d, wide, "  ${clock(std.num.min(elapsed, d))} of ${clock(d)}"),
-        .Requests(n) => bar(done, n, wide, "  $done of $n requests  ${clock(elapsed)}"),
-    })
-    if charts { lines.push([]) }
-    lines.push([toned("Requests/sec  ", .Dim), plain("${rate.to_u64()} now, ${average.to_u64()} on average")])
+/// What a key does. True if the picture changes.
+fn Live.press(mut v: Live, key: u8) -> bool {
+    match key {
+        '+' | '=' => v.scale = .Some(std.num.min(v.shown + 1, SCALES.len() - 1)),
+        '-' | '_' => v.scale = .Some(v.shown.saturating_sub(1)),
+        'a' => v.scale = .None,
+        _ => return false,
+    }
+    true
+}
+
+/// Appends one drawing to `out`: `height` lines of at most `width` cells, over the last one.
+fn Live.draw(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, width: u64, height: u64, mut out: std.bytes.Bytes) {
+    // Up to here the threads have reported.
+    let last: u64 = 0
+    for n in v.notes { last = std.num.max(last, n.at) }
+    v.until = std.num.max(std.num.min(last, elapsed), elapsed.saturating_sub(v.every))
+    while v.seconds.len() <= v.until / SECOND { v.seconds.push(0) }
+    let wide = std.num.clamp(width, 20u64, 400u64)
+    let high = std.num.clamp(height, 1u64, 200u64)
+    let lines = if wide >= PANEL_COLS && high >= PANEL_ROWS { v.panels(s, amount, elapsed, wide, high) } else { v.figures(s, amount, elapsed, wide) }
+    out.push_str("\u{1b}[H")
+    for i in 0..high {
+        if i < lines.len() { v.row(mut out, wide, lines[i]) }
+        out.push_str("\u{1b}[K")
+        // A line break after the last one would scroll.
+        if i + 1 < high { out.push_str("\r\n") }
+    }
+}
+
+/// Everything, in frames. The two charts share the height that the others leave.
+priv fn Live.panels(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, wide: u64, high: u64) -> Vec<Vec<Piece>> {
     let l = s.latency
-    lines.push([toned("Latency       ", .Dim), plain("50% ${duration(l.percentile(500_000), v.unit)}   90% ${duration(l.percentile(900_000), v.unit)}   99% ${duration(l.percentile(990_000), v.unit)}   max ${duration(l.max, v.unit)}")])
-    let answers = [toned("Responses    ", .Dim)].to_vec()
-    for c in by_status(s) { answers.push(toned(" ${c.count} × ${c.status}  ", tone_of(c.status))) }
-    if s.statuses.is_empty() { answers.push(plain(" none yet")) }
-    lines.push(answers)
-    let errors = [toned("Errors       ", .Dim)].to_vec()
-    for kind in ERROR_KINDS { if s.errors[kind.index()] > 0 { errors.push(toned(" ${s.errors[kind.index()]} × ${kind.text()}  ", .Bad)) } }
-    if s.failed() == 0 { errors.push(plain(" none")) }
-    lines.push(errors)
-    if charts {
-        lines.push([])
-        let half = (std.num.min(width, 100u64) - 4) / 2
-        let left = columns(v.seconds, half)
-        let right = times(l, half, v.unit)
-        for i in 0..left.len() {
-            let both = left[i].clone()
-            if i < right.len() { for p in right[i] { both.push(p.clone()) } }
-            lines.push(both)
-        }
-    }
+    let out: Vec<Vec<Piece>> = [v.head(wide)]
+    for line in framed("Progress", [progress(s, amount, elapsed, wide - 4)], wide, 1) { out.push(line.clone()) }
 
-    // Over the old lines and not on an empty screen, which would flicker.
-    if v.lines > 0 { out.push_str("\r\u{1b}[${v.lines}A"); if v.lines != lines.len() { out.push_str("\u{1b}[J") } }
-    for line in lines { v.row(mut out, width, line) }
-    v.lines = lines.len()
-}
+    let third = wide / 3
+    let last = wide - 2 * third
+    let a = framed("Last second", v.recent(s, elapsed, third - 4), third, 7)
+    let b = framed("Response time", percentiles(l, v.unit, third - 4), third, 7)
+    let c = framed("Status codes", statuses(s, last - 4), last, 7)
+    for i in 0..a.len() { out.push(beside(beside(a[i], b[i]), c[i])) }
 
-/// Takes the drawing off the screen.
-fn Live.erase(mut v: Live, mut out: std.bytes.Bytes) {
-    if v.lines > 0 { out.push_str("\r\u{1b}[${v.lines}A\u{1b}[J") }
-    v.lines = 0
-}
+    let failed: Vec<Vec<Piece>> = []
+    for kind in ERROR_KINDS { let n = s.errors[kind.index()]; if n > 0 && failed.len() < 3 { failed.push([toned(right(grouped(n), 12), .Bad), plain("  ${kind.text()}")]) } }
+    if failed.len() > 0 { for line in framed("Errors", failed, wide, failed.len()) { out.push(line.clone()) } }
 
-/// A line cut to the terminal, because a wrapped one would break the way back up.
-priv fn Live.row(v: Live, mut out: std.bytes.Bytes, width: u64, pieces: [Piece]) {
-    let room = std.num.max(width, 2u64) - 1
-    for p in pieces {
-        let text = ""
-        for c in p.text.chars() {
-            if room == 0 { break }
-            let code: u32 = c
-            std.text.push_scalar(mut text, if code < 32 || code >= 127 && code < 160 { 0xfffd } else { code })
-            room -= 1
-        }
-        if p.tone is .Some(t) { paint(mut out, v.color, t, text) } else { out.push_str(text) }
-    }
-    out.push_str("\u{1b}[K\n")
-}
-
-/// The responses of the last seconds as columns `wide` cells wide in all, each with its number and its second below. The last
-/// second is not over, so it is dim.
-priv fn columns(seconds: [u64], wide: u64) -> Vec<Vec<Piece>> {
-    let fit = std.num.max(wide / 6, 1u64)
-    let from = seconds.len.saturating_sub(fit)
-    let most: u64 = 1
-    for i in from..seconds.len { most = std.num.max(most, seconds[i]) }
-    let out: Vec<Vec<Piece>> = [[plain(padded("Responses per second", wide + 4))]]
-    for r in 0..HIGH {
-        let line: Vec<Piece> = []
-        for i in from..seconds.len {
-            // In eighths of a cell.
-            let n = seconds[i]
-            let high = if n == 0 { 0u64 } else { std.num.max((n.to_f64() / most.to_f64() * (HIGH * 8).to_f64()).to_u64(), 1u64) }
-            let cell = EIGHTHS[std.num.min(high.saturating_sub((HIGH - 1 - r) * 8), 8u64)]
-            line.push(toned("$cell$cell$cell$cell$cell ", if i + 1 == seconds.len { Tone.Dim } else { Tone.Good }))
-        }
-        line.push(plain(padded("", wide + 4 - (seconds.len - from) * 6)))
-        out.push(line)
-    }
-    let numbers = ""
-    let labels = ""
-    for i in from..seconds.len {
-        numbers.push(padded(short(seconds[i]), 6))
-        labels.push(padded("${i}s", 6))
-    }
-    out.push([plain(padded(numbers, wide + 4))])
-    out.push([toned(padded(labels, wide + 4), .Dim)])
+    let room = high - out.len() - 3
+    let half = wide / 2
+    let (scale, columns) = v.columns(elapsed, half - 4, room)
+    let left = framed("Requests per second, ${SCALES[scale].1} each", columns, half, room)
+    let times = framed("Response time histogram", spread_of(l, wide - half - 4, room, v.unit), wide - half, room)
+    for i in 0..left.len() { out.push(beside(left[i], times[i])) }
+    out.push(if v.keys { [toned(" - + ", .Strong), toned("time per column   ", .Dim), toned("a ", .Strong), toned("automatic   ", .Dim), toned("q ", .Strong), toned("stop and show the report", .Dim)] } else { [toned(" Ctrl-C stops and shows the report", .Dim)] })
     out
 }
 
-priv const EIGHTHS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+priv fn Live.head(v: Live, wide: u64) -> Vec<Piece> {
+    let load = "${counted(v.connections, "connection")}${if v.streams > 1 { " × ${v.streams} requests" } else { "" }}, ${counted(v.threads, "thread")} "
+    let target = fit(v.target, wide.saturating_sub(cells(load) + 3))
+    [toned(" $target", .Strong), plain(blank(wide.saturating_sub(cells(target) + cells(load) + 1))), toned(load, .Dim)]
+}
 
-/// How many responses took how long. The rows end at the 99th percentile, because one slow response would push all others into
-/// the first row; the last line has the rest.
-priv fn times(l: Histogram, wide: u64, unit: Option<str>) -> Vec<Vec<Piece>> {
-    let out: Vec<Vec<Piece>> = [[plain("Response time")]]
-    if l.count == 0 { return out }
-    let (rows, slower) = l.below(l.percentile(990_000), HIGH + 1)
-    let most: u64 = 1
-    for r in rows { most = std.num.max(most, r.1) }
-    let room = std.num.max(wide, 24u64) - 20
-    for r in rows {
-        let bar = ""
-        for _i in 0..(r.1.to_f64() / most.to_f64() * room.to_f64()).to_u64() { bar.push("█") }
-        let label = duration(r.0, unit)
-        out.push([toned("${padded("", 12u64.saturating_sub(label.len()))}$label ", .Dim), toned(bar, .Good), plain(" ${short(r.1)}")])
+/// The view for a small terminal.
+priv fn Live.figures(v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, wide: u64) -> Vec<Vec<Piece>> {
+    let l = s.latency
+    let answers = [toned("Responses  ", .Dim)].to_vec()
+    for c in by_status(s) { answers.push(toned("${grouped(c.count)} × ${c.status}  ", tone_of(c.status))) }
+    if s.statuses.is_empty() { answers.push(plain("none yet")) }
+    let errors = [toned("Errors     ", .Dim)].to_vec()
+    for kind in ERROR_KINDS { if s.errors[kind.index()] > 0 { errors.push(toned("${grouped(s.errors[kind.index()])} × ${kind.text()}  ", .Bad)) } }
+    if s.failed() == 0 { errors.push(plain("none")) }
+    [
+        [toned(v.target, .Strong)]
+        progress(s, amount, elapsed, wide)
+        [toned("Req/sec    ", .Dim), plain("${grouped(v.window(elapsed).rate())} now, ${grouped(average(s, v.until))} on average")]
+        [toned("50%        ", .Dim), plain(duration(l.percentile(500_000), v.unit))]
+        [toned("99%        ", .Dim), plain(duration(l.percentile(990_000), v.unit))]
+        [toned("Slowest    ", .Dim), plain(duration(l.max, v.unit))]
+        answers
+        errors
+    ]
+}
+
+priv fn average(s: Stats, elapsed: u64) -> u64 { if elapsed == 0 { 0 } else { (s.completed.to_f64() * 1e9 / elapsed.to_f64()).to_u64() } }
+
+/// The responses of the last second for which every thread has reported. A report that is only partly in it counts in part.
+fn Live.window(v: Live, elapsed: u64) -> Note {
+    let to = elapsed.saturating_sub(v.every)
+    let from = to.saturating_sub(SECOND)
+    let sum = Note { at: to - from, completed: 0, bytes: 0, sum: 0, min: std.u64.MAX, max: 0 }
+    let completed = 0.0
+    let bytes = 0.0
+    for n in v.notes {
+        let begin = std.num.max(n.at.saturating_sub(v.every), from)
+        let end = std.num.min(n.at, to)
+        if begin >= end { continue }
+        let part = (end - begin).to_f64() / std.num.min(n.at, v.every).to_f64()
+        completed = completed + n.completed.to_f64() * part
+        bytes = bytes + n.bytes.to_f64() * part
+        sum = Note { at: sum.at, completed: sum.completed + n.completed, bytes: 0, sum: sum.sum.saturating_add(n.sum), min: std.num.min(sum.min, n.min), max: std.num.max(sum.max, n.max) }
     }
-    out.push([toned("${padded("", 6)}slower ", .Dim), plain(" ${short(slower)}")])
+    // The average time is of whole reports.
+    let average = sum.sum / std.num.max(sum.completed, 1u64)
+    Note { at: sum.at, completed: (completed + 0.5).to_u64(), bytes: bytes.to_u64(), sum: average, min: sum.min, max: sum.max }
+}
+
+fn Note.rate(n: Note) -> u64 { if n.at == 0 { 0 } else { (n.completed.to_f64() * 1e9 / n.at.to_f64()).to_u64() } }
+
+priv fn Live.recent(v: Live, s: Stats, elapsed: u64, wide: u64) -> Vec<Vec<Piece>> {
+    let n = v.window(elapsed)
+    [
+        [toned(pair("Requests/sec", grouped(n.rate()), wide), .Strong)]
+        [plain(pair("On average", grouped(average(s, v.until)), wide))]
+        [plain(pair("Average time", time_of(n, n.sum, v.unit), wide))]
+        [plain(pair("Fastest", time_of(n, n.min, v.unit), wide))]
+        [plain(pair("Slowest", time_of(n, n.max, v.unit), wide))]
+        [plain(pair("Data", "${size(n.bytes.to_f64())}", wide))]
+        [toned(pair("All data", "${size(s.bytes.to_f64())}", wide), .Dim)]
+    ]
+}
+
+priv fn time_of(n: Note, ns: u64, unit: Option<str>) -> str { if n.completed == 0 { "–" } else { duration(ns, unit) } }
+
+priv fn percentiles(l: Histogram, unit: Option<str>, wide: u64) -> Vec<Vec<Piece>> {
+    if l.count == 0 { return [[toned("No response yet", .Dim)]] }
+    let out: Vec<Vec<Piece>> = []
+    for p in [("50%", 500_000u64), ("75%", 750_000), ("90%", 900_000), ("95%", 950_000), ("99%", 990_000), ("99.9%", 999_000)] {
+        let text = pair(p.0, duration(l.percentile(p.1), unit), wide)
+        out.push([if p.1 == 500_000 { toned(text, .Strong) } else { plain(text) }])
+    }
+    out.push([toned(pair("Slowest", duration(l.max, unit), wide), .Dim)])
+    out
+}
+
+priv fn share_of(n: u64, all: u64) -> str { "${grouped(n)} ${right("${std.text.fmt_f64_fixed(n.to_f64() * 100.0 / all.to_f64(), 1)}%", 6)}" }
+
+priv fn statuses(s: Stats, wide: u64) -> Vec<Vec<Piece>> {
+    let done = s.completed + s.failed()
+    if done == 0 { return [[toned("No response yet", .Dim)]] }
+    let list = by_status(s)
+    let out: Vec<Vec<Piece>> = []
+    let rest: u64 = 0
+    let failed = s.failed() > 0
+    let fits: u64 = if failed { 6 } else { 7 }
+    for i in 0..list.len() {
+        // The last line counts the codes that have no line.
+        if list.len() > fits && i + 1 >= fits { rest += list[i].count; continue }
+        out.push([toned("${list[i].status}", tone_of(list[i].status)), plain(right(share_of(list[i].count, done), wide.saturating_sub(3)))])
+    }
+    if rest > 0 { out.push([toned(pair("Others", share_of(rest, done), wide), .Dim)]) }
+    if failed { out.push([toned(pair("No response", share_of(s.failed(), done), wide), .Bad)]) }
+    out
+}
+
+/// A bar with what is done, in eighths of a cell.
+priv fn progress(s: Stats, amount: rush.core.Amount, elapsed: u64, wide: u64) -> Vec<Piece> {
+    let done = s.completed + s.failed()
+    let (part, label) = match amount {
+        .Duration(d) => (if d == 0 { 1.0 } else { elapsed.to_f64() / d.to_f64() }, if elapsed > d { "finishing" } else { "${clock(elapsed)} of ${clock(d)}" }),
+        .Requests(n) => (if n == 0 { 1.0 } else { done.to_f64() / n.to_f64() }, "${grouped(done)} of ${grouped(n)}  ${clock(elapsed)}"),
+    }
+    let share = std.num.min(part, 1.0)
+    let text = "${right("${(share * 100.0).to_u64()}%", 6)}  $label"
+    let room = wide.saturating_sub(cells(text))
+    [toned(across(share, room), .Good), plain(blank(room - bar_cells(share, room))), plain(text)]
+}
+
+priv const EIGHTHS_UP: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+priv const EIGHTHS_ACROSS: [str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+
+/// A horizontal bar over `share` of `wide` cells. What isn't zero shows at least an eighth.
+priv fn across(share: f64, wide: u64) -> str {
+    let n = eighths(share, wide)
+    "${"█".repeat(n / 8)}${EIGHTHS_ACROSS[n % 8]}"
+}
+priv fn bar_cells(share: f64, wide: u64) -> u64 { (eighths(share, wide) + 7) / 8 }
+priv fn eighths(share: f64, wide: u64) -> u64 { if share <= 0.0 || wide == 0 { 0 } else { std.num.clamp((share * (wide * 8).to_f64()).to_u64(), 1u64, wide * 8) } }
+
+/// The index of the scale, and the chart in `high` lines. Every column is a rate, so a column that isn't over compares with the others.
+/// Without a choice, a column stands for the shortest time with which the whole run fits. With one, the last columns are shown.
+priv fn Live.columns(mut v: Live, elapsed: u64, wide: u64, high: u64) -> (u64, Vec<Vec<Piece>>) {
+    let scale: u64 = v.scale ?? 0
+    let thinnest = std.num.max(wide / (COLUMNS[2] + 1), 1u64)
+    if v.scale is .None { while scale + 1 < SCALES.len() && elapsed / SECOND / SCALES[scale].0 >= thinnest { scale += 1 } }
+    let thick = COLUMNS[2]
+    for w in COLUMNS { if elapsed / SECOND / SCALES[scale].0 < wide / (w + 1) { thick = w; break } }
+    let fits = std.num.max(wide / (thick + 1), 1u64)
+    v.shown = scale
+    let each = SCALES[scale].0
+    let all = v.until / SECOND / each + 1
+    let from = all.saturating_sub(fits)
+    let rates: Vec<u64> = []
+    let most: u64 = 1
+    for c in from..all {
+        let sum: u64 = 0
+        for i in c * each..std.num.min((c + 1) * each, v.seconds.len()) { sum += v.seconds[i] }
+        let past = std.num.min(v.until - c * each * SECOND, each * SECOND)
+        // Too young for a rate.
+        if past < SECOND / 4 && c > 0 { continue }
+        let rate = if past == 0 { 0u64 } else { (sum.to_f64() * 1e9 / past.to_f64()).to_u64() }
+        rates.push(rate)
+        most = std.num.max(most, rate)
+    }
+    let out: Vec<Vec<Piece>> = []
+    let tall = high - 2
+    for r in 0..tall {
+        let line = ""
+        for n in rates {
+            let cell = EIGHTHS_UP[std.num.min(eighths(n.to_f64() / most.to_f64(), tall).saturating_sub((tall - 1 - r) * 8), 8u64)]
+            line.push(cell.repeat(thick))
+            line.push(" ")
+        }
+        out.push([toned(line, .Good)])
+    }
+    out.push([toned(below([short(n) for n in rates], thick), .Strong)])
+    out.push([toned(below([moment((from + i) * each) for i in 0..rates.len()], thick), .Dim)])
+    (scale, out)
+}
+
+/// Texts below their columns, without those that have no room.
+priv fn below(texts: [str], thick: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for i in 0..texts.len {
+        let n = cells(texts[i])
+        let begin = i * (thick + 1) + (if thick > n { (thick - n) / 2 } else { 0 })
+        if i > 0 && begin <= at { continue }
+        out.push(blank(begin - at))
+        out.push(texts[i])
+        at = begin + n
+    }
+    out
+}
+
+/// `7s`, `2m` or `1h05`.
+priv fn moment(seconds: u64) -> str {
+    if seconds < 100 { return "${seconds}s" }
+    if seconds < 6000 { return if seconds % 60 == 0 { "${seconds / 60}m" } else { "${seconds / 60}m${two(seconds % 60)}" } }
+    "${seconds / 3600}h${two(seconds / 60 % 60)}"
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// How many responses took how long, in `high` lines. The rows end at the 99th percentile, because one slow response would push all
+/// others into the first row; the last line has the rest. From the 90th percentile on, the bars are yellow.
+priv fn spread_of(l: Histogram, wide: u64, high: u64, unit: Option<str>) -> Vec<Vec<Piece>> {
+    if l.count == 0 { return [[toned("No response yet", .Dim)]] }
+    let limit = l.percentile(990_000)
+    let slow = l.percentile(900_000)
+    let (rows, slower) = l.below(limit, if limit > l.min { high - 1 } else { 1 })
+    let most: u64 = std.num.max(slower, 1u64)
+    let label: u64 = 6
+    for r in rows { most = std.num.max(most, r.1); label = std.num.max(label, cells(duration(r.0, unit))) }
+    let room = wide.saturating_sub(label + 8)
+    let out: Vec<Vec<Piece>> = []
+    for r in rows {
+        out.push([toned("${right(duration(r.0, unit), label)} ", .Dim), toned(across(r.1.to_f64() / most.to_f64(), room), if r.0 <= slow { .Good } else { .Warn }), plain(" ${short(r.1)}")])
+    }
+    out.push([toned("${right("slower", label)} ", .Dim), toned(across(slower.to_f64() / most.to_f64(), room), .Warn), plain(" ${short(slower)}")])
+    out
+}
+
+/// `lines` in a frame with a title: `high` lines and two for the frame, all `wide` cells wide.
+priv fn framed(title: str, lines: [Vec<Piece>], wide: u64, high: u64) -> Vec<Vec<Piece>> {
+    let name = fit(title, wide - 6)
+    let out: Vec<Vec<Piece>> = [[toned("┌─ ", .Dim), toned(name, .Strong), toned(" ${"─".repeat(wide - 5 - cells(name))}┐", .Dim)]]
+    for i in 0..high {
+        let line = [toned("│ ", .Dim)].to_vec()
+        let room = wide - 4
+        if i < lines.len {
+            for p in lines[i] {
+                let text = fit(p.text, room)
+                room -= cells(text)
+                line.push(Piece { text, tone: p.tone })
+            }
+        }
+        line.push(toned("${blank(room)} │", .Dim))
+        out.push(line)
+    }
+    out.push([toned("└${"─".repeat(wide - 2)}┘", .Dim)])
+    out
+}
+
+priv fn beside(a: [Piece], b: [Piece]) -> Vec<Piece> {
+    let out = a.to_vec()
+    for p in b { out.push(p.clone()) }
+    out
+}
+
+/// A line cut to the terminal, because a wrapped one would break all below it.
+priv fn Live.row(v: Live, mut out: std.bytes.Bytes, width: u64, pieces: [Piece]) {
+    let room = width
+    for p in pieces {
+        let text = fit(p.text, room)
+        room -= cells(text)
+        if p.tone is .Some(t) { paint(mut out, v.color, t, text) } else { out.push_str(text) }
+    }
+}
+
+/// At most `room` characters, without control characters: the target comes from the command line.
+priv fn fit(text: str, room: u64) -> str {
+    let out = ""
+    let left = room
+    for c in text.chars() {
+        if left == 0 { break }
+        let code: u32 = c
+        std.text.push_scalar(mut out, if code < 32 || code >= 127 && code < 160 { 0xfffd } else { code })
+        left -= 1
+    }
+    out
+}
+
+priv fn cells(text: str) -> u64 { let n: u64 = 0; for _c in text.chars() { n += 1 }; n }
+priv fn blank(n: u64) -> str { " ".repeat(n) }
+priv fn right(text: str, wide: u64) -> str { "${blank(wide.saturating_sub(cells(text)))}$text" }
+/// A name on the left and its value on the right.
+priv fn pair(name: str, value: str, wide: u64) -> str { "$name${blank(std.num.max(wide.saturating_sub(cells(name) + cells(value)), 1))}$value" }
+priv fn counted(n: u64, name: str) -> str { if n == 1 { "1 $name" } else { "${grouped(n)} ${name}s" } }
+
+/// `1234567` as `1,234,567`.
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i: u64 = 0
+    for c in digits.chars() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        std.text.push_scalar(mut out, c)
+        i += 1
+    }
     out
 }
 
@@ -157,27 +382,12 @@ priv fn short(n: u64) -> str {
     for unit in ["k", "M", "G"] {
         value = value / 1000.0
         if value < 9.95 { return "${std.text.fmt_f64_fixed(value, 1)}$unit" }
-        if value < 999.5 { return "${std.text.fmt_f64_fixed(value, 0)}$unit" }
+        if value < 999.5 { return "${std.text.fmt_f64_fixed(value, if unit == "k" && value < 99.95 { 1 } else { 0 })}$unit" }
     }
     "${value.to_u64()}G"
 }
 
-/// For text of single bytes.
-priv fn padded(text: str, wide: u64) -> str {
-    let out = text.clone()
-    for _i in text.len()..wide { out.push(" ") }
-    out
-}
-
-priv fn bar(done: u64, all: u64, wide: u64, label: str) -> Vec<Piece> {
-    let full = if all == 0 { wide } else { std.num.min((done.to_f64() / all.to_f64() * wide.to_f64()).to_u64(), wide) }
-    let a = ""
-    let b = ""
-    for i in 0u64..wide { if i < full { a.push("█") } else { b.push("░") } }
-    [toned(a, .Good), toned(b, .Dim), plain(label)]
-}
-
 priv fn clock(ns: u64) -> str {
     let tenths = ns / 100_000_000
-    if tenths < 600 { "${tenths / 10}.${tenths % 10} s" } else { "${tenths / 600} min ${tenths / 10 % 60} s" }
+    if tenths < 600 { "${tenths / 10}.${tenths % 10} s" } else { "${tenths / 600} min ${two(tenths / 10 % 60)} s" }
 }

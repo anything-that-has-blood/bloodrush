@@ -1,0 +1,70 @@
+/// The terminal of the live view: another screen without a cursor, and keys that arrive at once. The screen of the shell comes back as
+/// it was, however the run ends.
+namespace rush.load
+
+/// Short runs end before there is anything to look at.
+priv const PATIENCE: u64 = 250_000_000
+
+linear struct Screen { keys: Option<std.sys.Poller>, mode: Option<std.sys.TtyMode>, on: bool, size: (u64, u64) }
+
+fn Screen.new() -> Screen { Screen { keys: .None, mode: .None, on: false, size: (0, 0) } }
+
+/// Whether there is something to draw on. The first time it changes to the other screen.
+fn Screen.is_ready(mut s: Screen, elapsed: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    if s.on { return true }
+    if elapsed < PATIENCE { return false }
+    s.on = true
+    if std.sys.Stdio.is_tty(0) {
+        let stdin = std.os.from_raw(0)
+        if (try std.sys.Tty.raw_mode(stdin)) is .Ok(mode) { s.mode = .Some(mode) }
+        let _ = std.os.into_raw(move stdin)
+        if s.mode is .Some(_) { s.keys = key_poller() }
+    }
+    show("\u{1b}[?1049h\u{1b}[?25l")
+    true
+}
+
+priv fn key_poller() -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() catch { _ => return .None }
+    match (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, .of(.Readable))) {
+        .Ok(_) => .Some(move poll),
+        .Err(_) => { let _ = try std.sys.Poll.close(mut poll); .None },
+    }
+}
+
+/// The keys pressed since the last time.
+fn Screen.pressed(mut s: Screen) -> Vec<u8> needs { std.sys.Stdio, std.sys.Poll } {
+    let into = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let old = std.mem.replace(mut s.keys, .None)
+    let .Some(poll) = move old else { return [] }
+    let waiting = (std.sys.Poll.wait(mut poll, mut events, .Some(0)) catch { _ => 0 }) > 0
+    // Nothing to read although it is ready: the terminal is gone.
+    if waiting && (std.sys.Stdio.read_in_max(mut into, 64) catch { _ => 0 }) == 0 { let _ = try std.sys.Poll.close(mut poll); return [] }
+    s.keys = .Some(move poll)
+    std.bytes.Bytes.into_vec(move into)
+}
+
+/// Shows a drawing as a whole, where the terminal can do that, and clears what a change of the size left.
+fn Screen.put(mut s: Screen, drawing: std.bytes.Bytes, size: (u64, u64)) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\u{1b}[?2026h")
+    if s.size != size { out.push_str("\u{1b}[2J") }
+    s.size = size
+    out.push_bytes(drawing.view_of())
+    out.push_str("\u{1b}[?2026l")
+    show(out)
+}
+
+priv fn show(bytes: [u8]) needs { std.sys.Stdio } { let _shown = try std.sys.Stdio.write_err_bytes(bytes) }
+
+fn Screen.close(move s: Screen) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let Screen { keys, mode, on, .. } = move s
+    if move keys is .Some(poll) { let _ = try std.sys.Poll.close(mut poll) }
+    if on { show("\u{1b}[?25h\u{1b}[?1049l") }
+    if mode is .Some(m) {
+        let stdin = std.os.from_raw(0)
+        let _restored = try std.sys.Tty.restore(stdin, m)
+        let _ = std.os.into_raw(move stdin)
+    }
+}

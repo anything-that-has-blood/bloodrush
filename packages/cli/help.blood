@@ -140,8 +140,8 @@ Load:
       --worker-threads N      default is chosen for this machine
 
 Output:
-      --no-tui                no live display while running
-      --fps N                 drawings of the live display per second; default 10
+      --no-tui                no live view while running; its keys are - + a q
+      --fps N                 drawings of the live view per second; default 10
       --no-color              no colors
   -u, --time-unit UNIT        ns, us, ms, s, m or h, for the text report
       --output-format FORMAT  text (default), json, csv or quiet

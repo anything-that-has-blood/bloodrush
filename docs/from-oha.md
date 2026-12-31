@@ -12,7 +12,7 @@ bloodrush load -z 30s -c 100 -q 500 --latency-correction :8080/users
 - `--http2` with `-p`, `--unix-socket`, `--connect-to`, `--ipv4` and `--ipv6`
 - `--latency-correction`, `--disable-keepalive`, `--connect-timeout` and `--worker-threads`
 - `--output-format` with `text`, `json`, `csv` and `quiet`, and `-o`
-- `--no-tui`, `--fps`, `--no-color` and `--time-unit`, `-u`
+- The live view, with the keys `-`, `+`, `a` and `q`, and `--no-tui`, `--fps`, `--no-color` and `--time-unit`, `-u`
 
 ## The request
 

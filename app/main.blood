@@ -2,7 +2,7 @@
 namespace bloodrush
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } {
-    let outcome: Result<u8, Failure> = try { run()? }
+    let outcome: Result<u8, Failure> = provide { Term } { try { run()? } }
     match outcome {
         .Ok(code) => code,
         // The reader of a pipe, such as `head`, has seen enough.
@@ -29,7 +29,7 @@ fn failure_text(f: Failure) -> str {
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } fails { Failure } {
+priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty, Term } fails { Failure } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "curl" {
         if args.len() == 1 || args[1] == "--help" || args[1] == "-h" { print(rush.cli.help_curl())?; return 0 }
@@ -69,7 +69,7 @@ fn parse(args: Vec<str>, from: Stdin) -> rush.core.Plan needs { std.sys.Host, st
     rush.cli.parse(move input) catch { u => fail .Usage(u) }
 }
 
-fn act(move plan: rush.core.Plan, token: Option<Token>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn act(move plan: rush.core.Plan, token: Option<Token>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, Term } fails { Failure } {
     match move plan {
         .Help(text) => { print(text)?; 0 }
         .Version => { print("bloodrush ${rush.cli.VERSION}\n")?; 0 }

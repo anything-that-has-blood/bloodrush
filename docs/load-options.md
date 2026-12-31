@@ -28,8 +28,8 @@ bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 |---|---|
 | `--output-format=FORMAT` | `text`, `json`, `csv` or `quiet` |
 | `--output=PATH`, `-o` | Writes the report to a file |
-| `--no-tui` | Shows no progress |
-| `--fps=N` | How often the progress is drawn per second. Defaults to `10`. |
+| `--no-tui` | Turns off the [live view](report#while-the-test-runs) |
+| `--fps=N` | How often the live view is drawn per second. Defaults to `10`. |
 | `--no-color` | Uses no colors |
 | `--time-unit=UNIT`, `-u` | `ns`, `us`, `ms`, `s`, `m` or `h`, for the text report. JSON and CSV always use seconds. |
 

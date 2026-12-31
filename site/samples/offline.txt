@@ -1,6 +1,6 @@
 [1mPUT[0m /users/7 HTTP/1.1
 [36mHost[0m: localhost:8080
-[36mUser-Agent[0m: bloodrush/0.4.0
+[36mUser-Agent[0m: bloodrush/0.5.0
 [36mAccept-Encoding[0m: gzip, deflate
 [36mAccept[0m: application/json, */*;q=0.5
 [36mConnection[0m: keep-alive

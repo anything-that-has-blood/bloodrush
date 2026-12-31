@@ -31,8 +31,10 @@ fn load_cases() -> Vec<Case> {
         Case { out: [" us\n", "[200] 5 responses"], out_not: [" ms"], ..many("-u", ["-n", "5", "-c", "1", "-u", "us", "{http}/load"]) },
         Case { code: 1, err: ["has no IPv6 address"], ..many("--ipv6", ["-n", "5", "--ipv6", "{http}/load"]) },
         Case { code: 1, err: ["cannot connect to"], ..many("a Unix socket that is not there", ["-n", "5", "--unix-socket={dir}/none", "{http}/load"]) },
-        Case { out: ["\u{1b}[J", "[200] 100 responses"], env: ["NO_COLOR=1"], tty: true, ..many("the live view on a terminal", ["-n", "100", "-c", "2", "-q", "100", "{http}/load"]) },
+        Case { out: ["\u{1b}[?1049h\u{1b}[?25l", "Requests per second", "\u{1b}[?25h\u{1b}[?1049l", "[200] 100 responses"], env: ["NO_COLOR=1"], tty: true, ..many("the live view on a terminal", ["-n", "100", "-c", "2", "-q", "100", "{http}/load"]) },
         Case { exact: .Some("{\n  \"a\": 1,\n  \"b\": 2\n}"), ..go("--format-options", ["-I", "--body", "--pretty=format", "--format-options=json.indent:2,json.sort_keys:true", "--offline", "--print=B", "{http}/", "b:=2", "a:=1"]) },
         Case { code: 1, err: ["--max-headers allows 1"], ..go("--max-headers", ["-I", "--max-headers=1", "{http}/count"]) },
+        Case { out: ["[200] 10 responses"], out_not: ["\u{1b}[?1049h"], env: ["NO_COLOR=1"], tty: true, ..many("a short run has no live view", ["-n", "10", "-c", "2", "{http}/load"]) },
+        Case { code: 130, out: ["\u{1b}[?1049h", "\u{1b}[?1049l", "Stopped before the end"], env: ["NO_COLOR=1"], tty: true, interrupt_ms: 900, at_most_ms: 5000, ..many("Ctrl-C in the live view", ["-z", "20s", "-c", "2", "-q", "100", "{http}/load"]) },
     ]
 }

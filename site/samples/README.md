@@ -11,3 +11,12 @@ bloodrush --pretty=all --offline PUT :8080/users/7 name=Ada X-Team:core > site/s
 ```
 
 Keep the summary, the rows for 50%, 90%, 99% and 99.9%, and the status codes of `load.txt`. Then change the caption below it in `site/theme/home.html` to name the machine and the server.
+
+## The live view
+
+`docs/live.svg` is a recorded test against `tests/fixture`. To record it again on macOS:
+
+```sh
+script -q capture /bin/sh -c "stty cols 100 rows 28; bloodrush load --fps 5 -z 12s -c 50 :8080/users"
+blood run rush.site.main -- record capture 100 28 5 docs/live.svg
+```

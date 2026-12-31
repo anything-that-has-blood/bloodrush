@@ -58,7 +58,7 @@ priv fn Work.token(mut w: Work, source: rush.project.TokenCommand) -> Token need
     token
 }
 
-fn run_saved(json: bool, name: Option<str>, env: Option<str>, vars: [(str, str)], refresh: bool, rest: [str]) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
+fn run_saved(json: bool, name: Option<str>, env: Option<str>, vars: [(str, str)], refresh: bool, rest: [str]) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, Term } fails { Failure } {
     let work = open_work(env, refresh)?
     let names: Vec<str> = if name is .Some(n) { [n.clone()] } else { [] }
     work.project.give(vars, names) catch { e => fail .Project(e) }

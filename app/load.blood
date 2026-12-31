@@ -1,11 +1,24 @@
 /// The load generator: runs it and prints its report.
 namespace bloodrush
 
-fn load(plan: rush.core.Load) -> u8 needs { std.sys.Host, std.sys.Threads } fails { Failure } {
-    let stats = rush.load.run(rush.core.Load { color: plan.color && !is_no_color(), ..plan.clone() }) catch { e => fail .Net(e) }
+fn load(plan: rush.core.Load) -> u8 needs { std.sys.Host, std.sys.Threads, Term } fails { Failure } {
+    let stats = rush.load.run(rush.core.Load { color: plan.color && !is_no_color(), live: plan.live && is_in_front(), ..plan.clone() }) catch { e => fail .Net(e) }
     let out = std.bytes.Bytes.new()
     let color = plan.color && plan.file.is_none() && std.sys.Stdio.is_tty(1) && !is_no_color()
     rush.load.report(stats, plan, color, mut out)
     if plan.file is .Some(path) && plan.report != .Csv { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out)) catch { e => fail .Io(e) } } else { print(out)? }
     if stats.interrupted { 130 } else if stats.completed == 0 { 1 } else { 0 }
+}
+
+/// Whose turn it is on the terminal, which `std` cannot tell.
+extern service Term {
+    fn foreground_group(fd: i32) -> i32 = "tcgetpgrp"
+    fn own_group() -> i32 = "getpgrp"
+}
+
+/// False for a run in the background, with `&`: the system stops it as soon as it changes the settings of the terminal.
+priv fn is_in_front() -> bool needs { Term } {
+    let group = Term.foreground_group(2)
+    // Below 0 there is no job control, and so nobody else.
+    group < 0 || group == Term.own_group()
 }

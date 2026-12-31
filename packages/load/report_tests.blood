@@ -58,52 +58,95 @@ test "csv and quiet have no summary" {
     assert text_of(filled(), .Csv, false)? == "" && text_of(filled(), .Quiet, false)? == ""
 }
 
-test "the live view keeps to the width and goes back up by as many lines" {
-    let v = Live { target: "GET http://exämple/\u{1b}[31m", connections: 5, threads: 1 }
+/// The drawing as lines without what sets colors and the cursor.
+fn screen_of(mut v: Live, s: Stats, amount: rush.core.Amount, elapsed: u64, width: u64, height: u64) -> Vec<str> fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
-    let s = filled()
-    for k in 0u64..30 {
-        out.clear()
-        s.completed += 10
-        v.draw(s, .Requests(100_000), k * 100_000_000, 40, 50, mut out)
-        let text = out.to_str()?
-        let lines: u64 = 0
-        for l in text.lines() {
-            let n: u64 = 0
-            for _c in l.chars() { n += 1 }
-            assert n <= 39 + 9
-            lines += 1
-        }
-        assert lines == 6
-        assert k == 0 || text.starts_with("\r\u{1b}[6A")
-        assert !text.contains("[31m") || !text.contains("\u{1b}[31m")
-        if k > 12 { assert text.contains("Requests/sec  100 now") }
+    v.draw(s, amount, elapsed, width, height, mut out)
+    let text = out.to_str()?
+    assert text.starts_with("\u{1b}[H")
+    let clean = ""
+    let hidden = false
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 27 { hidden = true } else if hidden { if code >= 64 && code != 91 { hidden = false } } else { std.text.push_scalar(mut clean, c) }
     }
-    v.draw(s, .Duration(0), 0, 0, 0, mut out)
+    [l.clone() for l in clean.split("\r\n")]
 }
 
-test "the live view has charts if there is room" {
-    let v = Live { target: "GET http://a/", connections: 5, threads: 1 }
-    let out = std.bytes.Bytes.new()
+/// A thread's report of `n` responses.
+fn reported(n: u64) -> Stats {
+    let s = Stats.new()
+    s.completed = n
+    s.bytes = n * 10
+    for i in 0..n { s.latency.record(1000 + i) }
+    s
+}
+
+test "the live view fills the terminal exactly, whatever its size" {
+    let v = Live { target: "GET http://exämple/\u{1b}[31m", connections: 5, threads: 1, streams: 3, color: true, keys: true }
     let s = filled()
-    s.completed = 0
-    for k in 0u64..=35 {
-        out.clear()
-        s.completed += if k < 20 { 1000 } else { 500 }
-        v.draw(s, .Duration(6_000_000_000), k * 100_000_000, 80, 24, mut out)
+    for size in [(120u64, 40u64), (76, 22), (77, 23), (75, 22), (76, 21), (20, 3), (0, 0), (500, 90), (80, 24)] {
+        for amount in [rush.core.Amount.Requests(100_000), .Duration(4_000_000_000), .Duration(0)] {
+            for elapsed in [0u64, 1, 900_000_000, 3_600_000_000, 9_000_000_000, 90_000_000_000_000] {
+                let lines = screen_of(mut v, s, amount, elapsed, size.0, size.1)?
+                assert lines.len() == std.num.clamp(size.1, 1u64, 200u64)
+                for l in lines { assert cells(l) <= std.num.clamp(size.0, 20u64, 400u64) }
+                if size.0 >= 76 && size.1 >= 22 {
+                    // Every line of a frame ends at the edge.
+                    for l in lines { if l.starts_with("│") || l.starts_with("┌") || l.starts_with("└") { assert cells(l) == std.num.min(size.0, 400) } }
+                }
+            }
+        }
     }
-    let text = out.to_str()?
-    assert text.lines().len() == 18
-    for want in ["Responses per second", "Response time", "█████ ", "8750  5000  1750", "0s    1s    2s    3s", "slower  ", "990 × 200"] { assert text.contains(want) }
-    for l in text.lines() {
-        let n: u64 = 0
-        for _c in l.chars() { n += 1 }
-        assert n <= 79 + 9
+    let empty = Live { target: "x", connections: 1, threads: 1 }
+    assert std.text.join(screen_of(mut empty, Stats.new(), .Requests(5), 300_000_000, 100, 30)?, "\n").contains("No response yet")
+}
+
+test "the live view has the figures, the errors and the charts" {
+    let v = Live { target: "GET http://a/", connections: 5, threads: 1, keys: true }
+    let s = filled()
+    for k in 1u64..=35 { v.note(reported(if k <= 20 { 100 } else { 50 }), k * 100_000_000) }
+    let text = std.text.join(screen_of(mut v, s, .Duration(6_000_000_000), 3_550_000_000, 100, 32)?, "\n")
+    for want in ["5 connections, 1 thread", " 59%  3.5 s of 6.0 s", "Requests/sec", " 200 ", " 500 ", "No response", "1,000  request timeout", "Requests per second, 1 s each", " 1000   1000   500    500", "  0s     1s     2s     3s", "slower ", "q stop"] {
+        assert text.contains(want)
     }
-    // A smaller terminal takes the charts away, and what is left of them.
-    out.clear()
-    v.draw(s, .Duration(6_000_000_000), 3_600_000_000, 80, 10, mut out)
-    assert out.to_str()?.starts_with("\r\u{1b}[18A\u{1b}[J") && out.to_str()?.lines().len() == 6
+}
+
+test "the last second does not depend on when it is drawn" {
+    let v = Live { target: "GET http://a/", connections: 1, threads: 1 }
+    for k in 1u64..=40 {
+        v.note(reported(30), k * 100_000_000)
+        for late in [1u64, 20_000_000, 60_000_000, 99_000_000] {
+            let rate = v.window(k * 100_000_000 + late).rate()
+            assert k < 3 || rate >= 298 && rate <= 302
+        }
+    }
+}
+
+test "the seconds are filled by when responses came, not by when they were reported" {
+    let v = Live { target: "GET http://a/", connections: 1, threads: 1 }
+    for k in 1u64..=40 { v.note(reported(130), k * 130_000_000) }
+    // 1000 a second, reported every 130 ms for 100 ms: the first 30 ms of a report are left out of the split.
+    for i in 0u64..5 { assert v.seconds[i] >= 900 && v.seconds[i] <= 1100 }
+}
+
+test "keys change the time per column" {
+    let v = Live { target: "GET http://a/", connections: 1, threads: 1, keys: true }
+    let s = filled()
+    for k in 1u64..=1200 { v.note(reported(10), k * 100_000_000) }
+    let at: u64 = 120_000_000_000
+    let text = std.text.join(screen_of(mut v, s, .Duration(at), at, 100, 30)?, "\n")
+    // 120 seconds are too many for the 23 thinnest columns of 1 or 5 seconds.
+    assert text.contains("Requests per second, 10 s each")
+    let before = v.shown
+    assert v.press('-') && !v.press('x')
+    let _ = screen_of(mut v, s, .Duration(at), at, 100, 30)?
+    assert v.shown == before - 1
+    for _ in 0..20 { assert v.press('+'); let _ = screen_of(mut v, s, .Duration(at), at, 100, 30)? }
+    assert v.shown == SCALES.len() - 1
+    assert v.press('a')
+    let _ = screen_of(mut v, s, .Duration(at), at, 100, 30)?
+    assert v.shown == before
 }
 
 test "rows up to a limit" {
@@ -119,19 +162,6 @@ test "rows up to a limit" {
     one.record(5)
     let (few, none) = one.below(5, 2)
     assert few.len() == 2 && few[0].1 == 1 && few[1].1 == 0 && none == 0
-}
-
-test "a steady rate gives even columns" {
-    let v = Live { target: "GET http://a/", connections: 1, threads: 1 }
-    let out = std.bytes.Bytes.new()
-    let s = Stats.new()
-    // Drawn every 130 ms, with what arrived 150 ms before.
-    for k in 0u64..=40 {
-        out.clear()
-        s.completed = (k * 130).saturating_sub(150)
-        v.draw(s, .Requests(10_000), k * 130_000_000, 80, 24, mut out)
-    }
-    for i in 0u64..5 { assert v.seconds[i] >= 995 && v.seconds[i] <= 1005 }
 }
 
 test "the time unit, and one slow response in the histogram" {

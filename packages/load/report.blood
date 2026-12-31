@@ -6,7 +6,7 @@ priv const BAR: u64 = 32
 priv const ROWS: u64 = 10
 
 @derive(Copy)
-priv enum Tone { Good, Warn, Bad, Dim }
+priv enum Tone { Good, Warn, Bad, Dim, Strong }
 
 /// Appends the report in the format that `load` asks for. CSV has nothing left to say after `run`.
 pub fn report(stats: Stats, load: rush.core.Load, color: bool, mut out: std.bytes.Bytes) {
@@ -146,7 +146,7 @@ fn size(bytes: f64) -> str {
 
 priv fn paint(mut out: std.bytes.Bytes, color: bool, tone: Tone, text: str) {
     if !color { out.push_str(text); return }
-    out.push_str(match tone { .Good => "\u{1b}[32m", .Warn => "\u{1b}[33m", .Bad => "\u{1b}[31m", .Dim => "\u{1b}[2m" })
+    out.push_str(match tone { .Good => "\u{1b}[32m", .Warn => "\u{1b}[33m", .Bad => "\u{1b}[31m", .Dim => "\u{1b}[2m", .Strong => "\u{1b}[1m" })
     out.push_str(text)
     out.push_str("\u{1b}[0m")
 }

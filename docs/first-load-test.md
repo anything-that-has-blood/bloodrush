@@ -57,6 +57,10 @@ A fixed duration is easier to compare between runs than a fixed number, because 
 bloodrush load -z 30s -c 100 :8080/users
 ```
 
+While it runs, the terminal shows the rate, the response times and the status codes. Press `q` to stop early:
+
+<img class="live" src="/live.svg" width="868" height="532" alt="The live view of a load test, with panels for the progress, figures, status codes and two charts">
+
 ## Read the result
 
 Look at the success rate and the status codes first. Latency has no meaning when the responses are errors. [Reading the report](report) explains each value.

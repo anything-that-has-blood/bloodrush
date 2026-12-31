@@ -10,7 +10,7 @@ bloodrush --verbose PATCH :8080/users/7 age:=37
 ```http
 PATCH /users/7 HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.4.0
+User-Agent: bloodrush/0.5.0
 Accept-Encoding: gzip, deflate
 Accept: application/json, */*;q=0.5
 Connection: keep-alive

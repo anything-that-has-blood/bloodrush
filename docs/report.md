@@ -51,9 +51,28 @@ This report is from `bloodrush load -n 5000 -q 1000 --latency-correction POST :8
 
 ## While the test runs
 
-In a terminal, Bloodrush shows the current rate, latency, responses and errors on standard error. In a terminal of at least 64 columns and 20 rows, two charts show the responses of each second and how the response times are spread. The last column is the current second, which is not over yet. `--no-tui` turns this off. The report itself is printed at the end.
+In a terminal, Bloodrush shows the test while it runs, on standard error:
 
-Press Ctrl-C to stop early. The report then covers the requests that were completed, and says that the run was stopped.
+<img class="live" src="/live.svg" width="868" height="532" alt="Panels with the progress, the figures of the last second, percentiles, status codes, the requests per second and a histogram of the response times">
+
+| Panel | Shows |
+|---|---|
+| Last second | Rate, response times and data of the last second. `On average` and `All data` are for the whole test. |
+| Response time | Percentiles of the whole test |
+| Status codes | Number and share of each status code, and of the requests without a response |
+| Errors | The reasons for missing responses. Appears with the first one. |
+| Requests per second | One column for each second. In a long test, a column stands for more time, and shows the average rate of that time. |
+| Response time histogram | As in the report. From the 90th percentile on, the bars are yellow. |
+
+| Key | Action |
+|---|---|
+| `-`, `+` | Less or more time per column |
+| `a` | Chooses the time per column automatically |
+| `q`, Ctrl-C | Stops the test and prints the report |
+
+A terminal with fewer than 76 columns or 22 rows gets the figures without charts. Tests of less than 250 ms and tests in the background have no live view, and `--no-tui` turns it off. When the test ends, the terminal shows what it had before, followed by the report.
+
+After an early stop, the report covers the requests that were completed, and says that the test was stopped.
 
 ## Summary
 
