@@ -2,7 +2,7 @@ namespace rush.load
 
 /// Runs `load` against a server of its own, and tells how many requests and connections that saw.
 fn against(path: str, load: rush.core.Load) -> (Stats, u64, u64)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, std.sys.Clock, std.sys.TlsRoots }
     fails { rush.core.NetError, std.sys.IoError }
 {
     let server = rush.bench.Server.start(rush.bench.Config { threads: 2 })?
@@ -167,7 +167,7 @@ test "CSV has a header and a row for every request" {
 }
 
 /// Runs one thread's work on this thread and counts its allocations.
-fn allocations(port: u16, requests: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Poll } {
+fn allocations(port: u16, requests: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let control = std.sync.Shared.new(Control { stop: std.sync.Atomic.new(false), claimed: std.sync.CachePadded<std.sync.Atomic<u64>> { value: std.sync.Atomic.new(0u64) } })
     let messages = std.sync.Channel.new<Message>(4)
     let payload = std.bytes.Bytes.new()
@@ -176,7 +176,7 @@ fn allocations(port: u16, requests: u64) -> (u64, u64) needs { std.sys.Net, std.
         start: std.perf.now_ns(), deadline: std.u64.MAX, requests, rate: 0, correct_latency: false, keep_alive: true, timeout: 5_000_000_000, connect_timeout: 5_000_000_000,
         bodyless: false, dns: 0, rows: false, parts: false, index: 0, threads: 1, connections: 20,
     }
-    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink() }
+    let job = Job { plan, address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), payload: move payload, control: control.share(), out: messages.sink(), client: .None }
     let before = std.perf.heap_allocs()
     work(move job)
     let after = std.perf.heap_allocs()

@@ -10,7 +10,7 @@ fn check_plan(load: rush.core.Load) fails { rush.core.NetError } {
     if load.auth is .Digest { .. } { fail refuse("Digest authentication is not available with load, because every request would need its own challenge") }
     if load.transport.unix_socket is .Some(_) { fail refuse("--unix-socket is not available with load") }
     if load.transport.http2 { fail refuse("--http2 is not available with load yet") }
-    if load.request.url.scheme == .Https { fail refuse("https is not available with load yet") }
+    if load.request.url.scheme == .Https && load.transport.proxy is .Some(_) { fail refuse("https through a proxy is not available with load") }
 }
 
 priv fn refuse(text: str) -> rush.core.NetError { rush.core.NetError.Protocol { detail: text.clone() } }

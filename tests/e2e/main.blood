@@ -2,7 +2,7 @@
 /// `e2e record HTTPIE HTTPIE_ANSWERS` writes what HTTPie prints for the commands of offline.blood.
 namespace e2e
 
-/// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{elsewhere}` is
+/// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{socks}` is its proxy without a scheme, `{elsewhere}` is
 /// `{other}` under the name localhost, `{dir}` is the folder
 /// that all cases share, which is also the working directory and HOME.
 pub struct Case {
@@ -38,11 +38,11 @@ pub struct Case {
 
 pub enum Stdin { Null, Text(str), Open }
 
-struct Ports { http: str, other: str, tls: str, old: str, dir: str }
+struct Ports { http: str, other: str, tls: str, old: str, socks: str, dir: str }
 
 struct Ran { code: std.sys.Exit, out: str, err: str, ms: u64 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
     let args = std.os.args()
     if args.len() == 3 && args[0] == "record" {
         return try { record(args[1], args[2])?; 0 } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("e2e: $path: $kind"); 1 } }
@@ -53,17 +53,58 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     try { run_all(args[0], args[1], std.sys.Fs.read_text(args[2])?, if args.len() > 3 { args[3].clone() } else { "" })? } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("e2e: $path: $kind"); 1 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("e2e: the fixture did not start"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("e2e: the recorded answers are not UTF-8"); 1 }
     }
 }
 
-priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
-    let program = std.sys.Fs.resolve(program)?
+/// Cases that build on each other or share files are in one group. Each group has a fixture and a folder of its own, so
+/// all groups run at the same time.
+struct Group { dir: str, cases: Vec<Case>, program: str, fixture: str }
+
+struct Outcome { text: str, passed: u64, failed: u64 }
+
+priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
+    let lists: [Vec<Case>] = [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases()]
     let temp = std.r#test.TempDir.with_prefix("bloodrush-e2e")?
     defer temp.close() ?? ()
-    let dir = std.sys.Fs.resolve(temp.path())?
+    let root = std.sys.Fs.resolve(temp.path())?
+    let threads = Vec.new_linear<std.sys.Thread<Outcome>>()
+    let sum = Outcome { text: "", passed: 0, failed: 0 }
+    for l in lists {
+        let cases = [c.clone() for c in l if c.name.contains(only)]
+        if cases.is_empty() { continue }
+        let group = Group { dir: "$root/${threads.len_linear()}", cases, program: program.clone(), fixture: fixture.clone() }
+        match move std.sys.Thread.spawn(move group, std.sys.Thread.Options {}, { move g => run_group(g) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; sum.add(run_group(arg)) }
+        }
+    }
+    threads.drain_with { move t => sum.add(std.sys.Thread.join(move t)) }
+    std.sys.Stdio.write_out("${sum.text}\n${sum.passed} passed, ${sum.failed} failed\n")?
+    if sum.passed + sum.failed == 0 { 2 } else if sum.failed == 0 { 0 } else { 1 }
+}
+
+priv fn Outcome.add(mut o: Outcome, other: Outcome) {
+    o.text.push(other.text)
+    o.passed += other.passed
+    o.failed += other.failed
+}
+
+/// A group that can't run counts as failed.
+priv fn run_group(g: Group) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let o = Outcome { text: "", passed: 0, failed: 0 }
+    try { run_cases(g, mut o)? } catch {
+        std.sys.IoError { path, kind } => { o.failed += 1; o.text.push("FAIL  $path: $kind\n") }
+        std.Malformed { .. } => { o.failed += 1; o.text.push("FAIL  the fixture did not start\n") }
+    }
+    o
+}
+
+priv fn run_cases(g: Group, mut o: Outcome) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let program = std.sys.Fs.resolve(g.program)?
+    let dir = g.dir
     std.sys.Fs.make_dir_all("$dir/.run")?
-    let command = std.sys.command(fixture)
+    let command = std.sys.command(g.fixture)
     std.sys.arg(mut command, "$dir/ca.pem")
     let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
     defer std.sys.IoChild.abort(move server)
@@ -71,36 +112,23 @@ priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 need
     while !lossy(line).contains("\n") { if server.read_stdout_within(mut line, 5_000_000_000)? == 0 { fail std.Malformed { at: 0 } } }
     let port: Vec<str> = []
     for w in lossy(line).trim().split(" ") { if w.split("=").len() == 2 { port.push(w.split("=")[1].clone()) } }
-    if port.len() != 4 { fail std.Malformed { at: 0 } }
-    let ports = Ports { http: "http://127.0.0.1:${port[0]}", other: "http://127.0.0.1:${port[1]}", tls: "https://127.0.0.1:${port[2]}", old: "https://127.0.0.1:${port[3]}", dir: dir.clone() }
+    if port.len() != 5 { fail std.Malformed { at: 0 } }
+    let ports = Ports { http: "http://127.0.0.1:${port[0]}", other: "http://127.0.0.1:${port[1]}", tls: "https://127.0.0.1:${port[2]}", old: "https://127.0.0.1:${port[3]}", socks: "127.0.0.1:${port[4]}", dir: dir.clone() }
 
-    let failed: Vec<str> = []
-    let passed = 0u64
-    for list in [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases()] {
-        for c in list {
-            if !c.name.contains(only) { continue }
-            let wrong = attempt(c, program, ports)?
-            if wrong.is_empty() {
-                passed += 1
-                std.sys.Stdio.write_out("ok    ${c.name}\n")?
-            } else {
-                failed.push(c.name.clone())
-                std.sys.Stdio.write_out("FAIL  ${c.name}\n$wrong")?
-            }
-        }
+    for c in g.cases {
+        let wrong = attempt(c, program, ports)?
+        if wrong.is_empty() { o.passed += 1 } else { o.failed += 1 }
+        o.text.push(if wrong.is_empty() { "ok    ${c.name}\n" } else { "FAIL  ${c.name}\n$wrong" })
     }
-    std.sys.Stdio.write_out("\n$passed passed, ${failed.len()} failed\n")?
-    if passed + failed.len() == 0 { return 2 }
-    if failed.is_empty() { 0 } else { 1 }
 }
 
 priv fn fill(text: str, p: Ports) -> str {
-    text.replace("{http}", p.http).replace("{other}", p.other).replace("{tls}", p.tls).replace("{old}", p.old).replace("{dir}", p.dir)
+    text.replace("{http}", p.http).replace("{other}", p.other).replace("{tls}", p.tls).replace("{old}", p.old).replace("{socks}", p.socks).replace("{dir}", p.dir)
         .replace("{elsewhere}", p.other.replace("127.0.0.1", "localhost")).replace("{host}", p.http[7..].clone()).replace("{other-host}", p.other[7..].clone())
 }
 
 /// What is wrong with the run, one line each; empty when it is right.
-priv fn attempt(c: Case, program: str, p: Ports) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn attempt(c: Case, program: str, p: Ports) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     for f in c.files {
         let path = "${p.dir}/${f.0}"
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? p.dir)?
@@ -141,7 +169,7 @@ priv fn attempt(c: Case, program: str, p: Ports) -> str needs { std.sys.Host } f
 
 priv fn shell_word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 
-priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let args = [fill(a, p) for a in c.args]
     let command = std.sys.command(program)
     if c.tty || !c.then.is_empty() {

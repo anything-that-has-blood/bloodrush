@@ -1,0 +1,98 @@
+/// The TLS side of the benchmark server. Its keys are fixed and public: it is for tests on this machine.
+namespace rush.bench
+
+linear enum Secure { Shaking(tls.ServerHandshake), Up(tls.Session) }
+
+fn drop_secure(move s: Option<Secure>) {
+    match move s {
+        .Some(.Shaking(h)) => { let _ = h.abort() },
+        .Some(.Up(session)) => session.abort(),
+        .None => (),
+    }
+}
+
+fn small_key(n: u8) -> [u8; 32] { let k: [u8; 32] = [0; 32]; k[31] = n; k }
+
+priv fn serial(n: u8) -> [u8; 16] { let s: [u8; 16] = [0; 16]; s[0] = 1; s[15] = n; s }
+
+priv const VALIDITY: tls.CertValidity = tls.CertValidity {
+    not_before: std.time.Timestamp { ns: 1_600_000_000_000_000_000 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 },
+}
+
+priv fn authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "bloodrush test root", key: small_key(1), serial: serial(1), validity: VALIDITY })?
+}
+
+/// The authority that a client has to trust.
+pub fn ca_pem() -> Vec<u8> fails { tls.CertWriteError } { tls.cert_pem(authority()?) }
+
+fn tls_server(host: str) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let leaf = tls.cert_leaf_p256(host, VALIDITY, authority()?, small_key(1), small_key(2), serial(2))?
+    let identity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf), tls.p256_pkcs8_pem(small_key(2))?, [])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+/// A fatal alert "protocol_version", in the clear.
+fn refuse_old(p: Peer) -> Next needs { std.sys.Net } {
+    if p.fd is .Some(fd) { let _ = try std.sys.Net.send(fd, [0x15u8, 3, 3, 0, 2, 2, 70]) }
+    .Close
+}
+
+fn answer_sealed(mut p: Peer, replies: Replies, mut served: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Next needs { std.sys.Net } {
+    let n = match p.fd {
+        .Some(fd) => std.sys.Net.recv_upto(fd, mut p.rx, 65536) catch { e => return if e.kind is .WouldBlock { Next.Keep } else { Next.Close } },
+        .None => return .Keep,
+    }
+    if n == 0 { return .Close }
+    tx.clear()
+    let current = std.mem.replace(mut p.secure, .None)
+    let session = match move current {
+        .None => return .Close,
+        .Some(.Up(s)) => s,
+        .Some(.Shaking(h)) => {
+            let stepped = try h.step(mut p.rx, mut tx)
+            let sent = send_all(p, tx)
+            match move stepped {
+                .Err(_) => return .Close,
+                .Ok(.NeedMore { hs }) => { drop_secure(std.mem.replace(mut p.secure, .Some(.Shaking(hs)))); return sent },
+                .Ok(.Established { session: s, .. }) => s,
+            }
+        }
+    }
+    tx.clear()
+    plain.clear()
+    let next = Next.Keep
+    while true {
+        let opened = try session.open(mut p.rx, mut plain, mut tx)
+        if opened is .Err(_) | .Ok(.PeerClosed) { session.abort(); return .Close }
+        if opened is .Ok(.NeedMore) { break }
+    }
+    let notify = true
+    // Requests here are small and arrive in one record, so nothing is kept between calls.
+    while next == .Keep && head_end(plain.view_of()) is .Some(end) {
+        let path = path_of(plain.view_of()[0..end])
+        plain.consume(std.num.min(end + body_length(plain.view_of()[0..end]), plain.len()))
+        served += 1
+        match path {
+            "/" => seal(mut session, replies.ok.view_of(), mut tx),
+            "/close" => { seal(mut session, replies.close.view_of(), mut tx); next = .Close },
+            "/until-close" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close },
+            "/cut" => { seal(mut session, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall of this"), mut tx); next = .Close; notify = false },
+            _ => seal(mut session, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), mut tx),
+        }
+    }
+    if next == .Close && notify { session.close_notify(mut tx) } else if next == .Close { session.abort() } else {
+        drop_secure(std.mem.replace(mut p.secure, .Some(.Up(session))))
+    }
+    if send_all(p, tx) == .Close { .Close } else { next }
+}
+
+priv fn seal(mut s: tls.Session, bytes: [u8], mut tx: std.bytes.Bytes) {
+    tx.reserve(tls.sealed_len(bytes.len))
+    let _ = s.seal(bytes, mut tx)
+}
+
+priv fn send_all(p: Peer, tx: std.bytes.Bytes) -> Next needs { std.sys.Net } {
+    if tx.is_empty() { return .Keep }
+    match p.fd { .Some(fd) => if (try std.sys.Net.send(fd, tx.view_of())) is .Ok(_) { Next.Keep } else { Next.Close }, .None => .Close }
+}

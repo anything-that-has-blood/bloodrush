@@ -91,6 +91,13 @@ fn send_cases() -> Vec<Case> {
         Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], ..go("--proxy", ["-I", "--proxy=http:{http}", "http://nowhere.invalid/raw"]) },
         Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], env: ["http_proxy={http}"], ..go("http_proxy", ["-I", "http://nowhere.invalid/raw"]) },
         Case { out: ["GET /raw HTTP/1.1"], env: ["http_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1"], ..go("no_proxy", ["-I", "{http}/raw"]) },
+        // The proxy leads every name to the fixture, so a name that does not exist shows who looked it up.
+        Case { out: ["GET /raw HTTP/1.1", "Host: nowhere.invalid"], ..go("SOCKS5 with a login, names resolved by the proxy", ["-I", "--proxy=all:socks5h://ada:secret@{socks}", "http://nowhere.invalid/raw"]) },
+        Case { out: ["GET /raw HTTP/1.1"], ..go("SOCKS5 to an address", ["-I", "--proxy=http:socks5://ada:secret@{socks}", "http://127.0.0.1:1/raw"]) },
+        Case { code: 1, err: ["bloodrush: error: "], ..go("SOCKS5 with the wrong password", ["-I", "--proxy=all:socks5h://ada:wrong@{socks}", "http://nowhere.invalid/raw"]) },
+        Case { exact: .Some(SAMPLE), ..go("br with --stream", ["-I", "--stream", "{http}/br", "Accept-Encoding:br"]) },
+        Case { exact: .Some(SAMPLE), ..go("deflate with --stream", ["-I", "--stream", "{http}/deflate"]) },
+        Case { exact: .Some(SAMPLE), ..go("zstd with --stream", ["-I", "--stream", "{http}/zstd", "Accept-Encoding:zstd"]) },
         // TLS. The certificate of the fixture is in ca.pem.
         Case { out: ["HTTP/1.1 200"], ..go("https with a CA file", ["-I", "-h", "--verify={dir}/ca.pem", "{tls}/json"]) },
         Case { out: ["HTTP/2 200"], ..go("--http2", ["-I", "-h", "--http2", "--verify={dir}/ca.pem", "{tls}/json"]) },

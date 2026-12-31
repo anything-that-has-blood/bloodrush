@@ -18,7 +18,10 @@ fn load_cases() -> Vec<Case> {
         Case { code: 130, interrupt_ms: 700, out: ["Stopped before the end", "[200]"], at_most_ms: 3000, ..many("Ctrl-C prints what there is", ["-z", "30s", "-c", "4", "{http}/load"]) },
         Case { code: 1, err: ["bloodrush: error: "], ..many("nothing listens", ["-n", "10", "-c", "2", "http://127.0.0.1:1/"]) },
         Case { out: ["[200] 100 responses"], ..many("--disable-keepalive", ["-n", "100", "-c", "5", "--disable-keepalive", "{http}/load"]) },
-        Case { code: 1, err: ["bloodrush: error: "], ..many("https says what to do", ["-n", "1", "-c", "1", "{tls}/load"]) },
+        Case { out: ["[200] 200 responses"], ..many("https", ["-n", "200", "-c", "5", "--verify={dir}/ca.pem", "{tls}/load"]) },
+        Case { code: 1, ..many("https with an unknown certificate", ["-n", "2", "-c", "1", "{tls}/load"]) },
+        Case { out: ["[200] 20 responses"], ..many("an http proxy", ["-n", "20", "-c", "2", "--proxy=http:{http}", "http://nowhere.invalid/load"]) },
+        Case { code: 1, err: ["only http:// proxies"], ..many("SOCKS5 is refused with a reason", ["-n", "20", "-c", "2", "--proxy=all:socks5h://ada:secret@{socks}", "http://nowhere.invalid/load"]) },
         Case { out: ["\u{1b}[J", "[200] 100 responses"], env: ["NO_COLOR=1"], tty: true, ..many("the live view on a terminal", ["-n", "100", "-c", "2", "-q", "100", "{http}/load"]) },
     ]
 }

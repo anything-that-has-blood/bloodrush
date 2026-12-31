@@ -1,0 +1,39 @@
+namespace bloodrush
+
+priv fn url(host: str, port: u16) -> rush.core.Url { rush.core.Url { scheme: .Http, host: host.clone(), port, target: "/" } }
+
+test "no_proxy names hosts, domains, ports and everything" {
+    assert is_exempt("example.org", url("example.org", 80))
+    assert is_exempt("a.test, Example.ORG", url("www.example.org", 80))
+    assert is_exempt(".example.org", url("www.example.org", 80))
+    assert !is_exempt("example.org", url("notexample.org", 80))
+    assert is_exempt("example.org:8080", url("example.org", 8080))
+    assert !is_exempt("example.org:8080", url("example.org", 80))
+    assert is_exempt("[::1]", url("::1", 80))
+    assert is_exempt("*", url("any.test", 80))
+    assert !is_exempt(" , ", url("any.test", 80))
+}
+
+test "a server can't drive the terminal through a message" {
+    assert printable("a\u{1b}[2Jb\u{7}é") == "a?[2Jb?é"
+}
+
+test "the animation waits, and says how long" {
+    let s = State { what: .Request, since: 0, received: 0, drawn: false, warned: false, server: "a.test:80" }
+    assert line_of(s, 499_999_999, true) == ""
+    assert line_of(s, 3_200_000_000, true) == "Waiting for a.test:80, 3 s"
+    assert line_of(s, 60_000_000_000, false) == ""
+    s.what = .Download
+    assert line_of(s, 1_900_000_000, true) == ""
+    assert line_of(s, 5_000_000_000, true).ends_with("no data for 5 s")
+    s.what = .Input
+    assert line_of(s, 9_000_000_000, false) == ""
+    assert line_of(s, 10_000_000_000, false).contains("--ignore-stdin")
+    s.warned = true
+    assert line_of(s, 20_000_000_000, false) == ""
+}
+
+test "every error on the network says what happened" {
+    assert explain(.TooManyRedirects { max: 3 }) == "more than 3 redirects; allow more with --max-redirects"
+    assert explain(.Dns { host: "a\u{1b}b" }).contains("a?b")
+}

@@ -1,8 +1,9 @@
-/// `fixture CA_FILE` listens on four free ports of 127.0.0.1, prints them as one line, and stops when its input closes.
+/// `fixture CA_FILE` listens on five free ports of 127.0.0.1, prints them as one line, and stops when its input closes.
 ///   http   every path of routes.blood, also for requests with a whole address, as a proxy gets them
 ///   other  the same on another port, for what must not follow to another origin
 ///   tls    the same over TLS 1.3, with HTTP/2 for who asks for it; CA_FILE gets the certificate to trust
 ///   old    a server without TLS 1.3
+///   socks  a SOCKS5 proxy for user ada with password secret; it leads every name and port to http
 namespace fixture
 
 /// How many connections each of the ports can serve at once.
@@ -11,11 +12,10 @@ priv const WORKERS: u64 = 160
 @derive(Copy)
 struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0 }
 
-
 @derive(Copy, Eq)
-enum Kind { Plain, Tls, Old }
+enum Kind { Plain, Tls, Old, Socks }
 
-struct Worker { listener: std.sync.Shared<std.os.Fd>, state: std.sync.Shared<std.sync.Mutex<Counts>>, kind: Kind, identity: Vec<Vec<u8>> }
+struct Worker { listener: std.sync.Shared<std.os.Fd>, state: std.sync.Shared<std.sync.Mutex<Counts>>, kind: Kind, identity: Vec<Vec<u8>>, http: u16 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
     try {
@@ -27,12 +27,12 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
         let threads = Vec.new_linear<std.sys.Thread<()>>()
         errdefer { threads.drain_with { move t => std.sys.Thread.join(move t) } }
         let ports: Vec<u16> = []
-        for kind in [Kind.Plain, Kind.Plain, Kind.Tls, Kind.Old] {
+        for kind in [Kind.Plain, Kind.Plain, Kind.Tls, Kind.Old, Kind.Socks] {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 512 })?
             ports.push(std.sys.Net.local_port(listener) ?? 0)
             let shared = std.sync.Shared.new(move listener)
             for _ in 0..(if kind == .Plain { WORKERS } else { 16 }) {
-                let worker = Worker { listener: shared.share(), state: state.share(), kind, identity: made.clone() }
+                let worker = Worker { listener: shared.share(), state: state.share(), kind, identity: made.clone(), http: ports[0] }
                 let options = std.sys.Thread.Options { stack_bytes: .Some(1024 * 1024) }
                 match move std.sys.Thread.spawn(move worker, options, { move w =>
                     work(move w)
@@ -48,7 +48,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads } {
             }
             std.sync.Shared.release_with(move shared) { move fd => std.sys.Net.close_quiet(move fd) }
         }
-        std.sys.Stdio.write_out("ready http=${ports[0]} other=${ports[1]} tls=${ports[2]} old=${ports[3]}\n")?
+        std.sys.Stdio.write_out("ready http=${ports[0]} other=${ports[1]} tls=${ports[2]} old=${ports[3]} socks=${ports[4]}\n")?
         let input = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut input)? > 0 { input.clear() }
         std.sys.Process.exit(0)
@@ -74,7 +74,7 @@ priv fn identity() -> Vec<Vec<u8>> fails { tls.CertWriteError } {
 }
 
 priv fn work(move w: Worker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
-    let Worker { listener, state, kind, identity } = move w
+    let Worker { listener, state, kind, identity, http } = move w
     if kind == .Tls {
         provide { tls.Unaudited } { serve_tls(listener, identity) }
     }
@@ -86,6 +86,7 @@ priv fn work(move w: Worker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, s
                 let _ = match kind {
                     .Plain | .Tls => try plain(fd, state),
                     .Old => try old(fd),
+                    .Socks => try socks(fd, http),
                 }
                 std.sys.Net.close_quiet(move fd)
                 std.sync.Shared.with_mutex(state, { mut c => c.open -= 1 })
@@ -93,7 +94,7 @@ priv fn work(move w: Worker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, s
             .Err(_) => std.sys.Clock.sleep(std.time.millis(10)),
         }
     }
-    release(Worker { listener: move listener, state: move state, kind, identity })
+    release(Worker { listener: move listener, state: move state, kind, identity, http })
 }
 
 priv fn release(move w: Worker) needs { std.sys.Net } {
@@ -177,6 +178,44 @@ priv fn old(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
     std.sys.Net.send(fd, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])?
+}
+
+/// RFC 1928 with the login of RFC 1929. One request and its answer at a time.
+priv fn socks(fd: std.os.Fd, http: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 300)?
+    if !lossy(rx).contains("\u{2}") { return std.sys.Net.send(fd, [5, 0xff])? }
+    std.sys.Net.send(fd, [5, 2])?
+    rx.clear()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 600)?
+    let known = std.bytes.eq(rx, std.bytes.of_str("\u{1}\u{3}ada\u{6}secret"))
+    std.sys.Net.send(fd, [1, if known { 0 } else { 1 }])?
+    if !known { return }
+    rx.clear()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 600)?
+    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(http), .None)?
+    defer std.sys.Net.close_quiet(move to)
+    std.sys.Net.send(fd, [5, 0, 0, 1, 127, 0, 0, 1, 0, 0])?
+    while true {
+        rx.clear()
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
+        std.sys.Net.send(to, rx)?
+        rx.clear()
+        while !is_whole(lossy(rx)) {
+            let from = rx.len()
+            if std.sys.Net.recv_upto(to, mut rx, 65_536)? == 0 { return }
+            std.sys.Net.send(fd, rx.view_of()[from..])?
+        }
+    }
+}
+
+/// Whether an answer with Content-Length is complete.
+priv fn is_whole(text: str) -> bool {
+    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
+    for line in text[0..end].clone().split("\r\n") {
+        if line.starts_with("Content-Length: ") { return text.len() - end - 4 >= (std.num.parse_u64(line[16..].clone()) ?? 0) }
+    }
+    true
 }
 
 /// The paths that need the counters come first.
