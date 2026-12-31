@@ -1,0 +1,37 @@
+/// Sessions, .netrc and downloads. The cases of one group build on each other, in this order.
+namespace e2e
+
+/// What /range/20 sends.
+priv const RANGE: str = "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}"
+
+priv fn keep(name: str, args: Vec<str>) -> Case { Case { name: "store: $name", args: args.clone() } }
+
+fn store_cases() -> Vec<Case> {
+    [
+        Case { after: [("s.json", "X-Kept"), ("s.json", "ada")], ..keep("a session keeps headers and credentials", ["-I", "--session=./s.json", "-a", "ada:secret", "{http}/cookies/set?a=1", "X-Kept:yes"]) },
+        Case { out: ["X-Kept: yes"], ..keep("the session is used again", ["-I", "--session=./s.json", "{http}/raw"]) },
+        Case { out: ["Cookie: a=1"], ..keep("cookies are sent again", ["-I", "--session=./s.json", "{http}/raw"]) },
+        Case { out: ["Authorization: Basic YWRhOnNlY3JldA=="], ..keep("credentials are sent again", ["-I", "--session=./s.json", "{http}/raw"]) },
+        Case { out: ["X-Kept: new"], out_not: ["X-Kept: yes"], after_not: [("s.json", "new")], ..keep("--session-read-only changes nothing", ["-I", "--session-read-only=./s.json", "{http}/raw", "X-Kept:new"]) },
+        Case { out: ["GET /raw"], out_not: ["Authorization", "Cookie"], ..keep("another host gets no credentials or cookies of the session", ["-I", "-F", "--session-read-only=./s.json", "{http}/redirect-to", "url=={elsewhere}/raw"]) },
+        Case { after_not: [("s.json", "\"a\"")], ..keep("a cookie that expires is removed", ["-I", "--session=./s.json", "{http}/cookies/expire?a"]) },
+        Case { out: ["X-Named: 1"], ..keep("a session by name", ["-I", "--session=ada", "{http}/raw", "X-Named:1"]) },
+        Case { out: ["X-Named: 1"], ..keep("a session by name again", ["-I", "--session=ada", "{http}/raw"]) },
+        Case { code: 1, err: ["bloodrush: error: ", "broken.json"], files: [("broken.json", "{")], ..keep("a damaged session file", ["-I", "--session=./broken.json", "{http}/raw"]) },
+        // Credentials from .netrc must not get into a session file.
+        Case { out: ["Authorization: Basic bmV0OnJj"], files: [(".netrc", "machine 127.0.0.1 login net password rc\n")], after_not: [("n.json", "net"), ("n.json", "bmV0OnJj")], after: [("n.json", "{")], ..keep(".netrc", ["-I", "--session=./n.json", "{http}/raw"]) },
+        Case { out: ["Authorization: Basic YWRhOnNlY3JldA=="], ..keep("--auth wins over .netrc", ["-I", "-a", "ada:secret", "{http}/raw"]) },
+        Case { out_not: ["Authorization"], out: ["GET /raw"], env: ["NETRC=/dev/null"], ..keep("NETRC names another file", ["-I", "{http}/raw"]) },
+        Case { files: [(".netrc", "")], out_not: ["Authorization"], out: ["GET /raw"], ..keep("an empty .netrc", ["-I", "{http}/raw"]) },
+        // Downloads.
+        Case { exact: .Some(""), err: ["Downloading", "Done."], after: [("d1.bin", "=${RANGE}")], ..keep("--download -o", ["-I", "-d", "-o", "d1.bin", "{http}/range/20"]) },
+        Case { exact: .Some(RANGE), err: ["Done."], ..keep("--download into a pipe", ["-I", "-d", "{http}/range/20"]) },
+        Case { out_not: ["Downloading"], after: [("d2.bin", "=${RANGE}")], files: [("d2.bin", "\u{0}\u{1}\u{2}\u{3}\u{4}")], err: ["Done."], ..keep("--continue asks for the rest", ["-I", "-d", "-c", "-o", "d2.bin", "{http}/range/20"]) },
+        Case { after: [("d2.bin", "=${RANGE}")], ..keep("--continue of a complete file", ["-I", "-d", "-c", "-o", "d2.bin", "{http}/range/20"]) },
+        Case { code: 4, after: [("d3.bin", "=part")], files: [("d3.bin", "part")], ..keep("an error leaves the partial file alone", ["-I", "-d", "-c", "-o", "d3.bin", "{http}/status/404"]) },
+        Case { code: 1, err: ["Stopped.", "bloodrush: error: "], ..keep("a download that is cut off", ["-I", "-d", "-o", "d4.bin", "{http}/cut"]) },
+        Case { out: ["Accept-Encoding: identity"], ..keep("--download asks for no coding", ["-I", "-d", "{http}/raw"]) },
+        Case { after: [("d5.bin", "=${RANGE}")], ..keep("--download follows redirects", ["-I", "-d", "-o", "d5.bin", "{http}/redirect-to", "url=={http}/range/20"]) },
+        Case { exact: .Some(""), err_not: ["Downloading", "Done"], after: [("d6.bin", "=${RANGE}")], ..keep("-q downloads without a word", ["-I", "-q", "-d", "-o", "d6.bin", "{http}/range/20"]) },
+    ]
+}

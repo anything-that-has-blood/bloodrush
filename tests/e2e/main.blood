@@ -2,7 +2,8 @@
 /// `e2e record HTTPIE HTTPIE_ANSWERS` writes what HTTPie prints for the commands of offline.blood.
 namespace e2e
 
-/// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{dir}` is the folder
+/// One run of the program. `{http}`, `{other}`, `{tls}`, `{old}` are addresses of the fixture, `{elsewhere}` is
+/// `{other}` under the name localhost, `{dir}` is the folder
 /// that all cases share, which is also the working directory and HOME.
 pub struct Case {
     pub name: str,
@@ -68,7 +69,8 @@ priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 need
     defer std.sys.IoChild.abort(move server)
     let line = std.bytes.Bytes.new()
     while !lossy(line).contains("\n") { if server.read_stdout_within(mut line, 5_000_000_000)? == 0 { fail std.Malformed { at: 0 } } }
-    let port = [std.num.parse_u64(w[(w.find("=") ?? 0) + 1..].clone().trim())? for w in lossy(line).split(" ") if w.contains("=")]
+    let port: Vec<str> = []
+    for w in lossy(line).trim().split(" ") { if w.split("=").len() == 2 { port.push(w.split("=")[1].clone()) } }
     if port.len() != 4 { fail std.Malformed { at: 0 } }
     let ports = Ports { http: "http://127.0.0.1:${port[0]}", other: "http://127.0.0.1:${port[1]}", tls: "https://127.0.0.1:${port[2]}", old: "https://127.0.0.1:${port[3]}", dir: dir.clone() }
 
@@ -94,7 +96,7 @@ priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 need
 
 priv fn fill(text: str, p: Ports) -> str {
     text.replace("{http}", p.http).replace("{other}", p.other).replace("{tls}", p.tls).replace("{old}", p.old).replace("{dir}", p.dir)
-        .replace("{host}", p.http[7..].clone()).replace("{other-host}", p.other[7..].clone())
+        .replace("{elsewhere}", p.other.replace("127.0.0.1", "localhost")).replace("{host}", p.http[7..].clone()).replace("{other-host}", p.other[7..].clone())
 }
 
 /// What is wrong with the run, one line each; empty when it is right.
@@ -106,7 +108,7 @@ priv fn attempt(c: Case, program: str, p: Ports) -> str needs { std.sys.Host } f
     }
     let r = start(c, program, p)?
     let wrong = ""
-    let code = match r.code { .Code { code } => code.to_u64(), .Signal { number } => 1000 + number.to_u64(), .Unknown => 2000 }
+    let code = match r.code { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 2000 }
     if code != c.code.to_u64() { wrong.push("      exit status $code, not ${c.code}\n") }
     if r.ms < c.at_least_ms { wrong.push("      took ${r.ms} ms, at least ${c.at_least_ms} were expected\n") }
     if r.ms > c.at_most_ms { wrong.push("      took ${r.ms} ms, at most ${c.at_most_ms} were expected\n") }
@@ -147,14 +149,14 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Host } fai
         for a in args { line.push(" "); line.push(shell_word(a)) }
         if !c.then.is_empty() { line.push(" "); line.push(fill(c.then, p)) }
         command = std.sys.command(if c.tty { "script" } else { "/bin/sh" })
-        let words = if !c.tty { ["-c", line] } else if std.os.linux() { ["-qec", "stty cols 80 rows 24; $line", "/dev/null"] }
+        let words: Vec<str> = if !c.tty { ["-c", line] } else if std.os.linux() { ["-qec", "stty cols 80 rows 24; $line", "/dev/null"] }
             else { ["-q", "/dev/null", "/bin/sh", "-c", "stty cols 80 rows 24; $line"] }
         for w in words { std.sys.arg(mut command, w) }
     } else {
         for a in args { std.sys.arg(mut command, a) }
     }
     std.sys.in_dir(mut command, p.dir)
-    let env = ["HOME=${p.dir}", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", "TERM=xterm-256color"]
+    let env: Vec<str> = ["HOME=${p.dir}", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", "TERM=xterm-256color"]
     for e in c.env { env.push(fill(e, p)) }
     command.env = .Some(env)
     let out = "${p.dir}/.run/out"
@@ -163,7 +165,7 @@ priv fn start(c: Case, program: str, p: Ports) -> Ran needs { std.sys.Host } fai
     std.sys.write_text(err, "")?
     let from = std.sys.Clock.now()
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: if c.stdin is .Null { .Null } else { .Pipe }, stdout: .File { path: out }, stderr: .File { path: err }
+        stdin: if c.stdin is .Null { .Null } else { .Pipe }, stdout: .File { path: out.clone() }, stderr: .File { path: err.clone() }
         own_group: true, reset_sigpipe: true
     })?
     if c.stdin is .Text(text) {

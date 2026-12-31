@@ -54,6 +54,8 @@ pub fn netrc(host: str) -> Option<rush.core.Auth> needs { std.sys.Env, std.sys.F
             std.path.join(home, ".netrc")
         }
     }
+    // The usual way to say that there is none; a device can't be read like a file.
+    if path == "/dev/null" { return .None }
     let .Some(bytes) = read_optional(path)? else { return .None }
     let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .Format { path, detail: "not UTF-8 text" } }
     find_netrc(text, host)

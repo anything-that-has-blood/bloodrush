@@ -30,21 +30,12 @@ priv fn Printer.close(move p: Printer) needs { std.sys.Fs } {
 }
 
 priv fn open_printer(o: rush.core.Output) -> Printer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure } {
-    let on_terminal = false
-    let place: Place = .Nowhere
-    if o.file is .Some(path) && !o.download {
+    // Standard output may be the downloaded file.
+    let on_terminal = (o.file.is_none() || o.download) && std.sys.Stdio.is_tty(if o.download { 2 } else { 1 })
+    let place = if o.file is .Some(path) && !o.download {
         let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail .Io(e) }
-        place = .File { fd: move fd, path: path.clone() }
-    } else if o.quiet > 0 {
-        place = .Nowhere
-    } else if o.download {
-        // Standard output may be the file.
-        on_terminal = std.sys.Stdio.is_tty(2)
-        place = .Stderr
-    } else {
-        on_terminal = std.sys.Stdio.is_tty(1)
-        place = .Stdout
-    }
+        Place.File { fd: move fd, path: path.clone() }
+    } else if o.quiet > 0 { Place.Nowhere } else if o.download { Place.Stderr } else { Place.Stdout }
     Printer { place: move place, style: rush.render.Style.new(o.pretty, on_terminal, is_no_color()), apart: false }
 }
 

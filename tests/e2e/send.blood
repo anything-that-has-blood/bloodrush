@@ -1,7 +1,124 @@
-/// Requests that go out: the answer, redirects, credentials, codings, errors.
+/// Requests that go out: answers, redirects, credentials, codings, time limits and errors.
 namespace e2e
-fn offline_cases() -> Vec<Case> { [] }
-fn send_cases() -> Vec<Case> { [] }
-fn store_cases() -> Vec<Case> { [] }
-fn terminal_cases() -> Vec<Case> { [] }
-fn load_cases() -> Vec<Case> { [] }
+
+/// The body of the coded answers of the fixture, and of /json.
+priv const SAMPLE: str = r#"{"zeta":1,"alpha":[1,2,{"b":null,"a":true}],"name":"Zoë 日本","big":12345678901234567890,"float":1.50}"#
+
+priv fn go(name: str, args: Vec<str>) -> Case { Case { name: "send: $name", args: args.clone() } }
+
+fn send_cases() -> Vec<Case> {
+    [
+        // Output.
+        Case { exact: .Some(SAMPLE), ..go("redirected output is the body, byte for byte", ["-I", "{http}/json"]) },
+        Case { out: ["HTTP/1.1 200", "\r\n\r\n"], out_not: ["null"], ..go("-h prints only the headers", ["-I", "-h", "{http}/json"]) },
+        Case { out: ["GET /json HTTP/1.1", "HTTP/1.1 200", "null"], ..go("-v prints request and response", ["-I", "-v", "{http}/json"]) },
+        Case { out: ["POST /echo HTTP/1.1", "\r\n\r\n{\"a\":\"1\"}\n\nHTTP/1.1 200"], ..go("a request body is apart from the response", ["-I", "-v", "{http}/echo", "a=1"]) },
+        Case { out: ["null", "Elapsed time: "], ..go("-m adds the time", ["-I", "--print=bm", "{http}/json"]) },
+        Case { exact: .Some(""), ..go("-q prints nothing", ["-I", "-q", "{http}/json"]) },
+        Case { out: ["{\n    "], out_not: ["\u{1b}"], ..go("--pretty=format formats a pipe too", ["-I", "--pretty=format", "{http}/json"]) },
+        Case { out: ["\u{1b}["], ..go("--pretty=all colors a pipe", ["-I", "--pretty=all", "{http}/json"]) },
+        Case { exact: .Some(""), after: [("saved.json", "null")], ..go("-o writes the body", ["-I", "-o", "saved.json", "{http}/json"]) },
+        Case { out: ["HTTP/1.1 204"], at_most_ms: 2000, ..go("204 has no body and does not wait", ["-I", "-h", "{http}/status/204"]) },
+        Case { out: ["HTTP/1.1 200"], at_most_ms: 2000, ..go("HEAD does not wait for a body", ["-I", "-h", "HEAD", "{http}/json"]) },
+        // What the server got.
+        Case { out: ["GET /raw?a=1 HTTP/1.1\r\n", "Host: {host}\r\n"], ..go("the request on the wire", ["-I", "{http}/raw", "a==1"]) },
+        Case { out: ["\"method\":\"POST\"", "application/json", "\"bytes\":9"], ..go("items become JSON", ["-I", "--pretty=none", "{http}/echo", "a=1"]) },
+        Case { out: ["from a pipe"], stdin: .Text("from a pipe"), ..go("stdin is the body", ["{http}/echo"]) },
+        Case { out: ["\"method\":\"GET\""], stdin: .Open, at_most_ms: 3000, ..go("--ignore-stdin does not wait for an open pipe", ["--ignore-stdin", "{http}/echo"]) },
+        Case { code: 1, stdin: .Text("x"), err: ["cannot be mixed"], ..go("stdin and items exclude each other", ["{http}/echo", "a=1"]) },
+        Case { out: ["Transfer-Encoding: chunked", "\r\n\r\n9\r\n{\"a\":\"1\"}\r\n0\r\n\r\n"], out_not: ["Content-Length"], ..go("--chunked frames the body once", ["-I", "--chunked", "{http}/raw", "a=1"]) },
+        Case { out: ["name=\"f\"; filename=\"up.txt\"", "file text"], files: [("up.txt", "file text")], ..go("a file is uploaded", ["-I", "-f", "{http}/raw", "f@up.txt"]) },
+        Case { out: ["Content-Encoding: deflate"], ..go("-xx compresses the body", ["-I", "-xx", "{http}/raw", "a=1"]) },
+        // Codings.
+        Case { out_not: ["\u{1f}"], exact: .Some(SAMPLE), ..go("gzip is decoded", ["-I", "{http}/gzip"]) },
+        go_exact("deflate is decoded", ["-I", "{http}/deflate"], SAMPLE),
+        go_exact("raw deflate is decoded", ["-I", "{http}/raw-deflate"], SAMPLE),
+        go_exact("br is decoded", ["-I", "{http}/br", "Accept-Encoding:br"], SAMPLE),
+        go_exact("zstd is decoded", ["-I", "{http}/zstd", "Accept-Encoding:zstd"], SAMPLE),
+        Case { code: 1, err: ["bloodrush: error: "], ..go("damaged gzip is an error", ["-I", "{http}/bad-gzip"]) },
+        Case { out: ["Accept-Encoding: gzip, deflate\r\n"], ..go("Accept-Encoding as documented", ["-I", "{http}/raw"]) },
+        // Status.
+        go("404 ends with 0", ["-I", "{http}/status/404"]),
+        Case { code: 3, err: ["HTTP 302"], ..go("--check-status 3xx", ["-I", "--check-status", "{http}/redirect/1"]) },
+        Case { code: 4, err: ["bloodrush: warning: HTTP 404 Not Found"], ..go("--check-status 4xx", ["-I", "--check-status", "{http}/status/404"]) },
+        Case { code: 5, err: ["HTTP 503"], ..go("--check-status 5xx", ["-I", "--check-status", "{http}/status/503"]) },
+        Case { code: 4, err_not: ["HTTP 404"], ..go("-qq is silent about the status", ["-I", "-qq", "--check-status", "{http}/status/404"]) },
+        // Redirects.
+        Case { out: ["HTTP/1.1 302"], ..go("no redirect without --follow", ["-I", "-h", "{http}/redirect/1"]) },
+        Case { out: ["HTTP/1.1 200"], out_not: ["302"], ..go("--follow", ["-I", "-h", "-F", "{http}/redirect/3"]) },
+        Case { out: ["HTTP/1.1 302", "HTTP/1.1 302", "HTTP/1.1 200"], ..go("--all shows what is between", ["-I", "-h", "-F", "--all", "{http}/redirect/2"]) },
+        Case { code: 6, err: ["more than 2 redirects", "--max-redirects"], ..go("--max-redirects", ["-I", "-F", "--max-redirects=2", "{http}/redirect/3"]) },
+        Case { code: 6, err: ["more than 30 redirects"], ..go("a loop ends", ["-I", "-F", "{http}/loop"]) },
+        Case { out: ["\"method\":\"GET\"", "\"bytes\":0"], ..go("303 turns POST into GET", ["-I", "-F", "{http}/redirect-to", "url=={http}/echo", "status==303", "a=1"]) },
+        Case { out: ["\"method\":\"POST\"", "\"bytes\":9"], ..go("307 keeps method and body", ["-I", "-F", "{http}/redirect-to", "url=={http}/echo", "status==307", "a=1"]) },
+        Case { out: ["GET /raw"], out_not: ["Authorization"], ..go("another port gets no credentials", ["-I", "-F", "-a", "ada:secret", "{http}/redirect-to", "url=={other}/raw"]) },
+        Case { out: ["GET /raw"], out_not: ["Authorization", "Cookie", "mine"], ..go("another host gets neither credentials nor cookies", ["-I", "-F", "-a", "ada:secret", "{http}/redirect-to", "url=={elsewhere}/raw", "Cookie:mine=1"]) },
+        Case { out: ["GET /raw"], out_not: ["Authorization"], ..go("another host gets no Digest answer", ["-I", "-F", "-A", "digest", "-a", "ada:secret", "{http}/redirect-to", "url=={elsewhere}/raw"]) },
+        Case { out: ["GET /raw", "Authorization: Basic YWRhOnNlY3JldA=="], ..go("the same origin keeps credentials", ["-I", "-F", "-a", "ada:secret", "{http}/redirect-to", "url=={http}/raw"]) },
+        Case { out: ["\"a\":\"1\""], ..go("a cookie lives until the end of the redirects", ["-I", "-F", "{http}/cookies/set?a=1"]) },
+        // Credentials.
+        Case { out: ["HTTP/1.1 200"], ..go("Basic", ["-I", "-h", "-a", "ada:secret", "{http}/basic-auth/ada/secret"]) },
+        Case { out: ["HTTP/1.1 401"], ..go("Basic with the wrong password", ["-I", "-h", "-a", "ada:wrong", "{http}/basic-auth/ada/secret"]) },
+        Case { out: ["HTTP/1.1 200"], ..go("Bearer", ["-I", "-h", "-A", "bearer", "-a", "tok", "{http}/bearer/tok"]) },
+        Case { out: ["HTTP/1.1 200"], out_not: ["401"], ..go("Digest MD5", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret"]) },
+        Case { out: ["HTTP/1.1 200"], ..go("Digest SHA-256", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret?algorithm=SHA-256"]) },
+        Case { out: ["HTTP/1.1 200"], ..go("Digest without qop", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret?qop=none"]) },
+        Case { out: ["HTTP/1.1 401", "HTTP/1.1 200"], ..go("--all shows the challenge", ["-I", "-h", "--all", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret"]) },
+        Case { out: ["HTTP/1.1 401"], at_most_ms: 3000, ..go("Digest with the wrong password asks once", ["-I", "-h", "-A", "digest", "-a", "ada:wrong", "{http}/digest-auth/ada/secret"]) },
+        // Time limits.
+        Case { code: 2, err: ["timeout", "--timeout"], at_least_ms: 250, at_most_ms: 2000, ..go("--timeout before the headers", ["-I", "--timeout=300ms", "{http}/hang"]) },
+        Case { code: 2, err: ["timeout"], at_least_ms: 250, at_most_ms: 2000, ..go("--timeout within the body", ["-I", "--timeout=300ms", "{http}/drip?pause=200"]) },
+        Case { out: ["HTTP/1.1 200"], at_least_ms: 650, ..go("a slow answer without a limit", ["-I", "-h", "{http}/delay/700"]) },
+        // Errors.
+        Case { code: 1, err: ["bloodrush: error: cannot connect to 127.0.0.1:1", "check the port"], ..go("nothing listens", ["-I", "http://127.0.0.1:1/"]) },
+        Case { code: 1, err: ["bloodrush: error: cannot find the host nothing.invalid"], ..go("an unknown host", ["-I", "http://nothing.invalid/"]) },
+        Case { code: 1, err: ["bloodrush: error: "], ..go("a body that is cut off", ["-I", "{http}/cut"]) },
+        Case { code: 1, err: ["bloodrush: error: "], ..go("chunks that are cut off", ["-I", "{http}/cut-chunked"]) },
+        Case { code: 1, err: ["bloodrush: error: unknown option --folow; did you mean --follow?"], ..go("a misspelled option", ["--folow", "{http}/"]) },
+        Case { code: 1, err: ["a URL is needed"], ..go("no URL", ["-I"]) },
+        Case { exact: .Some("bloodrush 0.1.0\n"), ..go("--version", ["--version"]) },
+        Case { out: ["Usage:", "bloodrush load"], ..go("--help", ["--help"]) },
+        // Framing.
+        Case { exact: .Some("until the end\n"), ..go("a body until the connection closes", ["-I", "{http}/until-close"]) },
+        go("many header fields", ["-I", "-h", "{http}/many-headers/90"]),
+        // A closed pipe.
+        Case { then: "| head -c 5", err_not: ["error"], ..go("a reader that ends early is no error", ["-I", "{http}/bytes/3000000"]) },
+        // Interrupt. A program that ends by the signal gives 130 in a shell.
+        Case { code: 130, interrupt_ms: 500, at_most_ms: 1500, ..go("Ctrl-C", ["-I", "{http}/hang"]) },
+        // Streams.
+        Case { out: ["data"], ..go("--stream prints as it arrives", ["-I", "--stream", "{http}/sse?pause=10"]) },
+        // Proxies.
+        Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], ..go("--proxy", ["-I", "--proxy=http:{http}", "http://nowhere.invalid/raw"]) },
+        Case { out: ["GET http://nowhere.invalid/raw HTTP/1.1"], env: ["http_proxy={http}"], ..go("http_proxy", ["-I", "http://nowhere.invalid/raw"]) },
+        Case { out: ["GET /raw HTTP/1.1"], env: ["http_proxy=http://127.0.0.1:1", "no_proxy=127.0.0.1"], ..go("no_proxy", ["-I", "{http}/raw"]) },
+        // TLS. The certificate of the fixture is in ca.pem.
+        Case { out: ["HTTP/1.1 200"], ..go("https with a CA file", ["-I", "-h", "--verify={dir}/ca.pem", "{tls}/json"]) },
+        Case { out: ["HTTP/2 200"], ..go("--http2", ["-I", "-h", "--http2", "--verify={dir}/ca.pem", "{tls}/json"]) },
+        Case { out: ["\"bytes\":9"], ..go("--http2 with a body", ["-I", "--http2", "--verify={dir}/ca.pem", "{tls}/echo", "a=1"]) },
+        Case { code: 1, err: ["bloodrush: error: TLS: "], ..go("an unknown certificate", ["-I", "{tls}/json"]) },
+        Case { code: 1, err: ["bloodrush: error: ", "TLS 1.3"], ..go("a server without TLS 1.3", ["-I", "--verify={dir}/ca.pem", "{old}/json"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: "], ..go("--verify=no on https fails", ["-I", "--verify=no", "{tls}/json"]) },
+        Case { code: 1, exact: .Some(""), err: ["bloodrush: error: "], ..go("--insecure on https fails", ["-I", "--insecure", "{tls}/json"]) },
+        Case { out: ["null"], ..go("--verify=no on http changes nothing", ["-I", "--verify=no", "{http}/json"]) },
+        Case { out: ["null"], ..go("--insecure on http changes nothing", ["-I", "--insecure", "{http}/json"]) },
+        Case { err: ["was not followed, because it leaves https"], out: ["HTTP/1.1 302"], ..go("a redirect from https to http is not followed", ["-I", "-h", "-F", "--verify={dir}/ca.pem", "{tls}/redirect-to", "url=={http}/raw"]) },
+        Case { out: ["Host: {other-host}"], ..go("the Host field follows a redirect", ["-I", "-F", "{http}/redirect-to", "url=={other}/raw"]) },
+    ]
+}
+
+priv fn go_exact(name: str, args: Vec<str>, text: str) -> Case { Case { exact: .Some(text.clone()), ..go(name, args) } }
+
+/// Beyond what HTTPie can be compared with.
+fn offline_cases() -> Vec<Case> {
+    [
+        Case { exact: .Some(""), ..go("--offline sends nothing", ["-I", "--offline", "-q", "http://127.0.0.1:1/"]) },
+        Case { out: ["GET / HTTP/1.1", "Host: example.org"], files: [("conf/config.json", "{\"default_options\": [\"--offline\"]}")], env: ["BLOODRUSH_CONFIG_DIR={dir}/conf"], ..go("defaults of config.json", ["-I", "example.org"]) },
+        Case { code: 1, err: ["bloodrush: error: ", "config.json"], files: [("bad/config.json", "{oops")], env: ["BLOODRUSH_CONFIG_DIR={dir}/bad"], ..go("a damaged config.json", ["-I", "example.org"]) },
+        // HTTPie sends the port, RFC 9110 leaves it out.
+        Case { out: ["Host: example.org\r\n"], ..go("the usual port is not in Host", ["-I", "--offline", "https://example.org:443/x"]) },
+        // HTTPie loses w here.
+        Case { exact: .Some("{\"x\":{\"y\":{\"z\":1,\"w\":\"2\"}}}"), ..go("a nested key joins a JSON value", ["-I", "--offline", "--print=B", "example.org", "x[y]:={\"z\": 1}", "x[y][w]=2"]) },
+        Case { exact: .Some("{\"f\":1.50,\"e\":1e3}"), ..go("numbers go out as they were written", ["-I", "--offline", "--print=B", "example.org", "f:=1.50", "e:=1e3"]) },
+        Case { out: ["home file"], files: [("home.txt", "home file")], ..go("~/ in an item", ["-I", "--offline", "example.org", "a=@~/home.txt"]) },
+    ]
+}

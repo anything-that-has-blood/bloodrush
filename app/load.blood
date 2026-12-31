@@ -2,10 +2,10 @@
 namespace bloodrush
 
 fn load(plan: rush.core.Load) -> u8 needs { std.sys.Host, std.sys.Threads } fails { Failure } {
-    let stats = rush.load.run(plan)
+    let stats = rush.load.run(plan) catch { e => fail .Net(e) }
     let out = std.bytes.Bytes.new()
     let color = plan.file.is_none() && std.sys.Stdio.is_tty(1) && !is_no_color()
     rush.load.report(stats, plan, color, mut out)
-    if plan.file is .Some(path) && plan.report is not .Csv { std.sys.Fs.write_file(path, out) catch { e => fail .Io(e) } } else { print(out)? }
+    if plan.file is .Some(path) && plan.report != .Csv { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out)) catch { e => fail .Io(e) } } else { print(out)? }
     if stats.interrupted { 130 } else if stats.completed == 0 { 1 } else { 0 }
 }
