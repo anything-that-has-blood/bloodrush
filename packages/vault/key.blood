@@ -1,0 +1,118 @@
+namespace rush.vault
+
+// The key of the vault: 32 random bytes, stored as 64 hexadecimal digits. It is in `vault.key` if that file exists,
+// else in the keychain of the system, where each configuration directory has an entry of its own.
+
+priv const KEY_LEN: u64 = 32
+
+/// The exit code of `security` for an item that does not exist.
+priv const NOT_FOUND: u8 = 44
+
+priv fn key_path(dir: str) -> str { std.path.join(dir, "vault.key") }
+
+/// `.None` if there is no key yet.
+priv fn find_key(dir: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VaultError } {
+    let in_file = uses_file()?
+    let path = key_path(dir)
+    if read_optional(path)? is .Some(bytes) {
+        let .Some(key) = parse_key(std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))) else { fail .Key { detail: "$path does not hold 64 hexadecimal digits" } }
+        return .Some(key)
+    }
+    if in_file { return .None }
+    keychain_key(account(dir)?)?
+}
+
+/// Makes a key and stores it. Only with the lock held, when there is no vault and `find_key` found no key.
+priv fn make_key(dir: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { VaultError } {
+    let key = random(KEY_LEN)?
+    let hex = std.enc.hex_str(key)
+    if uses_file()? {
+        write_private(key_path(dir), std.bytes.of_str("$hex\n"))?
+        return key
+    }
+    let entry = account(dir)?
+    let complaint = store_in_keychain(entry, hex)?
+    // `security -i` may not report a failure, so what counts is what the keychain holds now.
+    let .Some(kept) = keychain_key(entry)? else {
+        fail keychain_error(if complaint.is_empty() { "it did not keep the new key" } else { complaint })
+    }
+    kept
+}
+
+/// Names the keychain entry of this directory, which must exist. A digest of the path needs no quoting in commands.
+priv fn account(dir: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let path = std.sys.Fs.resolve(dir) catch { e => fail io_error(dir, e) }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(path)))
+}
+
+/// Because it is wanted, or because the system has no keychain: Linux without `secret-tool`.
+priv fn uses_file() -> bool needs { std.sys.Env, std.sys.Fs } fails { VaultError } {
+    let .Some(v) = std.sys.Env.var_non_empty("BLOODRUSH_VAULT_KEY") else {
+        return !std.os.macos() && std.sys.which("secret-tool", .AllowScripts) is .None
+    }
+    if v != "file" { fail .Key { detail: "BLOODRUSH_VAULT_KEY can only be \"file\"" } }
+    true
+}
+
+priv fn parse_key(text: str) -> Option<Vec<u8>> {
+    let key = std.enc.hex_decode_vec(text.trim()) catch { _ => return .None }
+    if key.len() == KEY_LEN { .Some(key) } else { .None }
+}
+
+/// `security` on macOS, `secret-tool` elsewhere.
+priv fn keychain_key(account: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { VaultError } {
+    let macos = std.os.macos()
+    let output = std.sys.Process.run_status(find_command(account, macos)) catch { e => fail keychain_error(std.sys.IoKind.message(e.kind)) }
+    read_answer(output, macos)?
+}
+
+priv fn find_command(account: str, macos: bool) -> std.sys.Command {
+    if macos { return command("/usr/bin/security", ["find-generic-password", "-a", account.clone(), "-s", "bloodrush", "-w"]) }
+    command("secret-tool", ["lookup", "service", "bloodrush", "account", account.clone()])
+}
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// `.None` only if the keychain says that there is no key. `secret-tool` ends with 1 for that and for a failure, but
+/// only a failure has a message.
+priv fn read_answer(output: std.sys.Output, macos: bool) -> Option<Vec<u8>> fails { VaultError } {
+    let detail = output.stderr.trim()
+    if output.status is .Code { code } {
+        if code == 0 {
+            let .Some(key) = parse_key(output.stdout) else { fail keychain_error("the entry \"bloodrush\" does not hold a key") }
+            return .Some(key)
+        }
+        let no_key = if macos { code == NOT_FOUND } else { code == 1 && detail.is_empty() }
+        if no_key { return .None }
+    }
+    fail keychain_error(if detail.is_empty() { "it gave no answer" } else { detail })
+}
+
+priv fn keychain_error(detail: str) -> VaultError {
+    VaultError.Key { detail: "the keychain refused: ${std.text.trim_bytes(detail, { c => c == 0x2E })}. Unlock the keychain, or set BLOODRUSH_VAULT_KEY=file before the first secret to keep the key in a file" }
+}
+
+/// Hands the key over on standard input, because every user of the computer can read the arguments of a process.
+/// Whether it worked shows when the key is read back; the result is what the program says about it.
+priv fn store_in_keychain(account: str, hex: str) -> str needs { std.sys.Process } fails { VaultError } {
+    let macos = std.os.macos()
+    let child = std.sys.spawn_stdin(store_command(account, macos)) catch { e => fail keychain_error(std.sys.IoKind.message(e.kind)) }
+    // A program that ends early says why on standard error.
+    let _ = try child.write_all(std.bytes.of_str(store_input(account, hex, macos)))
+    let output = std.sys.PipeChild.close(move child) catch { e => fail keychain_error(std.sys.IoKind.message(e.kind)) }
+    output.stderr.replace(hex, "***").trim().clone()
+}
+
+priv fn store_command(account: str, macos: bool) -> std.sys.Command {
+    if macos { return command("/usr/bin/security", ["-i"]) }
+    command("secret-tool", ["store", "--label=Bloodrush vault", "service", "bloodrush", "account", account.clone()])
+}
+
+/// `security` gets no `-U`, so it never replaces a key that is there.
+priv fn store_input(account: str, hex: str, macos: bool) -> str {
+    if macos { "add-generic-password -a $account -s bloodrush -w $hex\n" } else { hex.clone() }
+}

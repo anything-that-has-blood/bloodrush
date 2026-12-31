@@ -1,0 +1,62 @@
+namespace rush.project
+
+priv fn head(status: u16) -> rush.core.Head {
+    rush.core.Head { version: .Http11, status, reason: "", headers: [
+        rush.core.Header { name: "Content-Type", value: "text/html" },
+        rush.core.Header { name: "Set-Cookie", value: "a=1" },
+        rush.core.Header { name: "set-cookie", value: "b=2" },
+    ] }
+}
+
+test "status, time and headers" {
+    let expect = Expect { status: .Some(201), time: .Some(500_000_000), headers: [("content-type", "application/json"), ("Set-Cookie", "b="), ("etag", "x")] }
+    assert check(expect, head(500), "", 812_345_678) == [
+        "status is 500, expected 201",
+        "took 812.346 ms, expected at most 500 ms",
+        "header content-type is \"text/html\", expected it to contain \"application/json\"",
+        "header etag is missing, expected it to contain \"x\"",
+    ]
+    assert check(Expect { status: .Some(500), time: .Some(500) }, head(500), "", 500).is_empty()
+    assert check(Expect {}, head(500), "", 9).is_empty()
+}
+
+test "values of the body" {
+    assert check_value("user.name", ["\"Bob\""], "\"Ada\"") == Option.Some("body user.name is \"Bob\", expected \"Ada\"")
+    assert check_value("n", ["1.0"], "1") is .None
+    assert check_value("n", ["\"1\""], "1") == Option.Some("body n is \"1\", expected 1")
+    assert check_value("s", ["\"\\u00e9\""], "\"é\"") is .None
+    assert check_value("o", ["{\"a\":1,\"b\":[true,null]}"], "{\"b\":[true,null],\"a\":1}") is .None
+    assert check_value("o", ["{\"a\":1,\"b\":2}"], "{\"a\":1}") is .Some(_)
+    assert check_value("big", ["9007199254740993"], "9007199254740992") is .Some(_)
+    // With [] the values are one list, also if there is only one or none.
+    assert check_value("items[].id", ["1", "2"], "[1,2]") is .None
+    assert check_value("items[].id", ["1"], "[1]") is .None
+    assert check_value("items[].id", [], "[1]") == Option.Some("body items[].id is [], expected [1]")
+}
+
+test "a long or dangerous value is short and harmless in the message" {
+    let reason = check_value("a", ["\"${"é".repeat(300)}\""], "1") ?? ""
+    assert reason.len() < 300 && reason.contains("...")
+    let h = [rush.core.Header { name: "x", value: "\u{1b}[31m" }]
+    assert check_header(h, "x", "y") == Option.Some("header x is \"?[31m\", expected it to contain \"y\"")
+}
+
+test "a load test" {
+    let expect = Expect { success: .Some(100.0), rate: .Some(1000.0), latency: [(500_000, 50_000_000), (999_000, 1_500_000_000)] }
+    assert check_load(expect, 99.999, 912.44, [60_000_000, 2_000_000_000]) == [
+        "99.99% of the requests succeeded, expected at least 100%",
+        "912.44 requests per second, expected at least 1000",
+        "p50 is 60 ms, expected at most 50 ms",
+        "p99.9 is 2 s, expected at most 1.5 s",
+    ]
+    assert check_load(expect, 100.0, 1000.0, [50_000_000, 1]).is_empty()
+}
+
+test "the body through select" {
+    let expect = Expect { body: [("user.name", "\"Ada\""), ("user.age", "36"), ("user.x", "1")] }
+    assert check(expect, head(200), "{\"user\": {\"name\": \"Bob\", \"age\": 36}}", 1) == [
+        "body user.name is \"Bob\", expected \"Ada\"",
+        "body user.x is missing, expected 1",
+    ]
+    assert check(expect, head(200), "<html>", 1) == ["the body is not JSON"]
+}

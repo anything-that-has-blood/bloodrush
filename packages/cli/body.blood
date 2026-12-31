@@ -86,7 +86,7 @@ priv fn given_value(given: [Given], name: str) -> Option<str> {
 priv fn build_headers(s: Settings, command: Command, method: str, url: rush.core.Url, auth: rush.core.Auth, items: [Given], has_data: bool, mut content: Content) -> Vec<rush.core.Header> fails { Usage } {
     let given = [Given { name: g.name.clone(), value: g.value.clone() } for g in items]
     let usual: Vec<rush.core.Header> = []
-    let accept = if s.kind == .Json || (s.kind == .Auto && has_data) { "application/json, */*;q=0.5" } else { "*/*" }
+    let accept = if s.select.is_some() || s.kind == .Json || (s.kind == .Auto && has_data) { "application/json, */*;q=0.5" } else { "*/*" }
     usual.push(rush.core.Header { name: "Host", value: host_header(url) })
     usual.push(rush.core.Header { name: "User-Agent", value: "bloodrush/$VERSION" })
     // A download is saved as it arrives, so it must not be compressed.
@@ -148,7 +148,7 @@ priv fn build_headers(s: Settings, command: Command, method: str, url: rush.core
         } else if !s.http2 {
             usual.push(rush.core.Header { name: "Transfer-Encoding", value: "chunked" })
         }
-    } else if !is_one_of(["GET", "HEAD", "OPTIONS", "TRACE", "CONNECT"], method) {
+    } else if !is_one_of(["GET", "HEAD", "OPTIONS", "TRACE"], method) {
         usual.push(rush.core.Header { name: "Content-Length", value: "0" })
     }
 

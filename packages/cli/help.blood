@@ -8,9 +8,17 @@ Usage:
   bloodrush [OPTIONS] [METHOD] URL [ITEM...]        send one request
   bloodrush load [OPTIONS] [METHOD] URL [ITEM...]   send it many times and measure
                                                     (see bloodrush load --help)
+  bloodrush run [NAME] [OPTION|ITEM...]             send a request saved in
+                                                    bloodrush.toml, or list them
+  bloodrush test [NAME...]                          check the saved requests
+  bloodrush vault set|get|remove|list               keep secrets for them
+                                                    (run, test and vault have
+                                                    a --help of their own)
 
-METHOD is GET, or POST when there is data. URL can leave out http://, and
-:3000/path is short for http://localhost:3000/path.
+METHOD is GET, or POST when there is data. Any other works too, such as PURGE;
+one with a hyphen must be in upper case, such as M-SEARCH.
+URL can leave out http://, and :3000/path is short for
+http://localhost:3000/path.
 
 Items:
   Name:value       request header            Name:@file     value from a file
@@ -43,6 +51,9 @@ Output:
       --all                   show redirects and other requests in between too
       --pretty STYLE          all, colors, format or none
   -S, --stream                print the body as it arrives
+      --select PATH           print only this value of a JSON response, such as
+                              user.name, items[0].id, items[].id for each one,
+                              or . for the whole body
   -o, --output FILE           write the output to FILE
   -d, --download              save the body to a file
   -c, --continue              continue a partial download; needs -d and -o
@@ -132,5 +143,71 @@ Network:
 Examples:
   bloodrush load -n 10k -c 100 :3000/
   bloodrush load -z 30s -q 500 --latency-correction POST :3000/users name=Ada
+"#
+}
+
+/// The text of `bloodrush run --help`.
+priv fn help_run() -> str {
+    r#"bloodrush run: send a request that is saved in bloodrush.toml
+
+Usage:
+  bloodrush run                              list the requests and load tests
+  bloodrush run NAME [OPTION|ITEM...]        send one
+
+A saved request is a command line, and what follows NAME is added to its end. A
+JSON field given again replaces the saved one.
+
+Options:
+      --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
+      --refresh               run the command of [auth] again for a new token
+      --help                  show this text
+  All others are those of bloodrush --help, or of bloodrush load --help for a
+  load test. -- ends the options.
+
+Examples:
+  bloodrush run create-user name=Bob
+  bloodrush run create-user --env staging -v
+  bloodrush run create-user --offline
+"#
+}
+
+/// The text of `bloodrush test --help`.
+priv fn help_test() -> str {
+    r#"bloodrush test: send saved requests and check the responses
+
+Usage:
+  bloodrush test [OPTIONS] [NAME...]
+
+Without NAME it runs every request in bloodrush.toml that has an [expect]
+table. The exit status is 1 if a response is not as expected.
+
+Options:
+      --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
+      --load                  run the load tests too; one that is named always runs
+      --refresh               run the commands of [auth] again for new tokens
+  -h, --help                  show this text
+
+Examples:
+  bloodrush test
+  bloodrush test create-user --env staging
+"#
+}
+
+/// The text of `bloodrush vault --help`.
+priv fn help_vault() -> str {
+    r#"bloodrush vault: keep secrets for bloodrush.toml, encrypted
+
+Usage:
+  bloodrush vault set NAME [--env ENV]       ask for a secret, or read it from stdin
+  bloodrush vault get NAME [--env ENV]       print it
+  bloodrush vault remove NAME [--env ENV]    delete it
+  bloodrush vault list                       show the names
+
+{{secret.NAME}} in bloodrush.toml stands for the secret. A secret belongs to the
+folder of that file; with --env it is used only in that environment.
+
+Examples:
+  bloodrush vault set password
+  pass show staging | bloodrush vault set password --env staging
 "#
 }

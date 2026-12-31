@@ -4,7 +4,7 @@ namespace bloodrush
 @derive(Copy, Eq)
 priv enum What {
     Nothing,
-    /// Waits for the server, or receives a body that is shown when it is complete.
+    /// Waits for what `task` says, or receives a body that is shown when it is complete.
     Request,
     /// Waits for the other side of the pipe on stdin.
     Input,
@@ -12,7 +12,7 @@ priv enum What {
     Download,
 }
 
-priv struct State { what: What, since: u64, received: u64, drawn: bool, warned: bool, server: str }
+priv struct State { what: What, since: u64, received: u64, drawn: bool, warned: bool, task: str }
 
 /// End it with `Busy.end`. Before anything is printed, call `quiet`, or the lines mix.
 pub linear struct Busy { state: std.sync.Shared<std.sync.Mutex<State>>, thread: Option<std.sys.Thread<()>>, alive: std.sync.Sink<u8> }
@@ -25,9 +25,9 @@ priv const PATIENCE: u64 = 500_000_000
 priv const STALL: u64 = 2_000_000_000
 priv const INPUT_PATIENCE: u64 = 10_000_000_000
 
-/// Without a terminal on stderr there is no animation, only one line about a stdin that never ends.
-pub fn Busy.start(server: str, tty: bool) -> Busy needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
-    let state = std.sync.Shared.new_mutex(State { what: .Nothing, since: 0, received: 0, drawn: false, warned: false, server: server.clone() })
+/// `task` is what the user waits for, such as "Waiting for example.org:443". Without a terminal on stderr there is no animation, only one line about a stdin that never ends.
+pub fn Busy.start(task: str, tty: bool) -> Busy needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
+    let state = std.sync.Shared.new_mutex(State { what: .Nothing, since: 0, received: 0, drawn: false, warned: false, task: task.clone() })
     let options = std.sys.Thread.Options { name: .Some("busy"), stack_bytes: .Some(131_072) }
     let ended = std.sync.Channel.new<u8>(1)
     let alive = ended.sink()
@@ -82,7 +82,7 @@ fn line_of(s: State, waited: u64, tty: bool) -> str {
         .Nothing => "",
         .Request => if waited < PATIENCE { "" }
             else if s.received > 0 { "Receiving, ${rush.store.size_text(s.received)}" }
-            else { "Waiting for ${s.server}, $seconds s" },
+            else { "${s.task}, $seconds s" },
         .Input => if waited < 2 * PATIENCE { "" } else { "Reading the request body from stdin; use --ignore-stdin if there is none" },
         .Download => if waited < STALL { "" } else { "${rush.store.size_text(s.received)}, no data for $seconds s" },
     }

@@ -1,0 +1,296 @@
+namespace rush.vault
+
+priv fn in_project(project: str, env: Option<str>) -> Scope { Scope { project: project.clone(), env: env.clone() } }
+
+/// The environment of all tests here: a key file in a temporary folder, never the keychain.
+priv fn vars(dir: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("BLOODRUSH_CONFIG_DIR", dir.clone()), ("BLOODRUSH_VAULT_KEY", "file")])?
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+/// The error of reading the secret `password`, as people see it.
+priv fn trouble(s: Scope) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try { "no error: ${get(s, "password")?}" } catch { e => message(e) }
+}
+
+test "secrets belong to a project and an environment" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.join("a/config")?)?) } {
+            let plain = in_project("/a", .None)
+            let staging = in_project("/a", .Some("staging"))
+            set(plain, "password", "one")?
+            assert get(staging, "password")? == Option.Some("one")
+            set(staging, "password", "two\n\"é")?
+            set(plain, "password", "three")?
+            assert get(plain, "password")? == Option.Some("three")
+            assert get(staging, "password")? == Option.Some("two\n\"é")
+            assert get(in_project("/a", .Some("other")), "password")? == Option.Some("three")
+
+            for other in ["/b", "/a/", "/", ""] {
+                assert get(in_project(other, .None), "password")? is .None
+                assert get(in_project(other, .Some("staging")), "password")? is .None
+                assert list(other)?.is_empty()
+                assert !remove(in_project(other, .None), "password")?
+            }
+
+            keep_token(plain, "api", "t", .None)?
+            assert list("/a")? == [Stored { name: "password", env: .Some("staging") }, Stored { name: "password", env: .None }]
+            assert !remove(plain, "api")?
+            assert remove(staging, "password")?
+            assert !remove(staging, "password")?
+            assert get(staging, "password")? == Option.Some("three")
+            assert get(plain, "api")? is .None
+        }
+    }
+}
+
+test "reading creates nothing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.join("config")?)?) } {
+            let s = in_project("/a", .None)
+            assert get(s, "password")? is .None
+            assert token(s, "api")? is .None
+            assert list("/a")?.is_empty()
+            assert !remove(s, "password")?
+            assert !std.sys.Fs.exists(t.join("config")?)?
+        }
+    }
+}
+
+test "the files are private, show nothing and never repeat a nonce" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.join("config")?)?) } {
+            let s = in_project("/projects/shop", .Some("staging"))
+            set(s, "password", "correct horse")?
+            let path = t.join("config/vault.json")?
+            let first = std.sys.Fs.read_text(path)?
+            set(s, "password", "correct horse")?
+            let second = std.sys.Fs.read_text(path)?
+            for hidden in ["password", "correct horse", "shop", "staging"] { assert !second.contains(hidden) }
+            assert std.json.decode<Sealed>(first)?.nonce != std.json.decode<Sealed>(second)?.nonce
+            assert std.json.decode<Sealed>(first)?.data != std.json.decode<Sealed>(second)?.data
+            assert mode(path)? == 0o600
+            assert mode(t.join("config/vault.key")?)? == 0o600
+            assert mode(t.join("config")?)? == 0o700
+        }
+    }
+}
+
+test "a damaged file or a wrong key is an error and stays as it is" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.path())?) } {
+            let s = in_project("/a", .None)
+            set(s, "password", "one")?
+            let path = t.join("vault.json")?
+            let key = t.join("vault.key")?
+            let good = std.sys.Fs.read(path)?
+            let good_key = std.sys.Fs.read_text(key)?
+            for bad in ["", "{}", "null", "{\"version\":1,\"nonce\":\"\",\"data\":\"\"}", "{\"version\":0,"] {
+                std.sys.write_text(path, bad)?
+                assert trouble(s).contains("cannot be decrypted")
+                assert (try { set(s, "password", "two")?; false } catch { VaultError.Locked { .. } => true, _ => false })
+                assert (try { let _ = remove(s, "password")?; false } catch { VaultError.Locked { .. } => true, _ => false })
+                assert std.sys.Fs.read_text(path)? == bad
+            }
+            std.sys.write_text(path, "{\"version\":2,\"nonce\":\"\",\"data\":\"\"}")?
+            assert trouble(s).ends_with("written by a newer version of Bloodrush")
+            std.sys.Fs.write(path, good)?
+
+            std.sys.write_text(key, "${std.enc.hex_str([7u8; 32])}\n")?
+            assert trouble(s).contains("cannot be decrypted")
+            assert (try { set(s, "password", "two")?; false } catch { VaultError.Locked { .. } => true, _ => false })
+            std.sys.write_text(key, "abc")?
+            assert trouble(s).contains("does not hold 64 hexadecimal digits")
+
+            std.sys.Fs.remove(key)?
+            assert trouble(s).contains("vault.json exists, but its key is neither in")
+            assert (try { set(s, "password", "two")?; false } catch { VaultError.Key { .. } => true, _ => false })
+            assert !std.sys.Fs.exists(key)?
+            assert std.sys.Fs.read(path)? == good
+
+            std.sys.write_text(key, good_key)?
+            assert get(s, "password")? == Option.Some("one")
+        }
+    }
+}
+
+test "every flipped byte is detected" {
+    let key = [1u8; 32]
+    let entries: Vec<Entry> = [Entry { project: "/a", env: .None, token: false, name: "n", value: "v", expires: .None }]
+    let text = seal(entries, key, [2u8; 12])?
+    assert unseal("p", std.bytes.of_str(text), key)?[0].value == "v"
+    let file = std.json.decode<Sealed>(text)?
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(file.data), .Standard)?
+    let refused = 0u64
+    for i in 0..data.len() {
+        let bad = data.clone()
+        bad[i] = bad[i] ^ 1
+        let changed = std.json.encode(Sealed { version: 1, nonce: file.nonce.clone(), data: std.enc.base64_str(bad, .Standard) })
+        if (try { let _ = unseal("p", std.bytes.of_str(changed), key)?; false } catch { e => e == VaultError.Locked { path: "p" } }) { refused += 1 }
+    }
+    assert refused == data.len()
+    // The version is protected too.
+    let older = std.json.encode(Sealed { version: 0, nonce: file.nonce.clone(), data: file.data.clone() })
+    assert (try { let _ = unseal("p", std.bytes.of_str(older), key)?; false } catch { e => e == VaultError.Locked { path: "p" } })
+}
+
+test "tokens end" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.path())?), std.sys.Clock.Test } {
+            let s = in_project("/a", .None)
+            let staging = in_project("/a", .Some("staging"))
+            keep_token(s, "short", "one", .Some(60_000_000_000))?
+            keep_token(s, "long", "two", .Some(std.u64.MAX))?
+            keep_token(s, "open", "three", .None)?
+            set(s, "short", "a secret with the same name")?
+            assert token(s, "short")? == Option.Some("one")
+            assert token(staging, "short")? is .None
+            assert token(in_project("/b", .None), "short")? is .None
+            std.sys.Clock.Test.advance(std.time.seconds(61))
+            assert token(s, "short")? is .None
+            assert token(s, "long")? == Option.Some("two")
+            assert token(s, "open")? == Option.Some("three")
+            keep_token(s, "open", "four", .None)?
+            assert token(s, "open")? == Option.Some("four")
+            assert get(s, "short")? == Option.Some("a secret with the same name")
+            // The write above dropped the ended token.
+            assert read_vault(t.path())?.len() == 3
+        }
+    }
+}
+
+test "an environment variable replaces a secret" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(vars(t.path())?.set("BLOODRUSH_SECRET_API_TOKEN_V2", "from outside")?.set("BLOODRUSH_SECRET_EMPTY", "")?) } {
+            let s = in_project("/a", .None)
+            // No vault and no key are needed.
+            assert get(s, "api-token.v2")? == Option.Some("from outside")
+            set(s, "api-token.v2", "kept")?
+            set(s, "empty", "kept")?
+            assert get(s, "api-token.v2")? == Option.Some("from outside")
+            assert get(s, "empty")? == Option.Some("kept")
+        }
+    }
+}
+
+test "names" {
+    for good in ["a", "API_token-1.b"] { assert try { check_name(good)?; true } catch { _ => false } }
+    for bad in ["", "a b", "a/b", "é", "a\n", "a=b"] { assert try { check_name(bad)?; false } catch { e => e == VaultError.Name { name: bad.clone() } } }
+    assert message(VaultError.Name { name: "a\x1b[1m" }) == "invalid name \"a?[1m\": use letters, digits, \"_\", \".\" and \"-\""
+}
+
+priv struct Writer { dir: str, index: u64 }
+
+priv fn write_many(w: Writer) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try {
+        provide { std.sys.Env.Fixed(vars(w.dir)?) } {
+            for i in 0..10u64 { set(in_project("/a", .None), "s${w.index}-$i", "v$i")? }
+        }
+        true
+    } catch { _ => false }
+}
+
+// Each write opens the lock file by itself, so threads exclude each other in the same way as processes.
+test "writers at the same time all succeed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("config")?
+        let threads = Vec.new_linear<std.sys.Thread<bool>>()
+        for index in 0..4u64 {
+            match std.sys.Thread.spawn(Writer { dir: dir.clone(), index }, std.sys.Thread.Options {}, { move w => write_many(w) }) {
+                .Ok(h) => threads.push_linear(move h),
+                .Err(_) => assert false,
+            }
+        }
+        let written = 0u64
+        for h in move threads { if std.sys.Thread.join(move h) { written += 1 } }
+        assert written == 4
+        provide { std.sys.Env.Fixed(vars(dir)?) } { assert list("/a")?.len() == 40 }
+    }
+}
+
+// The keychain itself is never used in tests: only what is sent to it and how its answers are read.
+
+priv fn answer(code: u8, stdout: str, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() }
+}
+
+test "keychain commands" {
+    let hex = std.enc.hex_str([0xABu8; 32])
+    let find = find_command("ac", true)
+    assert find.program == "/usr/bin/security"
+    assert find.args == ["find-generic-password", "-a", "ac", "-s", "bloodrush", "-w"]
+    assert store_command("ac", true).args == ["-i"]
+    assert store_input("ac", hex, true) == "add-generic-password -a ac -s bloodrush -w $hex\n"
+    assert find_command("ac", false).args == ["lookup", "service", "bloodrush", "account", "ac"]
+    assert store_command("ac", false).args == ["store", "--label=Bloodrush vault", "service", "bloodrush", "account", "ac"]
+    assert store_input("ac", hex, false) == hex
+}
+
+test "keychain answers" {
+    let hex = std.enc.hex_str([0xABu8; 32])
+    let key: Vec<u8> = [0xABu8; 32].to_vec()
+    assert read_answer(answer(0, "$hex\n", ""), true)? == Option.Some(key.clone())
+    assert read_answer(answer(0, hex, ""), false)? == Option.Some(key)
+    assert read_answer(answer(44, "", "The specified item could not be found in the keychain."), true)? is .None
+    assert read_answer(answer(1, "", ""), false)? is .None
+    // Everything else is a failure, never "no key": a new key would be made for it.
+    for (code, stderr, macos) in [(1u8, "Cannot autolaunch D-Bus without X11", false), (2, "", false), (44, "", false), (1, "", true), (0, "", true), (0, "", false)] {
+        assert try { let _ = read_answer(answer(code, "", stderr), macos)?; false } catch { VaultError.Key { .. } => true, _ => false }
+    }
+    let killed = std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "" }
+    assert try { let _ = read_answer(killed, false)?; false } catch { VaultError.Key { .. } => true, _ => false }
+    let refused = try { let _ = read_answer(answer(36, "", "security: User interaction is not allowed.\n"), true)?; "" } catch { e => message(e) }
+    assert refused.starts_with("the key of the vault: the keychain refused: security: User interaction is not allowed. ")
+    let wrong = try { let _ = read_answer(answer(0, "my password\n", ""), true)?; "" } catch { e => message(e) }
+    assert wrong.contains("does not hold a key") && !wrong.contains("my password")
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODRUSH_VAULT_KEY", "keychain")])?) } {
+        assert try { let _ = uses_file()?; false } catch { VaultError.Key { .. } => true, _ => false }
+    }
+}
+
+test "each configuration directory has its own entry in the keychain" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let names = ["a", "b", "with space", "quote\"s'", "back\\slash", "é"]
+        let seen: Vec<str> = []
+        for name in names {
+            let dir = t.join(name)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let id = account(dir)?
+            assert id.len() == 64 && std.enc.hex_decode_vec(id)?.len() == 32
+            assert !seen.contains(id)
+            seen.push(id)
+        }
+        // Other ways to write the same directory.
+        std.sys.Fs.symlink(t.join("a")?, t.join("link")?)?
+        assert account(t.join("link")?)? == seen[0]
+        assert account("${t.path()}/b/../a/")? == seen[0]
+    }
+}
+
+test "a relative directory is refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(vars("some/config")?) } {
+            let s = in_project("/a", .None)
+            assert trouble(s) == "some/config: BLOODRUSH_CONFIG_DIR must be an absolute path to use the vault"
+            assert try { set(s, "password", "one")?; false } catch { VaultError.Io { .. } => true, _ => false }
+            assert !std.sys.Fs.exists("some")?
+        }
+    }
+}

@@ -5,31 +5,61 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std
     let outcome: Result<u8, Failure> = try { run()? }
     match outcome {
         .Ok(code) => code,
-        .Err(.Usage(u)) => { say_error(rush.cli.describe(u)); 1 }
-        .Err(.Store(e)) => { say_error(rush.store.message(e)); 1 }
-        .Err(.Net(e)) => { say_error(explain(e)); rush.core.exit_code(e) }
-        .Err(.Io(e)) => { say_error("${e.path}: ${std.sys.IoKind.message(e.kind)}"); 1 }
         // The reader of a pipe, such as `head`, has seen enough.
         .Err(.PipeClosed) => 0,
+        .Err(f) => { say_error(failure_text(f)); if f is .Net(e) { rush.core.exit_code(e) } else { 1 } }
     }
 }
 
 /// Everything that ends a run early.
-enum Failure { Usage(rush.cli.Usage), Store(rush.store.StoreError), Net(rush.core.NetError), Io(std.sys.IoError), PipeClosed }
+enum Failure { Usage(rush.cli.Usage), Store(rush.store.StoreError), Project(rush.project.ProjectError), Vault(rush.vault.VaultError), Net(rush.core.NetError), Io(std.sys.IoError), PipeClosed }
+
+/// A failure that is only a sentence.
+fn refuse(message: str) -> Failure { .Usage(.Conflict { message: message.clone() }) }
+
+fn failure_text(f: Failure) -> str {
+    match f {
+        .Usage(u) => rush.cli.describe(u),
+        .Store(e) => rush.store.message(e),
+        .Project(e) => rush.project.message(e),
+        .Vault(e) => rush.vault.message(e),
+        .Net(e) => explain(e),
+        .Io(e) => "${e.path}: ${std.sys.IoKind.message(e.kind)}",
+        .PipeClosed => "",
+    }
+}
 
 priv fn run() -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots, std.sys.Tty } fails { Failure } {
     let args = std.os.args()
+    let command = rush.cli.project_command(args) catch { u => fail .Usage(u) }
+    let .Some(c) = command else { return act(parse(args, true)?, .None)? }
+    match c {
+        .Run { name, env, refresh, rest } => run_saved(name, env, refresh, rest)?,
+        .Test { names, env, load, refresh } => test_saved(names, env, load, refresh)?,
+        .VaultSet { name, env } => vault_set(name, env)?,
+        .VaultGet { name, env } => vault_get(name, env)?,
+        .VaultRemove { name, env } => vault_remove(name, env)?,
+        .VaultList => vault_list()?,
+        .Help(text) => { print(text)?; 0 }
+    }
+}
+
+/// The plan of a command line. `may_read` allows a body from stdin.
+fn parse(args: Vec<str>, may_read: bool) -> rush.core.Plan needs { std.sys.Host, std.sys.Threads } fails { Failure } {
     let defaults = rush.store.default_options() catch { e => fail .Store(e) }
     let stdin: Option<Vec<u8>> = .None
-    if rush.cli.wants_stdin(args, defaults) && !std.sys.Stdio.is_tty(0) { stdin = .Some(read_input()?) }
+    if may_read && rush.cli.wants_stdin(args, defaults) && !std.sys.Stdio.is_tty(0) { stdin = .Some(read_input()?) }
     let input = rush.cli.Input {
-        args: move args, stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
+        args: args.clone(), stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
     }
-    let plan = rush.cli.parse(input) catch { u => fail .Usage(u) }
+    rush.cli.parse(input) catch { u => fail .Usage(u) }
+}
+
+fn act(move plan: rush.core.Plan, kept: Option<Kept>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
     match move plan {
         .Help(text) => { print(text)?; 0 }
         .Version => { print("bloodrush ${rush.cli.VERSION}\n")?; 0 }
-        .Send(s) => { let own = move s; send(mut own)? }
+        .Send(s) => { let own = move s; let token = kept.clone(); send(mut own, mut token)? }
         .Load(l) => load(l)?,
     }
 }

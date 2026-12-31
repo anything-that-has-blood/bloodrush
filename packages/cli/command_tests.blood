@@ -1,0 +1,82 @@
+namespace rush.cli
+
+/// The command, or the message.
+priv fn read(args: Vec<str>) -> str {
+    match try project_command(args) { .Ok(.Some(c)) => "$c", .Ok(.None) => "none", .Err(e) => describe(e) }
+}
+
+priv fn is_run(args: Vec<str>, name: Option<str>, env: Option<str>, refresh: bool, rest: Vec<str>) -> bool fails { Usage } {
+    project_command(args)? == .Some(.Run { name: name.clone(), env: env.clone(), refresh, rest: rest.clone() })
+}
+
+test "other first words are no project command" {
+    assert read([]) == "none"
+    assert read(["load", "run"]) == "none"
+    assert read(["example.org"]) == "none"
+    assert read(["RUN", "example.org"]) == "none"
+    assert read(["-v", "run"]) == "none"
+}
+
+test "run keeps everything behind the name in its order" {
+    assert is_run(["run"], .None, .None, false, [])?
+    assert is_run(["run", "--env", "x"], .None, .Some("x"), false, [])?
+    assert is_run(["run", "login", "-v", "name=Bob", "-o", "out"], .Some("login"), .None, false, ["-v", "name=Bob", "-o", "out"])?
+    assert is_run(["run", "--env=a", "login", "-v", "--refresh", "x=1", "--env", "b", "--offline"], .Some("login"), .Some("b"), true, ["-v", "x=1", "--offline"])?
+    assert is_run(["run", "login", "--", "--env", "b", "--refresh"], .Some("login"), .None, false, ["--", "--env", "b", "--refresh"])?
+    // Only `run` has a use for these; the request says no to them itself.
+    assert is_run(["run", "login", "--load", "-h", "--envy"], .Some("login"), .None, false, ["--load", "-h", "--envy"])?
+}
+
+test "what is wrong with run" {
+    assert read(["run", "-v", "login"]) == "-v must follow the name of the request: bloodrush run NAME [OPTION|ITEM...]"
+    assert read(["run", "--auth=a:b", "login"]).starts_with("--auth must follow")
+    assert read(["run", "--", "login"]).starts_with("-- must follow")
+    assert read(["run", "login", "--env"]) == "--env needs a value"
+    assert read(["run", "login", "--env", "--refresh"]) == "--env needs a value"
+    assert read(["run", "login", "--env="]).starts_with("invalid value ''")
+    assert read(["run", "login", "--refresh=yes"]) == "--refresh takes no value"
+}
+
+test "test takes names and options in any order" {
+    assert project_command(["test"])? == .Some(.Test { names: [], env: .None, load: false, refresh: false })
+    assert project_command(["test", "a", "--load", "b", "--env=x", "--refresh"])? == .Some(.Test { names: ["a", "b"], env: .Some("x"), load: true, refresh: true })
+    assert project_command(["test", "--", "--load"])? == .Some(.Test { names: ["--load"], env: .None, load: false, refresh: false })
+    assert read(["test", "--laod"]) == "unknown option --laod; did you mean --load?"
+    assert read(["test", "-v"]) == "unknown option -v"
+}
+
+test "vault" {
+    assert project_command(["vault", "set", "pw"])? == .Some(.VaultSet { name: "pw", env: .None })
+    assert project_command(["vault", "get", "--env", "x", "pw"])? == .Some(.VaultGet { name: "pw", env: .Some("x") })
+    assert project_command(["vault", "remove", "pw", "--env=x"])? == .Some(.VaultRemove { name: "pw", env: .Some("x") })
+    assert project_command(["vault", "list"])? == .Some(.VaultList)
+    assert read(["vault", "rm", "pw"]) == "`vault` has no command 'rm'; use set, get, remove or list"
+    assert read(["vault", "set"]) == "a name is needed: bloodrush vault set NAME"
+    assert read(["vault", "get", "a", "b"]) == "`vault get` takes one name"
+    assert read(["vault", "list", "a"]) == "`vault list` takes no name"
+    assert read(["vault", "list", "--env", "a"]).contains("takes no --env")
+    assert read(["vault", "get", "a", "--refresh"]) == "unknown option --refresh"
+}
+
+test "a secret as an argument is refused and not repeated" {
+    let tries: Vec<Vec<str>> = [["pw", "hunter2"], ["pw=hunter2"], ["pw", "-hunter2"], ["pw", "--", "--hunter2"], ["pw", "--env", "x", "hunter2"], ["pw", "--value=hunter2"]]
+    for t in tries {
+        let args: Vec<str> = ["vault", "set"]
+        for word in t { args.push(word.clone()) }
+        assert !read(args).contains("hunter2")
+        assert read(args).contains("run `bloodrush vault set pw` and type it") || read(args) == "unknown option --value"
+    }
+}
+
+test "each project command has its help" {
+    assert project_command(["run", "--help"])? == .Some(.Help(help_run()))
+    assert project_command(["run", "-h"])? == .Some(.Help(help_run()))
+    assert project_command(["run", "login", "--help"])? == .Some(.Help(help_run()))
+    assert project_command(["test", "a", "-h"])? == .Some(.Help(help_test()))
+    assert project_command(["vault"])? == .Some(.Help(help_vault()))
+    assert project_command(["vault", "set", "--help"])? == .Some(.Help(help_vault()))
+    for name in ["run", "test", "vault"] { assert help().contains("bloodrush $name ") }
+    for text in [help_run(), help_test(), help_vault()] {
+        for line in text.lines() { assert line.len() <= 84 }
+    }
+}

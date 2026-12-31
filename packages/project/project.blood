@@ -9,7 +9,7 @@ pub enum ProjectError {
     Io { path: str, detail: str },
     /// `line` counts from 1; 0 if it is not known.
     Format { path: str, line: u64, detail: str },
-    /// `kind` is "request or load test", "environment" or "auth".
+    /// `kind` is "request or load test" or "environment".
     Unknown { kind: str, name: str, suggestion: Option<str> },
     /// `{{name}}` without a value. `reason` says what to do.
     Placeholder { name: str, reason: str },
@@ -38,26 +38,159 @@ pub struct Expect {
 pub struct Expanded { pub kind: Kind, pub args: Vec<str>, pub token: Option<TokenCommand>, pub expect: Expect }
 
 /// `dir` is the resolved folder of the file.
-pub struct Project { pub dir: str, pub path: str }
-
-/// The nearest `bloodrush.toml` in `start` or above it.
-pub fn open(start: str) -> Project needs { std.sys.Fs } fails { ProjectError } { fail .NotFound { dir: start.clone() } }
-
-/// Everything in the file, in its order.
-pub fn Project.list(p: Project) -> Vec<Listed> { [] }
-
-/// The names of the `{{secret.NAME}}` that `expand` will need, each once.
-pub fn Project.secrets(p: Project, name: str, env: Option<str>) -> Vec<str> fails { ProjectError } { [] }
-
-pub fn Project.expand(p: Project, name: str, env: Option<str>, secrets: [(str, str)]) -> Expanded needs { std.sys.Env } fails { ProjectError } {
-    
-    fail .Unknown { kind: "request or load test", name: name.clone(), suggestion: .None }
+pub struct Project {
+    pub dir: str, pub path: str,
+    priv vars: Vec<Var>, priv envs: Vec<Environment>, priv auths: Vec<Auth>,
+    /// Requests and load tests in the order of the file.
+    priv saved: Vec<Saved>,
 }
 
-/// What differs from the expectation, one sentence each; empty if nothing does.
-pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Vec<str> { [] }
+priv struct Var { name: str, value: Vec<Piece> }
 
-/// `latency` gives the measured value of each percentile that `expect.latency` names, in the same order.
-pub fn check_load(expect: Expect, success: f64, rate: f64, latency: [u64]) -> Vec<str> { [] }
+priv struct Environment { name: str, vars: Vec<Var> }
 
-pub fn message(e: ProjectError) -> str { "$e" }
+/// Fixed credentials are options of the command line already.
+priv enum Way { Command(TokenCommand), Options(Vec<Vec<Piece>>) }
+
+priv struct Auth { name: str, way: Way }
+
+/// `shown` is the command line as written. A load test that names a request has the words of that request.
+priv struct Saved { name: str, kind: Kind, line: u64, send: Vec<Vec<Piece>>, shown: str, options: Vec<Vec<Piece>>, auth: Option<str>, expect: Option<Expect> }
+
+priv const FILE: str = "bloodrush.toml"
+/// People write this file by hand; anything larger is a mistake.
+priv const MAX_FILE: u64 = 1 << 20
+
+/// The nearest `bloodrush.toml` in `start` or above it.
+pub fn open(start: str) -> Project needs { std.sys.Fs } fails { ProjectError } {
+    let first = std.path.resolve(start) catch { e => fail io_error(start, e) }
+    let dir = first.clone()
+    while true {
+        let path = std.path.join(dir, FILE)
+        let found: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, MAX_FILE)?) } catch {
+            e => { if e.kind is .NotFound { .None } else { fail io_error(path, e) } }
+        }
+        if found is .Some(bytes) { return read(bytes, dir, path)? }
+        dir = std.path.parent(dir) ?? { break }
+    }
+    fail .NotFound { dir: first }
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> ProjectError {
+    .Io { path: path.clone(), detail: std.sys.IoKind.message(e.kind) }
+}
+
+/// Everything in the file, in its order.
+pub fn Project.list(p: Project) -> Vec<Listed> {
+    [Listed { name: s.name.clone(), kind: s.kind, send: s.shown.clone(), has_expect: s.expect.is_some() } for s in p.saved]
+}
+
+/// The names of the `{{secret.NAME}}` that `expand` will need, each once.
+pub fn Project.secrets(p: Project, name: str, env: Option<str>) -> Vec<str> fails { ProjectError } {
+    let vars = variables(p, env)?
+    let out: Vec<str> = []
+    for word in command_line(p, saved(p, name)?) {
+        for piece in word {
+            let .Name(n) = piece else { continue }
+            if n.starts_with("$") { continue }
+            if n.starts_with("secret.") { add_once(mut out, n[7..].clone()); continue }
+            for inner in variable(p, vars, n)? {
+                if inner is .Name(s) && s.starts_with("secret.") { add_once(mut out, s[7..].clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_once(mut names: Vec<str>, name: str) { if !contains(names, name) { names.push(name.clone()) } }
+
+/// `secrets` has a name and a value for each of `Project.secrets`.
+pub fn Project.expand(p: Project, name: str, env: Option<str>, secrets: [(str, str)]) -> Expanded needs { std.sys.Env } fails { ProjectError } {
+    let vars = variables(p, env)?
+    let s = saved(p, name)?
+    let args: Vec<str> = []
+    for word in command_line(p, s) {
+        let arg = ""
+        for piece in word {
+            match piece {
+                .Text(t) => arg.push(t),
+                .Name(n) => if n.starts_with("secret.") || n.starts_with("$") { arg.push(outside(n, secrets)?) } else {
+                    for inner in variable(p, vars, n)? {
+                        match inner { .Text(t) => arg.push(t), .Name(o) => arg.push(outside(o, secrets)?) }
+                    }
+                },
+            }
+        }
+        args.push(arg)
+    }
+    let token: Option<TokenCommand> = .None
+    if auth_of(p, s) is .Some(.Command(c)) { token = .Some(c) }
+    Expanded { kind: s.kind, args, token, expect: s.expect.clone() ?? Expect {} }
+}
+
+/// The whole command line without the token of a command. Credentials come before the request, so later options win.
+priv fn command_line(p: Project, s: Saved) -> Vec<Vec<Piece>> {
+    let words: Vec<Vec<Piece>> = []
+    if s.kind == .Load { words.push([.Text("load")]) }
+    words.append_cloned(s.options)
+    if auth_of(p, s) is .Some(.Options(options)) { words.append_cloned(options) }
+    words.append_cloned(s.send)
+    words
+}
+
+priv fn auth_of(p: Project, s: Saved) -> Option<Way> {
+    let .Some(name) = s.auth else { return .None }
+    for a in p.auths { if a.name == name { return .Some(a.way.clone()) } }
+    .None
+}
+
+priv fn saved(p: Project, name: str) -> Saved fails { ProjectError } {
+    for s in p.saved { if s.name == name { return s.clone() } }
+    fail .Unknown { kind: "request or load test", name: name.clone(), suggestion: closest(name, [s.name.clone() for s in p.saved]) }
+}
+
+/// The variables of the environment, then those that hold everywhere: the first with a name counts.
+priv fn variables(p: Project, env: Option<str>) -> Vec<Var> fails { ProjectError } {
+    let .Some(name) = env else { return p.vars.clone() }
+    for e in p.envs {
+        if e.name == name {
+            let vars = e.vars.clone()
+            vars.append_cloned(p.vars)
+            return vars
+        }
+    }
+    fail .Unknown { kind: "environment", name: name.clone(), suggestion: closest(name, [e.name.clone() for e in p.envs]) }
+}
+
+priv fn variable(p: Project, vars: [Var], name: str) -> Vec<Piece> fails { ProjectError } {
+    for v in vars { if v.name == name { return v.value.clone() } }
+    // It may exist, but only in an environment that was not chosen.
+    for e in p.envs {
+        for v in e.vars { if v.name == name { fail .Placeholder { name: name.clone(), reason: "add it to [vars], or choose an environment that has it, such as --env ${e.name}" } } }
+    }
+    let near = did_you_mean(name, [v.name.clone() for v in vars])
+    fail .Placeholder { name: name.clone(), reason: "add it to [vars] in $FILE$near" }
+}
+
+/// The value of `secret.NAME` or `$NAME`.
+priv fn outside(name: str, secrets: [(str, str)]) -> str needs { std.sys.Env } fails { ProjectError } {
+    if name.starts_with("$") {
+        return std.sys.Env.var(name[1..].clone()) ?? { fail .Placeholder { name: name.clone(), reason: "the environment variable ${name[1..]} is not set" } }
+    }
+    for s in secrets { if s.0 == name[7..] { return s.1.clone() } }
+    fail .Placeholder { name: name.clone(), reason: "store it with `bloodrush vault set ${name[7..]}`" }
+}
+
+/// The error as a sentence for people, without control characters.
+pub fn message(e: ProjectError) -> str {
+    match e {
+        .NotFound { dir } => "no $FILE in ${printable(dir)} or above it",
+        .Io { path, detail } => "${printable(path)}: $detail",
+        .Format { path, line, detail } => if line == 0 { "${printable(path)}: ${printable(detail)}" } else { "${printable(path)}:$line: ${printable(detail)}" },
+        .Unknown { kind, name, suggestion } => {
+            let near = if suggestion is .Some(n) { "; did you mean \"$n\"?" } else { "" }
+            "there is no $kind \"${printable(name)}\"$near"
+        }
+        .Placeholder { name, reason } => "no value for {{$name}}: $reason",
+    }
+}
