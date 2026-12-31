@@ -125,10 +125,10 @@ priv fn connect_unix(path: str) -> Link needs { std.sys.Unix, std.sys.Net, std.s
     link_new(move fd)?
 }
 
-/// How long an address may take while there are others to try.
-priv const NEXT_ADDRESS_AFTER: u64 = 1_000_000_000
+/// How long an address is alone before the next one is tried as well, as RFC 8305 recommends.
+priv const NEXT_ADDRESS_AFTER: u64 = 250_000_000
 
-/// Tries the addresses of `host` one after the other.
+/// Connects to `host`: its addresses start one after the other, and the first that answers wins.
 priv fn connect_tcp(host: str, port: u16, until: Until, mut timing: rush.core.Timing) -> Link
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
 {
@@ -136,22 +136,85 @@ priv fn connect_tcp(host: str, port: u16, until: Until, mut timing: rush.core.Ti
     let addresses = lookup(host, port)?
     let looked_up = std.sys.Clock.now()
     timing.dns = looked_up - from
-    let last: rush.core.NetError = .Dns { host: host.clone() }
-    let n = addresses.len()
-    for i in 0..n {
-        let part = if i + 1 < n { until_sooner(until_new(std.sys.Clock.now(), NEXT_ADDRESS_AFTER, .Connect), until) } else { until }
-        let made = try connect_one(addresses[i], part)
-        match move made {
-            .Ok(link) => {
-                timing.connect = std.sys.Clock.now() - looked_up
-                return link
-            }
-            .Err(e) => last = e
+    let poller = std.sys.Poll.open() catch { e => fail wait_failed(e) }
+    let running: Vec<Attempt> = Vec.new_linear()
+    let won = try race(addresses, mut running, mut poller, until)
+    Vec.drain_with(move running) { move a =>
+        let Attempt { fd, .. } = move a
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    match move won {
+        .Err(error) => fail error
+        .Ok(fd) => {
+            timing.connect = std.sys.Clock.now() - looked_up
+            link_new(move fd)?
         }
-        // The whole limit, unlike the part of one address, ends the attempts.
-        let _ = until_left(until)?
+    }
+}
+
+/// A connection in the making to the address with this index.
+priv struct Attempt { fd: std.os.Fd, index: u64 }
+
+/// The first socket that connects, taken out of `running`. The others stay there.
+priv fn race(addresses: Vec<std.sys.SocketAddr>, mut running: Vec<Attempt>, mut poller: std.sys.Poller, until: Until) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
+{
+    let n = addresses.len()
+    let next: u64 = 0
+    let next_at: u64 = 0
+    let last: rush.core.NetError = .Closed
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let left = until_left(until)?
+        let now = std.sys.Clock.now()
+        if next < n && (running.is_empty() || now >= next_at) {
+            let index = next
+            next += 1
+            next_at = now + NEXT_ADDRESS_AFTER
+            let start = try std.sys.Net.connect_start(addresses[index])
+            match move start {
+                .Ok(.Connected { fd }) => return fd
+                .Ok(.InProgress { fd }) => {
+                    let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: index }, std.sys.Interest.of(.Writable))
+                    running.push_linear(Attempt { fd, index })
+                    if watched is .Err(e) { fail wait_failed(e) }
+                }
+                .Err(e) => last = refused(addresses[index], e)
+            }
+            continue
+        }
+        if running.is_empty() { break }
+        let pause: Option<u64> = if next == n { left } else { .Some(std.num.min(left ?? std.u64.MAX, next_at - now)) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, pause) catch { e => fail wait_failed(e) }
+        for event in events {
+            let at: u64 = 0
+            while at < running.len() && running[at].index != event.token.raw { at += 1 }
+            // Two events can come for one socket, the second after it is gone.
+            if at == running.len() { continue }
+            let Attempt { fd, index } = running.swap_remove(at) catch { std.NotFound { .. } => continue }
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+            let done = try std.sys.Net.connect_finish(fd)
+            if done is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                last = refused(addresses[index], e)
+                // No reason to wait with the next one.
+                next_at = 0
+            } else {
+                return fd
+            }
+        }
     }
     fail last
+}
+
+priv fn refused(address: std.sys.SocketAddr, e: std.sys.IoError) -> rush.core.NetError {
+    .Connect { address: address.text(), detail: e.kind.message() }
+}
+
+priv fn wait_failed(e: std.sys.IoError) -> rush.core.NetError {
+    .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" }
 }
 
 priv fn lookup(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { rush.core.NetError } {
@@ -164,7 +227,7 @@ priv fn lookup(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.
 }
 
 /// The families in turn, beginning with the one the resolver put first, so that a network without
-/// working IPv6 costs one attempt.
+/// working IPv6 costs a quarter of a second.
 priv fn alternate(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
     if found.is_empty() { return [] }
     let v6 = found[0].is_v6()
@@ -176,37 +239,6 @@ priv fn alternate(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
         if i < second.len() { out.push(second[i]) }
     }
     out
-}
-
-priv fn connect_one(address: std.sys.SocketAddr, until: Until) -> Link
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
-{
-    let start = std.sys.Net.connect_start(address) catch { e => fail .Connect { address: address.text(), detail: e.kind.message() } }
-    match move start {
-        .Connected { fd } => link_new(move fd)?
-        .InProgress { fd } => {
-            let link = link_new(move fd)?
-            errdefer link_close(move link)
-            link_wait_connected(mut link, until)?
-            std.sys.Net.connect_finish(link.fd) catch { e => fail .Connect { address: address.text(), detail: e.kind.message() } }
-            link
-        }
-    }
-}
-
-/// Until a connection is made or refused, the socket is not writable.
-priv fn link_wait_connected(mut l: Link, until: Until) needs { std.sys.Poll, std.sys.Clock } fails { rush.core.NetError } {
-    let events: Vec<std.sys.PollEvent> = []
-    try { std.sys.Poll.modify_fd(mut l.poller, l.fd.borrow(), TOKEN, std.sys.Interest.of(.Writable))? }
-    catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
-    loop {
-        let left = until_left(until)?
-        events.clear()
-        let n = std.sys.Poll.wait(mut l.poller, mut events, left) catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
-        if n > 0 { break }
-    }
-    try { std.sys.Poll.modify_fd(mut l.poller, l.fd.borrow(), TOKEN, std.sys.Interest.of(.Readable))? }
-    catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
 }
 
 /// Asks an HTTP proxy for a connection to the server of `url`.

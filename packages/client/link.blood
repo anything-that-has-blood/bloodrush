@@ -99,7 +99,7 @@ priv fn link_wait(mut l: Link, write: bool, until: Until) needs { std.sys.Poll, 
             l.writes = write
         }
         let _ = std.sys.Poll.wait(mut l.poller, mut events, left)?
-    } catch { e => fail .Protocol { detail: "waiting for the socket failed: ${e.kind.message()}" } }
+    } catch { e => fail wait_failed(e) }
 }
 
 /// Queues plain bytes, sealing them when the link has TLS.
