@@ -73,7 +73,8 @@ pub fn Exchange.open(request: rush.core.Request, transport: rush.core.Transport)
 }
 
 /// Sends the request, body by the piece. Returns the response head when the server answers before it
-/// has read everything, which ends the sending.
+/// has read everything. A success, such as an echo, lets the sending go on, and what arrives
+/// meanwhile waits in memory; any other answer ends it.
 priv fn write_request(mut l: Link, request: rush.core.Request, mut first: std.bytes.Bytes, until: Until) -> Option<rush.core.Head>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { rush.core.NetError }
 {
@@ -90,14 +91,18 @@ priv fn write_request(mut l: Link, request: rush.core.Request, mut first: std.by
     if at == size { first.push_bytes(end.view_of()) }
     link_queue(mut l, first.view_of())?
     let searched: u64 = 0
+    let early: Option<rush.core.Head> = .None
     loop {
         if !link_flush(mut l) {
-            if link_receive(mut l)? is .Bytes && link_take_head(mut l, mut searched)? is .Some(head) { return .Some(head) }
-            if !(l.ending is .Open) { return .None }
+            if link_receive(mut l)? is .Bytes && early is .None {
+                early = link_take_head(mut l, mut searched)?
+                if early is .Some(head) && head.status >= 300 { return early }
+            }
+            if !(l.ending is .Open) { return early }
             link_wait(mut l, true, until)?
             continue
         }
-        if at == size || !(l.ending is .Open) { return .None }
+        if at == size || !(l.ending is .Open) { return early }
         let _ = until_left(until)?
         let next = std.num.min(size, at + READ_SIZE)
         link_queue(mut l, body[at..next])?

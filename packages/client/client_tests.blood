@@ -130,6 +130,55 @@ test "a large body goes both ways" {
     }
 }
 
+/// Sends every byte of the body back as it comes.
+priv fn t_echo(listener: std.os.Fd, size: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while head_end(got.view_of(), 0) is .None { if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { return } }
+    got.consume(head_end(got.view_of(), 0) ?? 0)
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: $size\r\n\r\n")?
+    loop (left: u64 = size) {
+        std.sys.Net.send(fd, got.view_of())?
+        let rest = left - got.len()
+        got.clear()
+        if rest == 0 || std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { return }
+        continue(rest)
+    }
+}
+
+/// Answers 413 without reading the body, and closes.
+priv fn t_refuse(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno")?
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+test "a server may answer before it has read the body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let big = "0123456789".repeat(1_000_000)
+        let limit = rush.core.Transport { timeout: 20_000_000_000 }
+        let echoed = scope {
+            let server = fork { t_echo(listener, 10_000_000)? }
+            let result = try send(t_request("POST", port, big), limit)
+            let _ = server.join()
+            result
+        }
+        assert echoed is .Ok(r) && t_text(r.body) == big
+        let refused = scope {
+            let server = fork { t_refuse(listener)? }
+            let result = try send(t_request("POST", port, big), limit)
+            let _ = server.join()
+            result
+        }
+        assert refused is .Ok(r) && r.head.status == 413 && r.body == std.bytes.of_str("no")
+    }
+}
+
 test "a server that does not answer runs into the timeout" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
