@@ -208,6 +208,8 @@ priv fn seconds_text(ns: u64) -> str {
 }
 
 priv fn content_length(head: rush.core.Head) -> Option<u64> {
+    // With a transfer coding the length says nothing, by RFC 9112 section 6.3.
+    if rush.core.header(head.headers, "transfer-encoding").is_some() { return .None }
     let v = rush.core.header(head.headers, "content-length")?
     whole_number(v.trim())
 }

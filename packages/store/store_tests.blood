@@ -335,6 +335,11 @@ test "a download is written, counted and named without overwriting" {
         put(mut h, "new")
         let _ = finish(move h)?
         assert std.sys.Fs.read_text(file)? == "new"
+
+        // Chunks say themselves where they end.
+        let i = begin(u, answer(200, [header("Content-Length", "1"), header("Transfer-Encoding", "chunked")]), target, 0, .Quiet)?
+        put(mut i, "all")
+        assert finish(move i)?.bytes == 3
     }
 }
 

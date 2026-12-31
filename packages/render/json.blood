@@ -83,7 +83,10 @@ priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
             if out.len() - start > limit { return false }
             continue
         }
-        if style.format && expect is .FirstKey | .FirstItem { push_indent(mut out, objects.len() * INDENT) }
+        if style.format && expect is .FirstKey | .FirstItem {
+            if out.len() - start > limit { return false }
+            push_indent(mut out, objects.len() * INDENT)
+        }
         if expect is .Key | .FirstKey {
             if b != '"' || !push_json_string(text, mut at, .Name, style, mut out) { return false }
             let gap = at

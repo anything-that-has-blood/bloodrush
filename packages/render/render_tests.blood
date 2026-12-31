@@ -76,6 +76,8 @@ test "deep nesting can't fill the memory" {
     let deep = "${repeat("[", 20000)}${repeat("]", 20000)}"
     assert show("application/json", deep, PLAIN) == deep
     assert strip(show("application/json", deep, COLORS)) == deep
+    let never_closed = repeat("[", 500_000)
+    assert show("application/json", never_closed, PLAIN) == never_closed
     let xml = "${repeat("<a>", 20000)}${repeat("</a>", 20000)}"
     assert show("application/xml", xml, PLAIN) == xml
     let fine = "${repeat("[", 100)}${repeat("]", 100)}"
