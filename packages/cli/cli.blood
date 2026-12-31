@@ -64,7 +64,7 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
     } else if piped {
         plain_content(kind, std.mem.take(mut input.stdin) ?? [])?
     } else {
-        item_content(s, items)?
+        item_content(s, mut items)?
     }
     let has_data = has_items || piped || s.raw.is_some()
     let method = line.method ?? (if has_data { "POST" } else { "GET" })

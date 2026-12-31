@@ -15,13 +15,14 @@ priv fn plain_content(kind: BodyKind, move bytes: Vec<u8>) -> Content fails { Us
     Content { body: move bytes, mime: .Some(mime) }
 }
 
-priv fn item_content(s: Settings, items: Items) -> Content needs { std.sys.Random } fails { Usage } {
+priv fn item_content(s: Settings, mut items: Items) -> Content needs { std.sys.Random } fails { Usage } {
     if s.kind is .Auto | .Json {
-        if items.body is .Some(file) {
+        let whole = std.mem.take(mut items.body)
+        if move whole is .Some(file) {
             if items.json.root.is_some() { fail .TwoBodies }
             let mime = "application/json"
             if file.file is .Some(upload) { if upload.mime is .Some(m) { mime = m.clone() } }
-            return Content { body: file.value.clone(), mime: .Some(mime) }
+            return Content { body: move file.value, mime: .Some(mime) }
         }
         let body = encode_json(items.json)
         let mime: Option<str> = if body.len() > 0 || s.kind == .Json { .Some("application/json") } else { .None }
