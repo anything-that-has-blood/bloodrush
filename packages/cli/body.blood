@@ -89,8 +89,10 @@ priv fn build_headers(s: Settings, command: Command, method: str, url: rush.core
     let accept = if s.select.is_some() || s.kind == .Json || (s.kind == .Auto && has_data) { "application/json, */*;q=0.5" } else { "*/*" }
     usual.push(rush.core.Header { name: "Host", value: host_header(url) })
     usual.push(rush.core.Header { name: "User-Agent", value: "bloodrush/$VERSION" })
-    // A download is saved as it arrives, so it must not be compressed.
-    usual.push(rush.core.Header { name: "Accept-Encoding", value: if s.download && !s.offline { "identity" } else { "gzip, deflate" } })
+    // A download is saved as it arrives, so it must not be compressed. Brotli can only be decoded as a whole, so
+    // --stream does not ask for it; nor does `load`, which decodes nothing.
+    let codings = if s.download && !s.offline { "identity" } else if command == .Send && !s.stream { "gzip, deflate, br" } else { "gzip, deflate" }
+    usual.push(rush.core.Header { name: "Accept-Encoding", value: codings })
     usual.push(rush.core.Header { name: "Accept", value: accept })
     // HTTP/2 has no Connection header, and HTTP/1.1 stays open without one.
     if !s.http2 {
