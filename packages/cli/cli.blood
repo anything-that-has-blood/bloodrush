@@ -195,7 +195,8 @@ priv fn credentials(auth_type: AuthType, user: str, password: str) -> rush.core.
     }
 }
 
-/// `--proxy http:http://host:3128`, with `http`, `https` or `all` in front; a plain URL is for all.
+/// `--proxy http:URL`, with `http`, `https` or `all` in front for the requests it is for; a plain URL is for all.
+/// The address goes to the client as written, with its credentials: `http://`, `socks5://` or `socks5h://`.
 priv fn pick_proxy(proxies: [str], scheme: rush.core.Scheme) -> Option<str> fails { Usage } {
     let wanted = match scheme { .Http => "http", .Https => "https" }
     let exact: Option<str> = .None
@@ -210,15 +211,32 @@ priv fn pick_proxy(proxies: [str], scheme: rush.core.Scheme) -> Option<str> fail
         } else {
             name = "all"
         }
-        let parsed = parse_address(address, "http", false) catch {
-            Usage.InvalidUrl { reason, .. } => { fail invalid("--proxy", p, "an http proxy such as http://localhost:3128 ($reason)") }
-            _ => ?
-        }
-        if parsed.url.scheme != .Http { fail invalid("--proxy", p, "a proxy that is reached over http") }
-        let whole = if address.contains("://") { address } else { "http://$address" }
-        if name == wanted { exact = .Some(whole) } else if name == "all" { general = .Some(whole) }
+        if !address.contains("://") { address = "http://$address" }
+        check_proxy(p, address)?
+        if name == wanted { exact = .Some(address) } else if name == "all" { general = .Some(address) }
     }
     if exact.is_some() { exact } else { general }
+}
+
+/// Refuses now what the client could not use later. `given` is the value as typed.
+priv fn check_proxy(given: str, address: str) fails { Usage } {
+    let end = address.find("://") ?? 0
+    let socks = match std.text.ascii_lower_str(address[0..end].clone()) {
+        "http" => false,
+        "socks5" | "socks5h" => true,
+        _ => { fail invalid("--proxy", given, "an address with http://, socks5:// or socks5h://") }
+    }
+    // The part behind the scheme has the same rules for all of them.
+    let Address { user, .. } = parse_address("http${address[end..]}", "http", false) catch {
+        Usage.InvalidUrl { reason, .. } => { fail invalid("--proxy", given, "a proxy such as http://localhost:3128 or socks5://localhost:1080 ($reason)") }
+        _ => ?
+    }
+    if (try std.url.parse(address)).is_err() {
+        fail invalid("--proxy", given, "a valid URL; special characters in the user or password must be percent-encoded")
+    }
+    if user is .Some(pair) {
+        if socks && (pair.0.len() > 255 || pair.1.len() > 255) { fail invalid("--proxy", given, "a user and password of at most 255 bytes each") }
+    }
 }
 
 /// What to print. A file or a pipe gets the plain body, a terminal the formatted head and body.
