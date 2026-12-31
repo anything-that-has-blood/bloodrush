@@ -12,7 +12,8 @@ Usage:
                                        list them
   bloodrush test [NAME...]             check the saved requests
   bloodrush vault set|get|remove|list  keep secrets for them
-  load, run, test and vault have a --help of their own.
+  bloodrush curl ...                   turn a command of curl into one of Bloodrush
+  load, run, test, vault and curl have a --help of their own.
 
 METHOD is GET, or POST when there is data. Any other works too, such as PURGE;
 one with a hyphen must be in upper case, such as M-SEARCH.
@@ -73,6 +74,8 @@ Network:
       --max-redirects N       default 30
       --check-status          exit with 3, 4 or 5 for a 3xx, 4xx or 5xx status
       --offline               print the request without sending it
+      --curl                  print a curl command that sends the same request,
+                              with its credentials, and send nothing
       --timeout TIME          seconds, or a time such as 500ms; default no limit
       --connect-timeout TIME  default 5s
       --verify VALUE          yes, or the path of a CA file; https cannot skip the check
@@ -212,5 +215,22 @@ folder of that file; with --env it is used only in that environment.
 Examples:
   bloodrush vault set password
   pass show staging | bloodrush vault set password --env staging
+"#
+}
+
+/// The text of `bloodrush curl --help`.
+pub fn help_curl() -> str {
+    r#"bloodrush curl: turn a command of curl into one of Bloodrush
+
+Usage:
+  bloodrush curl [OPTIONS OF CURL] URL
+
+Prints the command and sends nothing. Write bloodrush in front of a command that
+a browser made with "Copy as cURL". An option that cannot be converted is an
+error. The other way round, --curl prints a request as a command of curl.
+
+Examples:
+  bloodrush curl -X PUT -H 'X-Token: abc' --json '{"name":"Ada"}' example.org
+  bloodrush curl -u ada:secret -d city=Rome https://example.org/users
 "#
 }
