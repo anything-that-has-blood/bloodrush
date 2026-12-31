@@ -1,0 +1,407 @@
+namespace rush.project
+
+priv const SEP: str = "\u{1f}"
+priv const TIME_HELP: str = "a time such as \"500ms\" or \"2m\""
+
+/// Where the file is, and the line of every key and table by its path, for the messages.
+priv struct Source { path: str, lines: Vec<(str, u64)> }
+
+/// Checks and reads the whole file, so that a mistake shows at once and not when the request is needed.
+priv fn read(bytes: [u8], dir: str, path: str) -> Project fails { ProjectError } {
+    let root = toml.parse_bytes(bytes) catch { e => fail .Format { path: path.clone(), line: e.line, detail: e.msg.clone() } }
+    let cst = toml.parse_cst_bytes_with(bytes, .V1_1) catch { e => fail .Format { path: path.clone(), line: e.line, detail: e.msg.clone() } }
+    let s = Source { path: path.clone(), lines: key_lines(cst, bytes) }
+    let p = Project { dir: dir.clone(), path: path.clone(), vars: [], envs: [], auths: [], saved: [] }
+    for e in only(s, root, "", ["vars", "env", "auth", "request", "load"])? {
+        if e.key == "vars" { p.vars = read_vars(s, e.value, "vars")? }
+        if e.key == "env" {
+            for env in named(s, e.value, "env")? { p.envs.push(Environment { name: env.key.clone(), vars: read_vars(s, env.value, under("env", env.key))? }) }
+        }
+        if e.key == "auth" {
+            for auth in named(s, e.value, "auth")? { p.auths.push(read_auth(s, auth.value, auth.key)?) }
+        }
+    }
+    if root.get("request") is .Some(requests) {
+        for r in named(s, requests, "request")? { p.saved.push(read_request(s, p.auths, r.value, r.key)?) }
+    }
+    if root.get("load") is .Some(loads) {
+        for l in named(s, loads, "load")? {
+            let load = read_load(s, p, l.value, l.key)?
+            p.saved.push(move load)
+        }
+    }
+    p.saved.sort_by_key { x => x.line }
+    p
+}
+
+priv fn read_vars(s: Source, value: toml.Value, at: str) -> Vec<Var> fails { ProjectError } {
+    let vars: Vec<Var> = []
+    for e in table(s, value, at)? {
+        let here = under(at, e.key)
+        if !is_name(e.key) || e.key.starts_with("secret.") { fail bad(s, here, "\"${e.key}\" can't be the name of a variable") }
+        let text = match e.value {
+            .Str { v } => v.clone(),
+            .Int { v } => "$v",
+            .Bool { v } => "$v",
+            _ => { fail bad(s, here, "${show(at, e.key)} must be a string, a whole number, true or false") }
+        }
+        let parts = pieces(text) catch { e => fail bad(s, here, e.detail) }
+        for piece in parts {
+            if piece is .Name(n) && !n.starts_with("secret.") && !n.starts_with("$") {
+                fail bad(s, here, "a variable can't use another one, {{$n}}; only {{secret.NAME}} and {{$$NAME}}")
+            }
+        }
+        vars.push(Var { name: e.key.clone(), value: parts })
+    }
+    vars
+}
+
+priv fn read_auth(s: Source, v: toml.Value, name: str) -> Auth fails { ProjectError } {
+    let at = under("auth", name)
+    let entries = only(s, v, at, ["command", "expires", "type", "token", "user", "password"])?
+    let command = opt_text(s, entries, at, "command")?
+    let expires = opt_time(s, entries, at, "expires")?
+    let token = opt_text(s, entries, at, "token")?
+    let user = opt_text(s, entries, at, "user")?
+    let password = opt_text(s, entries, at, "password")?
+    let by_user = user.is_some() || password.is_some()
+    let ways = [command.is_some(), token.is_some(), by_user]
+    if [w for w in ways if w].len() != 1 { fail bad(s, at, "${title(at)} needs one of: command; token; user and password") }
+    let kind = opt_text(s, entries, at, "type")? ?? (if by_user { "basic" } else { "bearer" })
+    if kind != "bearer" && kind != "basic" && kind != "digest" { fail bad(s, under(at, "type"), "type must be \"bearer\", \"basic\" or \"digest\"") }
+    if by_user == (kind == "bearer") {
+        fail bad(s, under(at, "type"), if by_user { "type \"bearer\" needs command or token" } else { "type \"$kind\" needs user and password" })
+    }
+    if expires.is_some() && command.is_none() { fail bad(s, under(at, "expires"), "expires works only with command") }
+    if command is .Some(c) {
+        if c.trim().is_empty() { fail bad(s, under(at, "command"), "command is empty") }
+        return Auth { name: name.clone(), way: .Command(TokenCommand { name: name.clone(), command: c.clone(), lifetime: expires }) }
+    }
+    let secret: Vec<Piece> = [.Text("--auth=")]
+    if token is .Some(t) {
+        secret.append_move(parse_pieces(s, t, under(at, "token"))?)
+    } else {
+        let u = parse_pieces(s, user ?? { fail bad(s, at, "${title(at)} needs user") }, under(at, "user"))?
+        for piece in u {
+            if piece is .Text(t) && t.contains(":") { fail bad(s, under(at, "user"), "a user can't contain \":\"") }
+        }
+        secret.append_move(move u)
+        secret.push(.Text(":"))
+        secret.append_move(parse_pieces(s, password ?? { fail bad(s, at, "${title(at)} needs password") }, under(at, "password"))?)
+    }
+    let options: Vec<Vec<Piece>> = [[.Text("--auth-type=$kind")]]
+    options.push(move secret)
+    Auth { name: name.clone(), way: .Options(options) }
+}
+
+priv fn read_request(s: Source, auths: [Auth], v: toml.Value, name: str) -> Saved fails { ProjectError } {
+    let at = under("request", name)
+    let entries = only(s, v, at, ["send", "auth", "expect"])?
+    let given = find(entries, "send") ?? { fail bad(s, at, "${title(at)} needs send") }
+    let (send, shown) = read_send(s, given, at)?
+    Saved {
+        name: name.clone(), kind: .Request, line: line_of(s, at), send, shown, options: [],
+        auth: read_auth_name(s, auths, entries, at)?,
+        expect: if find(entries, "expect") is .Some(e) { .Some(read_expect(s, e, under(at, "expect"))?) } else { .None },
+    }
+}
+
+/// `p` has the requests already: a load test may take over what one of them sends.
+priv fn read_load(s: Source, p: Project, v: toml.Value, name: str) -> Saved fails { ProjectError } {
+    let at = under("load", name)
+    let entries = only(s, v, at, ["request", "send", "auth", "options", "expect"])?
+    for r in p.saved { if r.name == name { fail bad(s, at, "\"$name\" is already the name of a request") } }
+    let request = opt_text(s, entries, at, "request")?
+    let auth = read_auth_name(s, p.auths, entries, at)?
+    let (send, shown) = match (find(entries, "send"), request) {
+        (.Some(own), .None) => read_send(s, own, at)?,
+        (.None, .Some(wanted)) => {
+            let i = p.saved.find_index { r => r.kind == .Request && r.name == wanted } ?? {
+                let names = [r.name.clone() for r in p.saved if r.kind == .Request]
+                fail bad(s, under(at, "request"), "there is no [request.$wanted]${did_you_mean(wanted, names)}")
+            }
+            if auth.is_none() { auth = p.saved[i].auth.clone() }
+            (p.saved[i].send.clone(), p.saved[i].shown.clone())
+        }
+        _ => { fail bad(s, at, "${title(at)} needs either request or send") }
+    }
+    let options: Vec<Vec<Piece>> = []
+    if find(entries, "options") is .Some(o) {
+        let (words, text) = read_line(s, o, under(at, "options"))?
+        options = move words
+        shown = "$text $shown"
+    }
+    Saved {
+        name: name.clone(), kind: .Load, line: line_of(s, at), send, shown, options, auth,
+        expect: if find(entries, "expect") is .Some(e) { .Some(read_load_expect(s, e, under(at, "expect"))?) } else { .None },
+    }
+}
+
+priv fn read_auth_name(s: Source, auths: [Auth], entries: [toml.Entry], at: str) -> Option<str> fails { ProjectError } {
+    let .Some(name) = opt_text(s, entries, at, "auth")? else { return .None }
+    let names = [a.name.clone() for a in auths]
+    if !contains(names, name) { fail bad(s, under(at, "auth"), "there is no [auth.$name]${did_you_mean(name, names)}") }
+    .Some(name)
+}
+
+priv fn read_send(s: Source, v: toml.Value, at: str) -> (Vec<Vec<Piece>>, str) fails { ProjectError } {
+    let here = under(at, "send")
+    let (words, shown) = read_line(s, v, here)?
+    if words.is_empty() { fail bad(s, here, "send is empty") }
+    if words[0] == [Piece.Text("load")] { fail bad(s, here, "send is a single request; write a load test as [load.NAME]") }
+    (words, shown)
+}
+
+/// The words of a command line, from one string or a list of words, and how to show them in one line.
+priv fn read_line(s: Source, value: toml.Value, at: str) -> (Vec<Vec<Piece>>, str) fails { ProjectError } {
+    match value {
+        .Str { v } => {
+            let words = split(v) catch { e => fail bad(s, at, e.detail) }
+            (words, v.trim().replace("\n", " "))
+        }
+        .Array { items } => {
+            let words: Vec<Vec<Piece>> = []
+            let shown = ""
+            for item in items {
+                let .Str { v } = item else { fail bad(s, at, "${last(at)} must be a string or a list of strings") }
+                words.push(parse_pieces(s, v, at)?)
+                if !shown.is_empty() { shown.push(" ") }
+                shown.push(quoted(v))
+            }
+            (words, shown)
+        }
+        _ => { fail bad(s, at, "${last(at)} must be a string or a list of strings") }
+    }
+}
+
+/// `word` as it would be typed.
+priv fn quoted(word: str) -> str {
+    let b: [u8] = word
+    let plain = b.len > 0
+    for c in b { if std.bytes.is_space(c) || c == '"' || c == '\'' || c == '\\' { plain = false } }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+priv fn read_expect(s: Source, value: toml.Value, at: str) -> Expect fails { ProjectError } {
+    let out = Expect {}
+    for e in only(s, value, at, ["status", "time", "headers", "body"])? {
+        let here = under(at, e.key)
+        match e.key {
+            "status" => {
+                let .Int { v } = e.value else { fail bad(s, here, "status must be a number such as 200") }
+                if v < 100 || v > 999 { fail bad(s, here, "status must be a number such as 200") }
+                out.status = .Some(v.to_u16())
+            }
+            "time" => out.time = .Some(time(s, e.value, here)?),
+            "headers" => for h in table(s, e.value, here)? {
+                let .Str { v } = h.value else { fail bad(s, under(here, h.key), "the header \"${h.key}\" must be a string") }
+                out.headers.push((h.key.clone(), v.clone()))
+            },
+            _ => read_body(s, table(s, e.value, here)?, here, "", mut out.body)?,
+        }
+    }
+    out
+}
+
+/// `body.user.name = ..` without quotes makes tables in TOML, but means the path `user.name`.
+priv fn read_body(s: Source, entries: [toml.Entry], at: str, path: str, mut out: Vec<(str, str)>) fails { ProjectError } {
+    for e in entries {
+        let here = under(at, e.key)
+        let full = if path.is_empty() { e.key.clone() } else { "$path.${e.key}" }
+        if e.value is .Table { entries: inner } && !inner.is_empty() {
+            read_body(s, inner, here, full, mut out)?
+            continue
+        }
+        if !in_json(e.value) { fail bad(s, here, "the value of \"$full\" does not exist in JSON") }
+        out.push((full, toml.encode_json(e.value, false)))
+    }
+}
+
+/// JSON has no nan and inf.
+priv fn in_json(value: toml.Value) -> bool {
+    match value {
+        .Float { v } => v - v == 0.0,
+        .Array { items } => {
+            for item in items { if !in_json(item) { return false } }
+            true
+        }
+        .Table { entries } => {
+            for e in entries { if !in_json(e.value) { return false } }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn read_load_expect(s: Source, v: toml.Value, at: str) -> Expect fails { ProjectError } {
+    let out = Expect {}
+    for e in table(s, v, at)? {
+        let here = under(at, e.key)
+        if e.key == "success" {
+            let n = number(e.value) ?? -1.0
+            if !(n >= 0.0 && n <= 100.0) { fail bad(s, here, "success must be a percentage from 0 to 100") }
+            out.success = .Some(n)
+        } else if e.key == "rate" {
+            let n = number(e.value) ?? -1.0
+            if !(n >= 0.0) { fail bad(s, here, "rate must be a number of requests per second") }
+            out.rate = .Some(n)
+        } else if percentile(e.key) is .Some(p) {
+            if e.value is .Table { .. } { fail bad(s, here, "a percentile with a dot needs quotes: \"p99.9\" = \"50ms\"") }
+            out.latency.push((p, time(s, e.value, here)?))
+        } else {
+            fail unknown(s, at, e.key, ["success", "rate", "p50", "p90", "p95", "p99"])
+        }
+    }
+    out
+}
+
+/// `p99.9` in millionths.
+priv fn percentile(key: str) -> Option<u64> {
+    let b: [u8] = key
+    if b.len < 2 || b[0] != 'p' { return .None }
+    for c in b[1..] { if !std.text.is_ascii_digit(c) && c != '.' { return .None } }
+    let n = std.num.parse_f64(key[1..].clone()) ?? { return .None }
+    if n > 0.0 && n <= 100.0 { .Some((n * 10_000.0 + 0.5).to_u64()) } else { .None }
+}
+
+priv fn number(value: toml.Value) -> Option<f64> {
+    match value { .Int { v } => .Some(v.to_f64()), .Float { v } => .Some(v), _ => .None }
+}
+
+/// Nanoseconds from parts with a unit such as `1m30s`; at most 10^18, some thirty years.
+priv fn parse_time(text: str) -> Option<u64> {
+    let total = 0.0f64
+    let at = 0u64
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at) { b => std.text.is_ascii_digit(b) || b == '.' }
+        let n = std.num.parse_f64(text[at..end].clone()) ?? { return .None }
+        let unit_end = std.text.skip_bytes(text, end) { b => std.text.is_ascii_alpha(b) }
+        let scale: f64 = match text[end..unit_end].clone() {
+            "us" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 60e9,
+            "h" => 3600e9,
+            "d" => 86400e9,
+            _ => { return .None }
+        }
+        total = total + n * scale
+        at = unit_end
+    }
+    if total >= 1.0 && total <= 1e18 { .Some(total.to_u64()) } else { .None }
+}
+
+priv fn time(s: Source, value: toml.Value, at: str) -> u64 fails { ProjectError } {
+    let .Str { v } = value else { fail bad(s, at, "${last(at)} must be $TIME_HELP") }
+    parse_time(v) ?? { fail bad(s, at, "${last(at)} must be $TIME_HELP") }
+}
+
+priv fn opt_time(s: Source, entries: [toml.Entry], at: str, key: str) -> Option<u64> fails { ProjectError } {
+    if find(entries, key) is .Some(v) { .Some(time(s, v, under(at, key))?) } else { .None }
+}
+
+priv fn opt_text(s: Source, entries: [toml.Entry], at: str, key: str) -> Option<str> fails { ProjectError } {
+    let .Some(v) = find(entries, key) else { return .None }
+    let .Str { v: text } = v else { fail bad(s, under(at, key), "$key must be a string") }
+    .Some(text.clone())
+}
+
+priv fn parse_pieces(s: Source, text: str, at: str) -> Vec<Piece> fails { ProjectError } {
+    pieces(text) catch { e => fail bad(s, at, e.detail) }
+}
+
+priv fn find(entries: [toml.Entry], key: str) -> Option<toml.Value> {
+    for e in entries { if e.key == key { return .Some(e.value.clone()) } }
+    .None
+}
+
+priv fn table(s: Source, v: toml.Value, at: str) -> Vec<toml.Entry> fails { ProjectError } {
+    let .Table { entries } = v else { fail bad(s, at, "${last(at)} must be a table, ${title(at)}") }
+    entries.clone()
+}
+
+/// The entries of a table that may have no other keys than `keys`.
+priv fn only(s: Source, v: toml.Value, at: str, keys: [str]) -> Vec<toml.Entry> fails { ProjectError } {
+    let entries = table(s, v, at)?
+    for e in entries { if !contains(keys, e.key) { fail unknown(s, at, e.key, keys) } }
+    entries
+}
+
+/// The entries of a table whose keys are names that the user chose.
+priv fn named(s: Source, v: toml.Value, at: str) -> Vec<toml.Entry> fails { ProjectError } {
+    let entries = table(s, v, at)?
+    for e in entries {
+        if !is_name(e.key) { fail bad(s, under(at, e.key), "invalid name \"${e.key}\": use letters, digits, \"-\", \"_\" and \".\"") }
+    }
+    entries
+}
+
+priv fn contains(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn unknown(s: Source, at: str, key: str, keys: [str]) -> ProjectError {
+    let place = if at.is_empty() { "" } else { " in ${title(at)}" }
+    bad(s, under(at, key), "unknown key \"$key\"$place${did_you_mean(key, keys)}")
+}
+
+priv fn did_you_mean(name: str, names: [str]) -> str {
+    if closest(name, names) is .Some(near) { "; did you mean \"$near\"?" } else { "" }
+}
+
+priv fn bad(s: Source, at: str, detail: str) -> ProjectError {
+    .Format { path: s.path.clone(), line: line_of(s, at), detail: detail.clone() }
+}
+
+/// Paths of keys are joined with a character that no key has in practice, since a key may have dots.
+priv fn under(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at$SEP$key" } }
+
+priv fn last(at: str) -> str { at[(at.rfind(SEP) ?? { return at.clone() }) + 1..].clone() }
+
+priv fn title(at: str) -> str { "[${at.replace(SEP, ".")}]" }
+
+priv fn show(at: str, key: str) -> str { "\"$key\" in ${title(at)}" }
+
+/// The line of a key, or 0.
+priv fn line_of(s: Source, at: str) -> u64 {
+    for l in s.lines { if l.0 == at { return l.1 } }
+    0
+}
+
+/// The line on which every key and table first appears.
+priv fn key_lines(doc: toml.CstDoc, bytes: [u8]) -> Vec<(str, u64)> {
+    let lines: Vec<(str, u64)> = []
+    for section in doc.sections {
+        let at = add_line(mut lines, "", section.header_keys, bytes)
+        for item in section.items {
+            if item is .Entry { entry } {
+                let here = add_line(mut lines, at, entry.keys, bytes)
+                add_inline(mut lines, here, entry.value, bytes)
+            }
+        }
+    }
+    lines
+}
+
+priv fn add_inline(mut lines: Vec<(str, u64)>, at: str, value: toml.CstValue, bytes: [u8]) {
+    let .InlineTable { table } = value else { return }
+    for e in table.entries {
+        let here = add_line(mut lines, at, e.keys, bytes)
+        add_inline(mut lines, here, e.value, bytes)
+    }
+}
+
+/// Adds `keys` below `at`, with the tables that a dotted key implies, and gives the path of the last.
+priv fn add_line(mut lines: Vec<(str, u64)>, at: str, keys: [toml.KeySegment], bytes: [u8]) -> str {
+    let path = at.clone()
+    for k in keys {
+        path = under(path, k.name)
+        if lines.find_index({ l => l.0 == path }) is .None {
+            let line = 1u64
+            for c in bytes[0..k.span.start] { if c == '\n' { line += 1 } }
+            lines.push((path.clone(), line))
+        }
+    }
+    path
+}

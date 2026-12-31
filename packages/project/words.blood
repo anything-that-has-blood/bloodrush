@@ -1,0 +1,135 @@
+namespace rush.project
+
+/// A part of a word: text as it is, or the name between `{{` and `}}`. Values are put in after the split, so they never become two words.
+@derive(Eq, Show)
+priv enum Piece { Text(str), Name(str) }
+
+/// Why a text can't be read, as a sentence.
+@derive(Eq, Show)
+priv struct BadText { detail: str }
+
+/// Splits like a shell that expands nothing: spaces, '...', "..." and backslash.
+priv fn split(text: str) -> Vec<Vec<Piece>> fails { BadText } {
+    let b: [u8] = text
+    let words: Vec<Vec<Piece>> = []
+    let word: Vec<Piece> = []
+    let plain = std.bytes.Bytes.new()
+    // Whether a word has begun: '' is a word too, an empty one.
+    let begun = false
+    let quote = 0u8
+    let at = 0u64
+    while at < b.len {
+        if placeholder(text, mut at, mut plain, mut word)? { begun = true; continue }
+        let c = b[at]
+        if quote == 0 && std.bytes.is_space(c) {
+            if begun {
+                end_text(mut plain, mut word)
+                words.push(std.mem.take(mut word))
+                begun = false
+            }
+            at += 1
+            continue
+        }
+        if c == '\\' && quote != '\'' {
+            if at + 1 == b.len { fail BadText { detail: "a backslash at the end has nothing to escape" } }
+            let next = b[at + 1]
+            // Before the end of a line it joins the two lines.
+            if next == '\n' { at += 2; continue }
+            if quote == 0 || next == '"' || next == '\\' || next == '$' || next == '`' {
+                plain.push_byte(next)
+                begun = true
+                at += 2
+                continue
+            }
+        }
+        begun = true
+        at += 1
+        if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+        } else if quote != 0 && c == quote {
+            quote = 0
+        } else {
+            plain.push_byte(c)
+        }
+    }
+    if quote != 0 { fail BadText { detail: if quote == '"' { "a \" is not closed" } else { "a ' is not closed" } } }
+    if begun {
+        end_text(mut plain, mut word)
+        words.push(move word)
+    }
+    words
+}
+
+/// One text with placeholders that is not split.
+priv fn pieces(text: str) -> Vec<Piece> fails { BadText } {
+    let b: [u8] = text
+    let word: Vec<Piece> = []
+    let plain = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < b.len {
+        if placeholder(text, mut at, mut plain, mut word)? { continue }
+        plain.push_byte(b[at])
+        at += 1
+    }
+    end_text(mut plain, mut word)
+    word
+}
+
+/// Reads `{{name}}`, or `\{{` for the braces themselves, if one of them is at `at`.
+priv fn placeholder(text: str, mut at: u64, mut plain: std.bytes.Bytes, mut word: Vec<Piece>) -> bool fails { BadText } {
+    if text.matches_at(at, "\\{{") {
+        plain.push_str("{{")
+        at += 3
+        return true
+    }
+    if !text.matches_at(at, "{{") { return false }
+    let end = text.find_from("}}", at + 2) ?? { fail BadText { detail: "{{ has no }}; write \\{{ for the braces themselves" } }
+    let name = text[at + 2..end].trim()
+    let bare = if name.starts_with("$") { name[1..].clone() } else { name.clone() }
+    if !is_name(bare) || bare == "secret." { fail BadText { detail: "{{$name}} is not a placeholder; write \\{{ for the braces themselves" } }
+    end_text(mut plain, mut word)
+    word.push(.Name(name))
+    at = end + 2
+    true
+}
+
+priv fn end_text(mut plain: std.bytes.Bytes, mut word: Vec<Piece>) {
+    if plain.len() == 0 { return }
+    // Whole characters of a `str` were copied, so this never replaces anything.
+    word.push(.Text(std.text.from_utf8_lossy(plain)))
+    plain.clear()
+}
+
+/// Letters, digits, `-`, `_` and `.`, and not like an option.
+priv fn is_name(name: str) -> bool {
+    let b: [u8] = name
+    for c in b {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    b.len > 0 && b[0] != '-'
+}
+
+/// The name in `names` that `name` probably stands for.
+priv fn closest(name: str, names: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let distance = 3u64
+    for n in names {
+        // An unfinished name is as good as a small typing error.
+        let d = if name.len() > 2 && n.starts_with(name) { 1 } else { std.text.damerau_levenshtein(name, n, 2) ?? 3 }
+        if d < distance && d * 2 <= name.len() {
+            distance = d
+            best = .Some(n.clone())
+        }
+    }
+    best
+}
+
+/// `text` with every character that could drive a terminal replaced by `?`.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 10 || u == 9 || std.text.is_term_hazard(u) { out.push("?") } else { std.text.push_scalar(mut out, u) }
+    }
+    out
+}

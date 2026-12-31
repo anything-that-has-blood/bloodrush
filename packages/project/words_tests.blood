@@ -1,0 +1,68 @@
+namespace rush.project
+
+/// The words with placeholders written as <name>, joined by |.
+priv fn shown(words: [Vec<Piece>]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push("|") }
+        for piece in words[i] {
+            match piece { .Text(t) => out.push(t), .Name(n) => out.push("<$n>") }
+        }
+    }
+    out
+}
+
+/// Why a line can't be split, or nothing.
+priv fn why(text: str) -> str {
+    let _ = split(text) catch { e => return e.detail.clone() }
+    ""
+}
+
+test "a line is split like in a shell" {
+    let cases: Vec<(str, str)> = [
+        ("", ""),
+        ("  POST   /users\t name=Ada\n", "POST|/users|name=Ada"),
+        ("name='Ada Lovelace' x=\"a b\"c", "name=Ada Lovelace|x=a bc"),
+        ("a '' \"\" b", "a|||b"),
+        ("Ada\\ Lovelace \\'x\\' \\\\", "Ada Lovelace|'x'|\\"),
+        ("\"say \\\"hi\\\" \\\\ \\n\"", "say \"hi\" \\ \\n"),
+        ("'a\\b \"c\"'", "a\\b \"c\""),
+        ("POST \\\n  /users", "POST|/users"),
+        ("$$HOME *.txt ~ # x", "$$HOME|*.txt|~|#|x"),
+        ("name=Zoë\\é", "name=Zoëé"),
+    ]
+    for c in cases { assert shown(split(c.0)?) == c.1 }
+}
+
+test "placeholders stay inside their word" {
+    let cases: Vec<(str, str)> = [
+        ("GET {{host}}/users/{{ id }}?a=1", "GET|<host>/users/<id>?a=1"),
+        ("'{{a}} b' \"{{secret.api-token}}\" {{$$HOME}}", "<a> b|<secret.api-token>|<$$HOME>"),
+        ("--raw '{\"a\":{\"b\":{{n}}}}'", "--raw|{\"a\":{\"b\":<n>}}"),
+        ("\\{{host}} '\\{{x}}' \\\\{{y}}", "{{host}}|{{x}}|\\<y>"),
+    ]
+    for c in cases { assert shown(split(c.0)?) == c.1 }
+    assert pieces("a 'b' {{c}} \\{{d}} \\n")? == [Piece.Text("a 'b' "), .Name("c"), .Text(" {{d}} \\n")]
+}
+
+test "a damaged line says what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("name='Ada", "a ' is not closed"),
+        ("name=\"Ada'", "a \" is not closed"),
+        ("a \\", "a backslash at the end has nothing to escape"),
+        ("{{host", "{{ has no }}; write \\{{ for the braces themselves"),
+        ("{{a b}}", "{{a b}} is not a placeholder; write \\{{ for the braces themselves"),
+        ("{{}}", "{{}} is not a placeholder; write \\{{ for the braces themselves"),
+        ("{{secret.}}", "{{secret.}} is not a placeholder; write \\{{ for the braces themselves"),
+    ]
+    for c in cases { assert why(c.0) == c.1 }
+}
+
+test "a near name is suggested, a far one not" {
+    let names: Vec<str> = ["create-user", "login", "me"]
+    assert closest("create-usr", names) == Option.Some("create-user")
+    assert closest("create", names) == Option.Some("create-user")
+    assert closest("lgoin", names) == Option.Some("login")
+    assert closest("x", names) is .None
+    assert closest("delete", names) is .None
+}

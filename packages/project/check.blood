@@ -1,0 +1,124 @@
+namespace rush.project
+
+/// What differs from the expectation, one sentence each; empty if nothing does. `body` is decoded, `total` nanoseconds.
+pub fn check(expect: Expect, head: rush.core.Head, body: [u8], total: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if expect.status is .Some(status) && head.status != status { out.push("status is ${head.status}, expected $status") }
+    if expect.time is .Some(limit) && total > limit { out.push("took ${duration(total)}, expected at most ${duration(limit)}") }
+    for h in expect.headers {
+        if check_header(head.headers, h.0, h.1) is .Some(reason) { out.push(reason) }
+    }
+    for b in expect.body {
+        let values = rush.render.select(body, b.0, false) catch {
+            rush.render.SelectError.NotJson => {
+                out.push("the body is not JSON")
+                return out
+            }
+            rush.render.SelectError.Missing { .. } => {
+                out.push("body ${printable(b.0)} is missing, expected ${short(b.1)}")
+                continue
+            }
+            e => {
+                out.push(printable(rush.render.select_message(e)))
+                continue
+            }
+        }
+        if check_value(b.0, values, b.1) is .Some(reason) { out.push(reason) }
+    }
+    out
+}
+
+/// Of a header that comes more than once, one must match.
+priv fn check_header(headers: [rush.core.Header], name: str, expected: str) -> Option<str> {
+    let first: Option<str> = .None
+    for h in headers {
+        if !h.name.eq_ignore_ascii_case(name) { continue }
+        if h.value.contains(expected) { return .None }
+        if first.is_none() { first = .Some(h.value.clone()) }
+    }
+    let wanted = "expected it to contain \"${short(expected)}\""
+    .Some(if first is .Some(v) { "header $name is \"${short(v)}\", $wanted" } else { "header $name is missing, $wanted" })
+}
+
+/// `values` are what the path leads to. With `[]` in it they are compared as one list.
+priv fn check_value(path: str, values: [str], expected: str) -> Option<str> {
+    let actual = if values.len() == 1 && !path.contains("[]") { values[0].clone() } else {
+        let list = "["
+        for i in 0..values.len() {
+            if i > 0 { list.push(",") }
+            list.push(values[i])
+        }
+        list.push("]")
+        list
+    }
+    if same_json(actual, expected) { return .None }
+    .Some("body ${printable(path)} is ${short(actual)}, expected ${short(expected)}")
+}
+
+priv fn same_json(a: str, b: str) -> bool {
+    let x = std.json.Value.parse(a) catch { _ => return false }
+    let y = std.json.Value.parse(b) catch { _ => return false }
+    same(x, y)
+}
+
+/// Equal without regard to the order of keys, the spelling of numbers (1 and 1.0) and escapes.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { .. }, .Number { .. }) => {
+            if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { x == y } else { a.as_f64() == b.as_f64() }
+        }
+        (.List { items: x }, .List { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { keys: x, values }, .Object { keys: y, .. }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                let other = b.get(x[i]) ?? { return false }
+                if !same(values[i], other) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `success` is a percentage, `rate` requests per second.
+/// `latency` gives the measured value of each percentile that `expect.latency` names, in the same order.
+pub fn check_load(expect: Expect, success: f64, rate: f64, latency: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    if expect.success is .Some(least) && success < least {
+        // Rounded down, so that 99.999 % is not called 100 %.
+        let shown = (success * 100.0).to_u64().to_f64() / 100.0
+        out.push("${decimal(shown, 2)}% of the requests succeeded, expected at least ${decimal(least, 2)}%")
+    }
+    if expect.rate is .Some(least) && rate < least {
+        out.push("${decimal(rate, 2)} requests per second, expected at least ${decimal(least, 2)}")
+    }
+    for i in 0..std.num.min(expect.latency.len(), latency.len()) {
+        let (p, limit) = expect.latency[i]
+        if latency[i] > limit { out.push("p${decimal(p.to_f64() / 10_000.0, 4)} is ${duration(latency[i])}, expected at most ${duration(limit)}") }
+    }
+    out
+}
+
+priv fn duration(ns: u64) -> str {
+    if ns >= 1_000_000_000 { "${decimal(ns.to_f64() / 1e9, 3)} s" } else { "${decimal(ns.to_f64() / 1e6, 3)} ms" }
+}
+
+priv fn decimal(x: f64, decimals: u8) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, x, decimals)
+    out
+}
+
+/// A value for one line of the terminal.
+priv fn short(text: str) -> str {
+    let end = std.num.min(text.len(), 200)
+    while !text.is_char_boundary(end) { end -= 1 }
+    if end < text.len() { "${printable(text[0..end].clone())}..." } else { printable(text) }
+}
