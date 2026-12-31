@@ -62,6 +62,23 @@ bloodrush run user
 
 A value always stays in one piece. If `name` is `Ada Lovelace`, `name={{name}}` is still one field. A value is always plain text, also if it begins with `@` or `=`. A placeholder without a value is an error, and nothing is sent.
 
+In a URL, a value is inserted as it is, so `?`, `&` and `#` in it keep their meaning there. Write a URL parameter with `==` instead, which encodes them:
+
+```toml
+[vars]
+host = "http://localhost:8080"
+team = "R&D #2"
+
+[request.search]
+send = "{{host}}/users team=={{team}}"
+```
+
+Bloodrush sends:
+
+```http
+GET /users?team=R%26D+%232 HTTP/1.1
+```
+
 Values in `[vars]` and `[env]` can contain `{{secret.password}}` and `{{$USER}}`, but no other variables.
 
 To send two braces as they are, write a backslash before them, in a TOML string with single quotes:

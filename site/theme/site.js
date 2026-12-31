@@ -44,10 +44,8 @@ document.addEventListener("DOMContentLoaded", () => {
     button.textContent = "Copy"
     button.addEventListener("click", async () => {
       const code = figure.querySelector("code")
-      const copy = code.cloneNode(true)
-      for (const label of copy.querySelectorAll(".label")) label.remove()
       let done = false
-      try { await navigator.clipboard.writeText(copy.textContent); done = true } catch {
+      try { await navigator.clipboard.writeText(code.textContent); done = true } catch {
         getSelection().selectAllChildren(code)
         done = document.execCommand("copy")
         if (done) getSelection().removeAllRanges()

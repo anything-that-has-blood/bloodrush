@@ -27,7 +27,7 @@ bloodrush --download --continue --output=backup.tar.gz \
   https://example.com/archive.tar.gz
 ```
 
-If the server sends the whole file instead of a part, the download starts again.
+If the server sends the whole file instead of a part, the download starts again. After any other response, such as an error, the download fails and the file stays as it is.
 
 > If the file on the server changed but kept its size, Bloodrush does not notice, and the result mixes both versions. Check important downloads against a checksum.
 

@@ -14,7 +14,7 @@ priv struct Group { name: str, pages: Vec<str> }
 priv fn groups() -> Vec<Group> {
     [
         Group { name: "Getting started", pages: ["installation", "quick-start"] }
-        Group { name: "Requests", pages: ["request-data", "methods", "json", "forms", "headers", "authentication", "output", "offline", "redirects", "downloads", "sessions", "https", "proxies", "configuration", "scripting"] }
+        Group { name: "Requests", pages: ["request-data", "methods", "json", "graphql", "forms", "headers", "authentication", "output", "offline", "redirects", "downloads", "sessions", "https", "proxies", "configuration", "scripting"] }
         Group { name: "Load testing", pages: ["first-load-test", "rate", "latency", "report", "report-formats", "load-limits"] }
         Group { name: "Projects", pages: ["saved-requests", "environments", "secrets", "tokens", "tests"] }
         Group { name: "Reference", pages: ["options", "load-options", "project-file", "from-httpie", "from-oha"] }

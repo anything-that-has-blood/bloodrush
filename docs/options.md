@@ -17,7 +17,7 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `name==value` | A URL parameter |
 | `name=value`, `name:=json` | A field with a string, or with any JSON value |
 | `name@path` | A file to upload, with `--form` or `--multipart` |
-| `@path` | A file as the whole body |
+| `@path` | A file as the whole body. `@-` is [standard input](scripting#standard-input). |
 
 [Headers, parameters and data](request-data) has examples of each.
 
@@ -87,8 +87,8 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | Option | Meaning |
 |---|---|
 | `--offline` | Prints the request without sending it |
-| `--ignore-stdin`, `-I` | Does not read the body from standard input |
-| `--help` | Prints the options |
+| `--ignore-stdin`, `-I` | Does not read [standard input](scripting#standard-input), which is otherwise the body if it is piped and nothing else gives one |
+| `--help` | Prints the options. `bloodrush help` does the same, and `bloodrush help load` prints those of `load`. |
 | `--version` | Prints the version |
 
 ## Projects

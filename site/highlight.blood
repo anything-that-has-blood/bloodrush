@@ -46,7 +46,7 @@ priv fn string_end(code: str, lang: str, at: u64) -> Option<u64> {
 }
 
 /// Marks comments, strings and the word `load` after `bloodrush` in `sh`, strings and numbers in `json`, and in `toml`
-/// comments, strings and tables. The labels in `sh` have a class of their own, see `label_at`.
+/// comments, strings and tables.
 pub fn highlight(code: str, lang: str) -> str {
     if !(lang is "sh" | "json" | "toml") { return escape(code) }
     let out = ""
@@ -57,10 +57,7 @@ pub fn highlight(code: str, lang: str) -> str {
         let class = ""
         let end = at + 1
         let line_start = at == 0 || code.byte(at - 1) == 10
-        if lang == "sh" && b == 32 && label_at(code, at) == .Some(at) {
-            class = "c label"
-            end = std.text.find_from(code, "\n", at) ?? code.len()
-        } else if lang == "toml" && b == 91 && line_start {
+        if lang == "toml" && b == 91 && line_start {
             class = "t"
             end = std.text.find_from(code, "\n", at) ?? code.len()
         } else if lang != "json" && b == 35 && line_start {

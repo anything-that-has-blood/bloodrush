@@ -105,7 +105,7 @@ Placeholders work in `send`, `options`, `[vars]`, `[env.NAME]` and the credentia
 
 | Key | Meaning |
 |---|---|
-| `status` | The status code |
+| `status` | The status code, or a list such as `[200, 204]` |
 | `time` | The longest time for the whole response, such as `"500ms"` |
 | `headers.NAME` | A text that the header contains |
 | `body."PATH"` | The value at a [path](output#print-one-value) of the JSON body. A table such as `[request.NAME.expect.body.address]` checks only the fields that it lists. |

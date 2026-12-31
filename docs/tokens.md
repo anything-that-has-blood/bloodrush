@@ -46,7 +46,7 @@ bloodrush run account --refresh
 
 `--offline` prints a request with its token, so it runs the command as well if there is none yet.
 
-In all other cases Bloodrush uses the token that it has. It is in the [vault](secrets), one for each environment.
+In all other cases Bloodrush uses the token that it has. It is in the [vault](secrets), one for each environment. If several `bloodrush` processes need a token at the same time, one of them runs the command and the others use its token.
 
 Set `expires` a little shorter than the server does, such as `50m` for a token that is valid for an hour. Without `expires`, a token is used until the server answers `401`.
 

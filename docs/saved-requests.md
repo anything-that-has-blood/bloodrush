@@ -74,6 +74,8 @@ bloodrush run create-user --offline
 bloodrush run create-user --select id
 ```
 
+`run` does not read standard input by itself. Add `@-` to [send it as the body](scripting#standard-input).
+
 ## Values with spaces
 
 `send` is split into words as in a shell, with quotes and backslashes:

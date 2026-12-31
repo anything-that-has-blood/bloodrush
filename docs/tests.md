@@ -37,8 +37,8 @@ bloodrush test user create-user
 
 | Key | The test passes if |
 |---|---|
-| `status` | the status code is this one |
-| `time` | the whole response arrived within this time |
+| `status` | the status code is this one, or one of a list such as `[200, 204]` |
+| `time` | the whole response arrived within this time, such as `"500ms"` |
 | `headers.NAME` | the header contains this text |
 | `body."PATH"` | the value at this path is equal |
 
@@ -69,6 +69,8 @@ ok    create-user  201  0.2 ms
 
 The exit status is 1 if a test failed, and 0 if all passed.
 
+A server that never answers does not block the run: `bloodrush test` gives up after 30 seconds. For another limit, add [`--timeout`](proxies#timeouts) to the request in `send`.
+
 ## Limits for a load test
 
 A load test can fail if the server is too slow:
@@ -93,14 +95,13 @@ p99 = "50ms"
 
 `success` differs from the success rate in the [report](report), which counts every response, also `500`. Quote a percentile that has a dot: `"p99.9" = "80ms"`.
 
-Load tests run only if you name them or add `--load`:
+Load tests run only if you name them. `bloodrush test --load` runs them all, together with the requests.
 
 ```sh
-bloodrush test --load        # all requests and load tests
-bloodrush test users-load    # only this one
+bloodrush test users-load
 ```
 
-The second command prints the achieved rate and the duration:
+The line has the achieved rate and the duration:
 
 ```text
 ok    users-load  130453 requests/s  38 ms

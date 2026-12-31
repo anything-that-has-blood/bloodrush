@@ -32,13 +32,10 @@ Bloodrush adds these headers itself:
 
 ## Change, remove and empty
 
-A header that you write replaces the default with the same name. A name with only a colon removes the default. A name with a semicolon sends the header without a value.
+Write a header yourself to replace the default with the same name. You can also remove a default, or send a header without a value:
 
 ```sh
-bloodrush :8080/users \
-  User-Agent:probe/1.0 \   # replaces the default
-  Accept-Encoding: \       # removes the default
-  'X-Trace;'               # sends an empty header
+bloodrush :8080/users User-Agent:probe/1.0 Accept-Encoding: 'X-Trace;'
 ```
 
 ```http
@@ -49,6 +46,12 @@ Accept: */*
 Connection: keep-alive
 X-Trace:
 ```
+
+| You write | Result |
+|---|---|
+| `User-Agent:probe/1.0` | Replaces the default |
+| `Accept-Encoding:` | Removes the default |
+| `X-Trace;` | Sends the header without a value. Quote it, because the shell ends a command at `;`. |
 
 Write a header twice to send it twice. `Content-Length` cannot be set, it is always the size of the body.
 
@@ -64,4 +67,4 @@ To keep the cookies that a server sets and send them again, use a [session](sess
 
 ## Compressed responses
 
-Bloodrush decodes responses with gzip, deflate, Brotli and Zstandard. You see the decoded body, whatever `Accept-Encoding` asked for.
+Bloodrush decodes responses with gzip, deflate, Brotli and Zstandard. You see the decoded body, whatever `Accept-Encoding` asked for. A body with any other `Content-Encoding` is printed as it arrived.

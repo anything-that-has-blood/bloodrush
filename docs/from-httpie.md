@@ -7,7 +7,7 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 
 ## The same
 
-- Request items: headers, URL parameters, fields and files, with nested JSON and escaping
+- Everything after the URL: headers, URL parameters, fields and files, with nested JSON and escaping
 - `localhost` shortcuts such as `:8080/users`
 - The default method, output and headers, except for `User-Agent`
 - `--print`, `--pretty`, `--verbose`, `--download`, `--session`, `--check-status` and `--offline`
@@ -26,6 +26,7 @@ bloodrush PUT :8080/users/7 X-Team:core name=Ada age:=36
 | `--timeout` in seconds | Seconds, or a unit such as `500ms` |
 | `--auth ada` asks for the password | `--auth ada` is an error; write `ada:PASSWORD` |
 | Empty standard input is a body, so the method is `POST` | Empty standard input is no body |
+| Standard input together with fields is an error | Standard input is [not read](scripting#standard-input) if there are fields |
 | `--multipart` leaves out fields with `:=` | Sends them as text |
 | TLS 1.2 and 1.3 | TLS 1.3 only |
 | Configuration in `~/.config/httpie` | Configuration in `~/.config/bloodrush` |

@@ -22,11 +22,15 @@ You can commit this file. Everybody who uses it stores their own password.
 ## Commands
 
 ```sh
-bloodrush vault set password      # asks for the value
-bloodrush vault get password      # prints it
-bloodrush vault list              # prints only names
-bloodrush vault remove password
+bloodrush vault get password
 ```
+
+| Command | Meaning |
+|---|---|
+| `bloodrush vault set NAME` | Asks for the value and stores it |
+| `bloodrush vault get NAME` | Prints the value |
+| `bloodrush vault list` | Prints the names, never the values |
+| `bloodrush vault remove NAME` | Deletes the secret |
 
 The value is never an argument, because the shell would keep it in its history. In a script, send it to standard input:
 

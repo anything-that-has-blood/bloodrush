@@ -49,10 +49,37 @@ bloodrush: warning: HTTP 404 Not Found
 
 ## Standard input
 
-If standard input is not a terminal, Bloodrush reads it as the body of the request. In a cron job or a container, input may never arrive, and Bloodrush waits for it. Add `--ignore-stdin` there:
+Piped input is the body of a request that has no other body:
 
 ```sh
-bloodrush --ignore-stdin POST :8080/jobs name=cleanup
+cat user.json | bloodrush POST :8080/users
+```
+
+| Command | Reads standard input |
+|---|---|
+| `bloodrush` | If it is not a terminal, and there is no field, no file and no `--raw`. Or with `@-`. |
+| `bloodrush load` | The same |
+| `bloodrush run` | Only with `@-` |
+| `bloodrush test` | Never |
+
+`@-` names standard input as the body, as `@user.json` names a file:
+
+```sh
+cat user.json | bloodrush run create-user @-
+```
+
+In a cron job or a container, standard input may stay open and never end, and a request without a body waits for it. Add `--ignore-stdin`, or `-I`:
+
+```sh
+bloodrush --ignore-stdin :8080/jobs/cleanup
+```
+
+`bloodrush run` needs no such option, also in a loop that reads a file:
+
+```sh
+while read -r id; do
+  bloodrush run user "id==$id"
+done < ids.txt
 ```
 
 ## Load tests

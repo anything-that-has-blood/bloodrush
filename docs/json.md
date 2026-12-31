@@ -50,7 +50,7 @@ If the value is not valid JSON, nothing is sent:
 
 ```text
 $ bloodrush POST :8080/users 'name:="Ada'
-bloodrush: error: invalid item 'name:="Ada': not valid JSON at line 1, column 1; use = for a string
+bloodrush: error: invalid argument 'name:="Ada': not valid JSON at line 1, column 1; use = for a string
 ```
 
 ## Objects
@@ -127,6 +127,8 @@ Standard input works too:
 ```sh
 echo '{"name": "Ada"}' | bloodrush POST :8080/users
 ```
+
+[Standard input](scripting#standard-input) is the body only if the command has no other one.
 
 `Content-Type` is `application/json` unless you set another one. For a file it depends on the extension, such as `text/plain` for `.txt`. A body like this cannot be combined with fields.
 

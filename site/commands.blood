@@ -9,7 +9,6 @@ pub fn commands(page: str) -> Vec<Vec<str>> {
     for line in page.lines() {
         if line.starts_with("```") { inside = line == "```sh"; pending = ""; continue }
         if !inside || line.trim().starts_with("#") { continue }
-        let line = line[..label_at(line, 0) ?? line.len()]
         if line.ends_with("\\") { pending.push(line[..line.len() - 1]); continue }
         pending.push(line)
         // A quote that is open goes on in the next line.
@@ -22,20 +21,6 @@ pub fn commands(page: str) -> Vec<Vec<str>> {
         pending = ""
     }
     out
-}
-
-/// Where a label starts: two spaces and `# text` at the end of a line, also after the backslash that continues a command. The pages
-/// show it, and nobody copies it: a shell would end the command there.
-pub fn label_at(code: str, from: u64) -> Option<u64> {
-    let i = from
-    while i < code.len() && code.byte(i) != 10 {
-        if std.text.matches_at(code, i, "  # ") {
-            while i > from && code.byte(i - 1) == 32 { i -= 1 }
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
 }
 
 /// What the parser of Bloodrush says against a command, or nothing. The files that it names count as there.
@@ -139,9 +124,9 @@ test "commands come from sh blocks only" {
     assert commands(page) == [[":/a", "b=1"].to_vec(), [":/c", "x=1\n2"].to_vec(), ["--check-status", ":/d"].to_vec()]
 }
 
-test "labels are no part of a command" {
-    let page = "```sh\nbloodrush :/a \\   # the address\n  b=1   # a field\n```\n"
-    assert commands(page) == [[":/a", "b=1"].to_vec()]
+test "a comment behind a command is refused: zsh would pass its words on" {
+    let page = "```sh\nbloodrush :/a \\   # the address\n  b=1\nbloodrush vault list   # the names\n```\n"
+    for args in commands(page) { assert refusal(args) is .Some(_) }
 }
 
 test "commands go through the real parser" {

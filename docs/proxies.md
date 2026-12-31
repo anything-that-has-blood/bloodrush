@@ -24,7 +24,7 @@ bloodrush --proxy=all:socks5h://ada:secret@localhost:1080 https://example.com
 
 ## Proxies from the environment
 
-Without `--proxy`, Bloodrush uses the proxy in `http_proxy` or `https_proxy`, depending on the URL, or else the one in `all_proxy`. `no_proxy` is a list of exceptions separated by commas: a host also stands for its subdomains, an entry can have a port, and `*` turns proxies off. The names work in upper case too.
+Without `--proxy`, Bloodrush uses the proxy in `http_proxy` or `https_proxy`, depending on the URL, or else the one in `all_proxy`. `no_proxy` is a list of exceptions separated by commas: a host also stands for its subdomains, an entry can have a port, and `*` turns proxies off. The names work in upper case too. With `--follow`, the proxy is chosen again for the address of each redirect.
 
 ```sh
 no_proxy=localhost bloodrush http://localhost:8080/users
