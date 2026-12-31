@@ -29,7 +29,7 @@ pub fn wants_stdin(args: [str], defaults: [str]) -> bool {
 }
 
 /// Everything that goes on the wire is decided here, except the answer to a Digest challenge and what a session adds.
-pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random } fails { Usage } {
+pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random } fails { Usage } {
     let command = command_of(input.args)
     let s = Settings {}
     let words: Vec<str> = []
@@ -62,7 +62,7 @@ pub fn parse(input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Random 
     let content = if s.raw is .Some(text) {
         plain_content(kind, std.bytes.of_str(text))?
     } else if piped {
-        plain_content(kind, input.stdin.clone() ?? [])?
+        plain_content(kind, std.mem.take(mut input.stdin) ?? [])?
     } else {
         item_content(s, items)?
     }

@@ -52,7 +52,7 @@ fn parse(args: Vec<str>, may_read: bool) -> rush.core.Plan needs { std.sys.Host,
     let input = rush.cli.Input {
         args: args.clone(), stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
     }
-    rush.cli.parse(input) catch { u => fail .Usage(u) }
+    rush.cli.parse(move input) catch { u => fail .Usage(u) }
 }
 
 fn act(move plan: rush.core.Plan, token: Option<Token>) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.TlsRoots } fails { Failure } {
