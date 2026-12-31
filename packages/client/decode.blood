@@ -56,6 +56,9 @@ pub fn Decoder.new(head: rush.core.Head, max: u64) -> Decoder fails { rush.core.
     Decoder { stages, max }
 }
 
+/// Whether there is anything to undo.
+pub fn Decoder.is_plain(d: Decoder) -> bool { d.stages.is_empty() }
+
 /// Takes the next bytes of the body and appends what they decode to.
 pub fn Decoder.push(mut d: Decoder, bytes: [u8], mut into: std.bytes.Bytes) fails { rush.core.NetError } {
     if bytes.len == 0 { return }

@@ -145,6 +145,7 @@ test "a coded body can come byte by byte" {
     let text = "streaming ".repeat(500)
     for (name, body) in [("gzip", std.compress.gzip.compress(text)), ("zstd", std.compress.zstd.compress(text)), ("deflate", std.compress.deflate.deflate_zlib(text))] {
         let d = Decoder.new(f_head(200, [w_field("Content-Encoding", name)]), 1 << 20)?
+        assert !d.is_plain()
         let out = std.bytes.Bytes.new()
         for i in 0..body.len() { d.push(body[i..i + 1], mut out)? }
         d.finish(mut out)?
