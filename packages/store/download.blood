@@ -1,0 +1,272 @@
+namespace rush.store
+
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// Nothing at all.
+    Quiet,
+    /// A line at the start and one at the end.
+    Lines,
+    /// Also a line that is redrawn while bytes arrive. For a terminal only.
+    Live,
+}
+
+/// Where a download goes: `--output`, a file named after the response, or standard output when that is a pipe.
+@derive(Eq, Show)
+pub enum Target { File(str), Auto, Stdout }
+
+/// A download in progress. End it with `finish` or `abort`.
+pub linear struct Download {
+    pub path: str,
+    /// Bytes in the file, with those of an earlier part.
+    pub received: u64,
+    /// Size of the whole file, if the server said it.
+    pub expected: Option<u64>,
+    priv resumed: u64,
+    priv file: Option<std.os.Fd>,
+    priv progress: Progress,
+    priv started: u64,
+    priv drawn: u64,
+}
+
+pub struct Summary { pub path: str, pub bytes: u64, pub elapsed: u64 }
+
+priv const REDRAW: u64 = 100_000_000
+
+/// Prepares the request: the body must arrive as it is stored, and with `resume` only what is missing in the file.
+/// Returns how much is there already; pass it to `begin`.
+pub fn prepare(mut request: rush.core.Request, target: Target, resume: bool) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    request.headers.retain { h => !h.name.eq_ignore_ascii_case("accept-encoding") && !(resume && h.name.eq_ignore_ascii_case("range")) }
+    request.headers.push(rush.core.Header { name: "Accept-Encoding", value: "identity" })
+    if !resume { return 0 }
+    let .File(path) = target else { return 0 }
+    let stat = std.sys.Fs.stat(path) catch { e => {
+        if e.kind is .NotFound { return 0 }
+        fail io_error(path, e)
+    } }
+    let size = stat.len
+    if size > 0 { request.headers.push(rush.core.Header { name: "Range", value: "bytes=$size-" }) }
+    size
+}
+
+/// Opens the file after the response head has arrived. `url` is the address the user gave, also after redirects, and
+/// `have` comes from `prepare`. A part that is there already is only touched if the server continues it or sends the
+/// whole file again.
+pub fn begin(url: rush.core.Url, head: rush.core.Head, target: Target, have: u64, progress: Progress) -> Download
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    let expected = content_length(head)
+    let from: u64 = 0
+    let path = match target { .File(p) => p.clone(), .Auto => file_name(url, head), .Stdout => "<stdout>" }
+    if have > 0 {
+        if head.status == 206 {
+            expected = check_range(head, have) catch { detail => fail .Resume { path, detail: detail.text } }
+            from = have
+        } else if head.status == 416 && complete_length(head) == Option.Some(have) {
+            // Nothing is missing.
+            expected = .Some(have)
+            from = have
+        } else if head.status < 200 || head.status >= 300 {
+            fail .Resume { path, detail: "the server answered ${head.status}" }
+        }
+    }
+    let file: Option<std.os.Fd> = match target {
+        .Stdout => .None,
+        .File(_) => .Some(open_target(path, from > 0)?),
+        .Auto => {
+            let (name, fd) = create_unique(path)?
+            path = move name
+            .Some(move fd)
+        }
+    }
+    let started = std.sys.Clock.now()
+    let d = Download { path, received: from, expected, resumed: from, file: move file, progress, started, drawn: started }
+    if !(progress is .Quiet) {
+        let size = if d.expected is .Some(n) { "${size_text(n)} " } else { "" }
+        let rest = if from > 0 { ", ${size_text(from)} already there" } else { "" }
+        say("Downloading ${size}to \"${printable(d.path)}\"$rest\n")
+    }
+    if progress is .Live { draw(d, started) }
+    d
+}
+
+/// Writes the next bytes of the body.
+pub fn write_chunk(mut d: Download, bytes: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    if bytes.len == 0 { return }
+    if d.file is .Some(fd) {
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail io_error(d.path, e) }
+    } else {
+        std.sys.Stdio.write_out(bytes) catch { e => fail io_error(d.path, e) }
+    }
+    d.received = d.received.saturating_add(bytes.len)
+    if d.progress is .Live {
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(d.drawn) >= REDRAW {
+            draw(d, now)
+            d.drawn = now
+        }
+    }
+}
+
+/// Closes the file when the body has ended, and says how it went. Fails if bytes are missing.
+pub fn finish(move d: Download) -> Summary needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    let elapsed = std.sys.Clock.now().saturating_sub(d.started)
+    let Download { path, received, expected, resumed, file, progress, .. } = move d
+    let closed: Option<std.sys.IoError> = .None
+    match move file {
+        .Some(fd) => { std.sys.Fs.close(move fd) catch { e => { closed = .Some(e) } } }
+        .None => {}
+    }
+    if progress is .Live { say("\r\x1b[K") }
+    if closed is .Some(e) { fail io_error(path, e) }
+    if expected is .Some(n) {
+        if received != n { fail .Incomplete { path, received, expected: n } }
+    }
+    if !(progress is .Quiet) {
+        let fresh = received - resumed
+        say("Done. ${size_text(fresh)} in ${seconds_text(elapsed)} (${size_text(rate(fresh, elapsed))}/s)\n")
+    }
+    Summary { path, bytes: received, elapsed }
+}
+
+/// Closes the file after a failure and keeps what was received. The caller prints the reason.
+pub fn abort(move d: Download) needs { std.sys.Fs, std.sys.Stdio } {
+    let Download { path, received, file, progress, .. } = move d
+    let to_file = file.is_some()
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    if progress is .Live { say("\r\x1b[K") }
+    if !(progress is .Quiet) {
+        say(if to_file { "Stopped. ${size_text(received)} kept in \"${printable(path)}\"\n" } else { "Stopped after ${size_text(received)}\n" })
+    }
+}
+
+/// Progress is a courtesy: a closed stderr must not end the download.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(text)
+}
+
+priv fn draw(d: Download, now: u64) needs { std.sys.Stdio } {
+    say("\r${progress_line(d.received, d.resumed, d.expected, now.saturating_sub(d.started))}\x1b[K")
+}
+
+/// Received, share, speed and time left, as far as they are known.
+priv fn progress_line(received: u64, resumed: u64, expected: Option<u64>, elapsed: u64) -> str {
+    let speed = rate(received.saturating_sub(resumed), elapsed)
+    let line = size_text(received)
+    if expected is .Some(n) {
+        line.push(" of ${size_text(n)}")
+        if n > 0 {
+            let share = std.num.min(received.to_f64() / n.to_f64() * 100.0, 100.0).to_u64()
+            line.push("  $share%")
+        }
+    }
+    if speed > 0 {
+        line.push("  ${size_text(speed)}/s")
+        if expected is .Some(n) {
+            if n > received { line.push("  ${clock_text((n - received) / speed + 1)} left") }
+        }
+    }
+    line
+}
+
+priv fn rate(bytes: u64, elapsed: u64) -> u64 {
+    if elapsed == 0 { 0 } else { (bytes.to_f64() * 1e9 / elapsed.to_f64()).to_u64() }
+}
+
+/// `1.21 MB`, in steps of 1000.
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let units = ["kB", "MB", "GB", "TB", "PB", "EB"]
+    let v = n.to_f64() / 1000.0
+    let i: u64 = 0
+    while v >= 999.995 && i < 5 {
+        v = v / 1000.0
+        i += 1
+    }
+    let s = ""
+    std.text.push_f64(mut s, v, 2)
+    s.push(" ")
+    s.push(units[i])
+    s
+}
+
+/// `m:ss`, or `h:mm:ss`.
+priv fn clock_text(seconds: u64) -> str {
+    let two: fn(u64) -> str = { n => if n < 10 { "0$n" } else { "$n" } }
+    let m = seconds / 60
+    if m < 60 { return "$m:${two(seconds % 60)}" }
+    if m >= 6000 { return "more than 99 hours" }
+    "${m / 60}:${two(m % 60)}:${two(seconds % 60)}"
+}
+
+priv fn seconds_text(ns: u64) -> str {
+    let s = ""
+    std.text.push_f64(mut s, ns.to_f64() / 1e9, 2)
+    s.push("s")
+    s
+}
+
+priv fn content_length(head: rush.core.Head) -> Option<u64> {
+    let v = rush.core.header(head.headers, "content-length")?
+    whole_number(v.trim())
+}
+
+priv fn whole_number(v: str) -> Option<u64> {
+    let b: [u8] = v
+    if b.len == 0 { return .None }
+    for c in b { if !std.text.is_ascii_digit(c) { return .None } }
+    .Some(std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+priv struct RangeError { text: str }
+
+/// Checks `Content-Range: bytes 100-199/200` against what was asked for and returns the size of the whole file.
+priv fn check_range(head: rush.core.Head, have: u64) -> Option<u64> fails { RangeError } {
+    let .Some(value) = rush.core.header(head.headers, "content-range") else { fail RangeError { text: "the answer has no Content-Range" } }
+    let wrong = RangeError { text: "unexpected Content-Range \"$value\"" }
+    let .Some((first, last, total)) = parse_range(value) else { fail wrong }
+    if first != have || last < first { fail wrong }
+    if total is .Some(n) { if last + 1 != n { fail wrong } }
+    .Some(last + 1)
+}
+
+priv fn parse_range(value: str) -> Option<(u64, u64, Option<u64>)> {
+    let v = value.trim()
+    if v.len() < 6 || !v[0..v.floor_char_boundary(6)].eq_ignore_ascii_case("bytes ") { return .None }
+    let b: [u8] = v
+    let dash = std.bytes.find_byte(b, 6, b.len, '-')
+    let slash = std.bytes.find_byte(b, 6, b.len, '/')
+    if dash >= slash || slash >= b.len { return .None }
+    let total = v[slash + 1..b.len]
+    let size: Option<u64> = .None
+    if total != "*" { size = .Some(whole_number(total)?) }
+    let last = whole_number(v[dash + 1..slash])?
+    if last == std.u64.MAX { return .None }
+    .Some((whole_number(v[6..dash])?, last, size))
+}
+
+/// The size in `Content-Range: bytes */200`, which comes with status 416.
+priv fn complete_length(head: rush.core.Head) -> Option<u64> {
+    let value = rush.core.header(head.headers, "content-range")?
+    if !value.starts_with("bytes */") { return .None }
+    whole_number(value[8..value.len()])
+}
+
+priv fn open_target(path: str, append: bool) -> std.os.Fd needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.open(path, if append { .Append } else { .Truncate }) catch { e => fail io_error(path, e) }
+}
+
+/// Creates `name`, or `name-1`, `name-2` and so on: an existing file or link is never touched.
+priv fn create_unique(name: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { StoreError } {
+    for i in 0..10_000u64 {
+        let suffix = if i == 0 { "" } else { "-$i" }
+        let path = "${fit_name(name, 255 - suffix.len())}$suffix"
+        let fd = std.sys.Fs.open(path, .CreateNew) catch { e => {
+            if e.kind is .Exists { continue }
+            fail io_error(path, e)
+        } }
+        return (path, move fd)
+    }
+    fail .Io { path: name.clone(), detail: "too many files with this name" }
+}

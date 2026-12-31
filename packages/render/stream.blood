@@ -1,0 +1,120 @@
+namespace rush.render
+
+/// A body that is printed while it arrives, for `--stream` and server-sent events. JSON lines and events are formatted
+/// one line at a time; other text appears at once.
+pub struct Stream { priv kind: Kind, priv charset: Charset, priv style: Style, priv pending: std.bytes.Bytes, priv state: Flow }
+
+@derive(Copy, Eq)
+priv enum Flow { Lines, Text, Raw, Binary }
+
+/// A line that is longer is printed without formatting, so that memory stays small.
+priv const MAX_LINE: u64 = 1 << 20
+
+pub fn Stream.new(content_type: str, style: Style) -> Stream {
+    let s = stream_of(kind_of_mime(mime_of(content_type)), charset_of(content_type), style)
+    if !(s.state is .Raw) && is_binary(content_type, "x") { s.state = .Binary }
+    s
+}
+
+priv fn stream_of(kind: Kind, charset: Charset, style: Style) -> Stream {
+    let state: Flow = if is_raw(style) { .Raw }
+        else if kind is .Json | .JsonLines | .Events && (style.color || style.format) { .Lines }
+        else { .Text }
+    Stream { kind, charset, style, pending: std.bytes.Bytes.new(), state }
+}
+
+/// Appends what can be shown of the next bytes. Returns false for binary data: the notice was printed, and the rest
+/// of the body need not be read.
+pub fn Stream.push(mut s: Stream, bytes: [u8], mut out: std.bytes.Bytes) -> bool {
+    if s.state is .Raw {
+        out.push_bytes(bytes)
+        return true
+    }
+    if bytes.len == 0 { return true }
+    if s.state is .Binary || std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        // An empty `pending` in this state says that the notice is still due.
+        if !(s.state is .Binary) || s.pending.is_empty() { out.push_str(BINARY_NOTICE) }
+        s.state = .Binary
+        s.pending.clear()
+        s.pending.push_byte(0)
+        return false
+    }
+    let at: u64 = 0
+    while at < bytes.len {
+        let nl = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        if s.state is .Text {
+            // After a line that was too long, the next one is formatted again.
+            let to = if s.formats_lines() && nl < bytes.len { nl + 1 } else { bytes.len }
+            s.push_plain(bytes[at..to], mut out)
+            if s.formats_lines() && nl < bytes.len { s.state = .Lines }
+            at = to
+        } else if nl == bytes.len {
+            s.pending.push_bytes(bytes[at..nl])
+            if s.pending.len() > MAX_LINE {
+                s.state = .Text
+                s.push_plain("", mut out)
+            }
+            at = nl
+        } else if s.pending.is_empty() {
+            push_stream_line(s.kind, s.charset, s.style, bytes[at..nl], mut out)
+            out.push_byte('\n')
+            at = nl + 1
+        } else {
+            s.pending.push_bytes(bytes[at..nl])
+            push_stream_line(s.kind, s.charset, s.style, s.pending, mut out)
+            s.pending.clear()
+            out.push_byte('\n')
+            at = nl + 1
+        }
+    }
+    true
+}
+
+/// Appends what is left when the body ends, such as a last line without a line break.
+pub fn Stream.finish(mut s: Stream, mut out: std.bytes.Bytes) {
+    match s.state {
+        .Lines => { if !s.pending.is_empty() { push_stream_line(s.kind, s.charset, s.style, s.pending, mut out) } }
+        .Text => push_text(mut out, decode(s.pending, s.charset), s.style.tty),
+        .Raw | .Binary => {}
+    }
+    s.pending.clear()
+}
+
+priv fn Stream.formats_lines(s: Stream) -> bool { s.kind is .Json | .JsonLines | .Events && (s.style.color || s.style.format) }
+
+/// Appends text at once, except half a character or a carriage return at the end, which wait for the next bytes.
+priv fn Stream.push_plain(mut s: Stream, bytes: [u8], mut out: std.bytes.Bytes) {
+    s.pending.push_bytes(bytes)
+    let end = s.pending.len()
+    if end > 0 && s.pending.byte(end - 1) == '\r' { end -= 1 }
+    if !(s.charset is .Latin1) { end = std.bytes.utf8_rewind_incomplete(s.pending, end) }
+    push_text(mut out, decode(s.pending.view_range(0, end), s.charset), s.style.tty)
+    s.pending.consume(end)
+}
+
+priv fn push_stream_line(kind: Kind, charset: Charset, style: Style, raw: [u8], mut out: std.bytes.Bytes) {
+    let end = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw.len - 1 } else { raw.len }
+    let text = decode(raw[0..end], charset)
+    let line: [u8] = text
+    if kind is .Events {
+        let colon = std.bytes.find_byte(line, 0, line.len, ':')
+        if colon == 0 && line.len > 0 {
+            paint(mut out, line, .Quiet, style)
+            return
+        }
+        if colon < line.len {
+            paint(mut out, line[0..colon], .Name, style)
+            out.push_byte(':')
+            let value = line[colon + 1..line.len]
+            if value.len > 0 && value[0] == ' ' {
+                out.push_byte(' ')
+                value = value[1..value.len]
+            }
+            if !(looks_like_json(value) && push_json(value, style, mut out)) { push_text(mut out, value, style.tty) }
+            return
+        }
+    }
+    if !push_json(line, style, mut out) { push_text(mut out, line, style.tty) }
+}
+
+priv fn looks_like_json(value: [u8]) -> bool { value.len > 0 && (value[0] == '{' || value[0] == '[') }

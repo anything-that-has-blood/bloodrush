@@ -1,0 +1,119 @@
+namespace rush.store
+
+/// The name a download gets without `--output`: from Content-Disposition, else from the address and the type.
+/// It never has a directory, a leading dot or a control character.
+pub fn file_name(url: rush.core.Url, head: rush.core.Head) -> str {
+    if rush.core.header(head.headers, "content-disposition") is .Some(value) {
+        if disposition_name(value) is .Some(name) {
+            let clean = clean_name(name)
+            if !clean.is_empty() { return clean }
+        }
+    }
+    let path = path_of(url)
+    let p: [u8] = path
+    let end = p.len
+    while end > 1 && p[end - 1] == '/' { end -= 1 }
+    let last = std.bytes.rfind_byte(p[0..end], '/') ?? 0
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, path[std.num.min(last + 1, end)..end])
+    let name = clean_name(decoded)
+    if name.is_empty() { name = "index" }
+    if !name.contains(".") { name.push(extension(rush.core.header(head.headers, "content-type") ?? "")) }
+    name
+}
+
+/// What follows the last `/` or `\`, without leading dots, white space around it and control characters.
+priv fn clean_name(raw: str) -> str {
+    let b: [u8] = raw
+    let from: u64 = 0
+    for i in 0..b.len { if b[i] == '/' || b[i] == '\\' { from = i + 1 } }
+    let out = ""
+    for c in raw[from..b.len].chars() {
+        let u: u32 = c
+        if u == 9 || u == 10 || std.text.is_term_hazard(u) { continue }
+        if out.is_empty() && (u == '.' || u == ' ') { continue }
+        std.text.push_scalar(mut out, u)
+    }
+    out.trim().clone()
+}
+
+/// Shortens a name to `max` bytes and keeps its extension if possible.
+priv fn fit_name(name: str, max: u64) -> str {
+    if name.len() <= max { return name.clone() }
+    let dot = std.bytes.rfind_byte(name, '.') ?? name.len()
+    let tail = name.len() - dot
+    if tail > max / 2 { return name[0..name.floor_char_boundary(max)].clone() }
+    "${name[0..name.floor_char_boundary(max - tail)]}${name[dot..name.len()]}"
+}
+
+/// `filename*=UTF-8''a%20b` counts more than `filename="a b"`, as RFC 6266 says.
+priv fn disposition_name(value: str) -> Option<str> {
+    let b: [u8] = value
+    let plain: Option<str> = .None
+    let at = std.bytes.find_byte(b, 0, b.len, ';')
+    while at < b.len {
+        at += 1
+        let eq = std.bytes.find_byte2(b, at, b.len, '=', ';')
+        if eq >= b.len { break }
+        if b[eq] == ';' {
+            at = eq
+            continue
+        }
+        let key = value[at..eq].trim().clone()
+        at = eq + 1
+        while at < b.len && std.bytes.is_space(b[at]) { at += 1 }
+        let word = std.bytes.Bytes.new()
+        if at < b.len && b[at] == '"' {
+            at += 1
+            while at < b.len && b[at] != '"' {
+                // Some servers send Windows paths, so `\` only escapes a quote or itself.
+                if b[at] == '\\' && at + 1 < b.len && (b[at + 1] == '"' || b[at + 1] == '\\') { at += 1 }
+                word.push_byte(b[at])
+                at += 1
+            }
+            at = std.bytes.find_byte(b, at, b.len, ';')
+        } else {
+            let end = std.bytes.find_byte(b, at, b.len, ';')
+            word.push_bytes(std.bytes.trim_ascii(b[at..end]))
+            at = end
+        }
+        let text = std.bytes.Bytes.into_str_lossy(move word)
+        if key.eq_ignore_ascii_case("filename*") {
+            if extended_value(text) is .Some(name) { return .Some(name) }
+        } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
+            plain = .Some(text)
+        }
+    }
+    plain
+}
+
+/// `charset'language'percent-encoded`.
+priv fn extended_value(v: str) -> Option<str> {
+    let b: [u8] = v
+    let first = std.bytes.find_byte(b, 0, b.len, '\'')
+    if first >= b.len { return .None }
+    let second = std.bytes.find_byte(b, first + 1, b.len, '\'')
+    if second >= b.len { return .None }
+    let bytes = std.enc.percent_decode_bytes(b[second + 1..b.len]) catch { std.Malformed { .. } => return .None }
+    if v[0..first].eq_ignore_ascii_case("iso-8859-1") {
+        let s = ""
+        std.text.push_windows_1252(mut s, bytes)
+        return .Some(s)
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn extension(content_type: str) -> str {
+    let c: [u8] = content_type
+    let mime = std.text.ascii_lower_str(content_type[0..std.bytes.find_byte(c, 0, c.len, ';')].trim())
+    let known = [
+        ("text/html", ".html"), ("text/plain", ".txt"), ("text/css", ".css"), ("text/csv", ".csv"), ("text/markdown", ".md")
+        ("application/json", ".json"), ("text/javascript", ".js"), ("application/javascript", ".js"), ("application/xml", ".xml")
+        ("text/xml", ".xml"), ("application/pdf", ".pdf"), ("application/zip", ".zip"), ("application/gzip", ".gz")
+        ("application/x-gzip", ".gz"), ("application/x-tar", ".tar"), ("application/wasm", ".wasm"), ("image/png", ".png")
+        ("image/jpeg", ".jpg"), ("image/gif", ".gif"), ("image/webp", ".webp"), ("image/svg+xml", ".svg"), ("image/avif", ".avif")
+        ("audio/mpeg", ".mp3"), ("video/mp4", ".mp4"), ("video/webm", ".webm"), ("font/woff2", ".woff2"), ("application/octet-stream", ".bin")
+    ]
+    for k in known { if mime == k.0 { return k.1.clone() } }
+    ""
+}

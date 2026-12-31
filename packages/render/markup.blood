@@ -1,0 +1,198 @@
+namespace rush.render
+
+@derive(Copy, Eq)
+priv enum Part { Text, Open, Close, Empty, Note }
+
+/// A piece of XML or HTML. For `Open`, `last` is the index of its closing tag, and `block` says that its children go
+/// on lines of their own.
+@derive(Copy)
+priv struct Piece { part: Part, from: u64, to: u64, last: u64 = 0, block: bool = false }
+
+/// Above this size XML keeps its layout, because formatting needs a list of all tags.
+priv const MAX_XML: u64 = 16 << 20
+
+/// The piece at `at`; `.None` if a tag or comment isn't closed.
+priv fn next_piece(text: [u8], at: u64) -> Option<Piece> {
+    let n = text.len
+    if text[at] != '<' || at + 1 >= n || !starts_tag(text[at + 1]) {
+        return .Some(Piece { part: .Text, from: at, to: std.bytes.find_byte(text, at + 1, n, '<') })
+    }
+    let rest = text[at..n]
+    if std.bytes.starts_with(rest, "<!--") { return until(text, at, "-->", .Note) }
+    if std.bytes.starts_with(rest, "<![CDATA[") { return until(text, at, "]]>", .Text) }
+    if std.bytes.starts_with(rest, "<?") { return until(text, at, "?>", .Note) }
+    let subset = text[at + 1] == '!'
+    let i = at + 1
+    while i < n {
+        let b = text[i]
+        if b == '>' {
+            let part: Part = if subset { .Note } else if text[at + 1] == '/' { .Close } else if text[i - 1] == '/' { .Empty } else { .Open }
+            return .Some(Piece { part, from: at, to: i + 1 })
+        }
+        if b == '"' || b == '\'' {
+            i = std.bytes.find_byte(text, i + 1, n, b)
+        } else if b == '[' && subset {
+            i = std.bytes.find_byte(text, i + 1, n, ']')
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_tag(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '/' || b == '!' || b == '?' || b == '_' || b == ':' || b >= 0x80 }
+
+priv fn until(text: [u8], at: u64, end: str, part: Part) -> Option<Piece> {
+    let i = std.bytes.find(text, at + 2, text.len, end)
+    if i >= text.len { return .None }
+    .Some(Piece { part, from: at, to: i + end.len() })
+}
+
+/// The name in a tag that starts at `from`, as the end of the name; it begins after `<` or `</`.
+priv fn name_end(text: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to {
+        let b = text[at]
+        if std.bytes.is_space(b) || b == '/' || b == '>' || b == '=' || b == '"' || b == '\'' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn push_piece(text: [u8], p: Piece, style: Style, mut out: std.bytes.Bytes) {
+    if !style.color || p.part is .Text {
+        push_text(mut out, text[p.from..p.to], style.tty)
+        return
+    }
+    if p.part is .Note {
+        paint(mut out, text[p.from..p.to], .Quiet, style)
+        return
+    }
+    let at = name_end(text, p.from + (if p.part is .Close { 2 } else { 1 }), p.to)
+    paint(mut out, text[p.from..at], .Tag, style)
+    let tail = if p.part is .Empty { p.to - 2 } else { p.to - 1 }
+    while at < tail {
+        let b = text[at]
+        if b == '"' || b == '\'' {
+            let end = std.num.min(std.bytes.find_byte(text, at + 1, tail, b) + 1, tail)
+            paint(mut out, text[at..end], .Text, style)
+            at = end
+        } else if std.bytes.is_space(b) || b == '=' || b == '/' || b == '>' {
+            push_text(mut out, text[at..at + 1], style.tty)
+            at += 1
+        } else {
+            let end = name_end(text, at, tail)
+            paint(mut out, text[at..end], .Name, style)
+            at = end
+        }
+    }
+    paint(mut out, text[std.num.max(at, tail)..p.to], .Tag, style)
+}
+
+/// Colours HTML. Its white space can matter, so the layout stays as it is, as in HTTPie.
+priv fn push_markup(text: [u8], style: Style, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < text.len {
+        let .Some(p) = next_piece(text, at) else { break }
+        push_piece(text, p, style, mut out)
+        at = p.to
+        if p.part is .Open {
+            let end = raw_end(text, p)
+            push_text(mut out, text[at..end], style.tty)
+            at = end
+        }
+    }
+    push_text(mut out, text[std.num.min(at, text.len)..text.len], style.tty)
+}
+
+/// Scripts and style sheets hold no tags: the end of the content if `p` opens one, else the end of `p`.
+priv fn raw_end(text: [u8], p: Piece) -> u64 {
+    let to = name_end(text, p.from + 1, p.to)
+    let len = to - p.from - 1
+    if len < 5 || len > 6 { return p.to }
+    let name: str = if len == 5 { "style" } else { "script" }
+    if !std.bytes.eq_ignore_ascii_case(text, p.from + 1, to, name) { return p.to }
+    let at = p.to
+    while at < text.len {
+        let i = std.bytes.find(text, at, text.len, "</")
+        if i + 2 + len <= text.len && std.bytes.eq_ignore_ascii_case(text, i + 2, i + 2 + len, name) { return i }
+        at = i + 2
+    }
+    text.len
+}
+
+/// Indents XML by 2 and colours it. An element that has text of its own is copied as it is, since white space in it
+/// is part of the data. Returns false and appends nothing if the tags don't match.
+priv fn push_xml(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
+    if !style.format || text.len > MAX_XML {
+        push_markup(text, style, mut out)
+        return true
+    }
+    let .Some(pieces) = read_xml(text) else { return false }
+    let start = out.len()
+    let limit = size_limit(text.len)
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < pieces.len() {
+        let p = pieces[i]
+        let next = i + 1
+        // White space between tags; text that means something is copied with its element.
+        if !(p.part is .Text) {
+            if p.part is .Close { depth -= 1 }
+            if out.len() > start { push_indent(mut out, depth * 2) }
+            if out.len() - start > limit {
+                out.truncate(start)
+                return false
+            }
+            if p.part is .Open && !p.block { next = p.last + 1 }
+            for j in i..next { push_piece(text, pieces[j], style, mut out) }
+            if p.part is .Open && p.block { depth += 1 }
+        }
+        i = next
+    }
+    true
+}
+
+/// All pieces of a document, or `.None` if it isn't well formed.
+priv fn read_xml(text: [u8]) -> Option<Vec<Piece>> {
+    let pieces: Vec<Piece> = []
+    // Open elements: index, has text, has children.
+    let open: Vec<(u64, bool, bool)> = []
+    let roots: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        let p = next_piece(text, at)?
+        at = p.to
+        let index = pieces.len()
+        let top = open.len()
+        match p.part {
+            .Text => {
+                if std.bytes.trim_ascii(text[p.from..p.to]).len > 0 {
+                    if top == 0 { return .None }
+                    open[top - 1].1 = true
+                }
+            }
+            .Open | .Empty | .Note => {
+                if top > 0 { open[top - 1].2 = true } else if !(p.part is .Note) { roots += 1 }
+                if p.part is .Open { open.push((index, false, false)) }
+            }
+            .Close => {
+                if top == 0 { return .None }
+                let (first, has_text, has_children) = open[top - 1]
+                open.truncate(top - 1)
+                let o = pieces[first]
+                let name = text[o.from + 1..name_end(text, o.from + 1, o.to)]
+                if !std.bytes.eq(name, text[p.from + 2..name_end(text, p.from + 2, p.to)]) { return .None }
+                pieces[first].last = index
+                pieces[first].block = has_children && !has_text && !keeps_space(text[o.from..o.to])
+            }
+        }
+        pieces.push(p)
+    }
+    if roots != 1 || !open.is_empty() { return .None }
+    .Some(pieces)
+}
+
+priv fn keeps_space(tag: [u8]) -> bool {
+    let at = std.bytes.find(tag, 0, tag.len, "xml:space")
+    at < tag.len && std.bytes.find(tag, at, tag.len, "preserve") < tag.len
+}
