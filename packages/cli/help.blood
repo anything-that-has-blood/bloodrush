@@ -161,6 +161,7 @@ sends it as the body.
 
 Options:
       --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
+      --var NAME=VALUE        use this value for {{NAME}}; repeatable
       --refresh               run the command of [auth] again for a new token
       --help                  show this text
   All others are those of bloodrush --help, or of bloodrush load --help for a
@@ -169,6 +170,7 @@ Options:
 Examples:
   bloodrush run create-user name=Bob
   bloodrush run create-user --env staging -v
+  bloodrush run delete-user --var id=7
   bloodrush run create-user --offline
   cat users.json | bloodrush run import @-
 "#
@@ -181,11 +183,13 @@ priv fn help_test() -> str {
 Usage:
   bloodrush test [OPTIONS] [NAME...]
 
-Without NAME it runs every request in bloodrush.toml that has an [expect]
-table. The exit status is 1 if a response is not as expected.
+Without NAME it runs every request in bloodrush.toml that has an [expect] or
+[capture] table, in the order of the file. A request can use the variables that
+earlier ones captured. The exit status is 1 if a response is not as expected.
 
 Options:
       --env NAME              use the values of [env.NAME]; default BLOODRUSH_ENV
+      --var NAME=VALUE        use this value for {{NAME}}; repeatable
       --load                  run the load tests too; one that is named always runs
       --refresh               run the commands of [auth] again for new tokens
   -h, --help                  show this text

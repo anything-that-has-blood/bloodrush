@@ -70,7 +70,7 @@ struct Outcome { text: str, passed: u64, failed: u64 }
 
 priv fn run_all(program: str, fixture: str, recorded: str, only: str) -> u8 needs { std.sys.Host, std.sys.Threads } fails { std.sys.IoError } {
     let lists: [Vec<Case>] = [recorded_cases(recorded), offline_cases(), send_cases(), store_cases(), terminal_cases(), load_cases(),
-        select_cases(), project_cases(), vault_cases(), token_cases(), test_cases()]
+        select_cases(), project_cases(), vault_cases(), token_cases(), test_cases(), flow_cases()]
     let temp = std.r#test.TempDir.with_prefix("bloodrush-e2e")?
     defer temp.close() ?? ()
     let root = std.sys.Fs.resolve(temp.path())?

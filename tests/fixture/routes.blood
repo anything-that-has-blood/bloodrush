@@ -174,8 +174,9 @@ pub fn answer(s: Seen) -> Reply {
             let r = if code == 204 || code == 304 { Reply.new(code, "", []) } else { text(code, "status $code\n") }
             if code >= 300 && code < 400 && code != 304 { r.with("Location", "/echo") } else { r }
         },
+        // With `?url=` it leads there.
         "delay" => {
-            let r = text(200, "late\n")
+            let r = if s.query("url") is .Some(to) { text(302, "late\n").with("Location", to) } else { text(200, "late\n") }
             r.wait_ms = number(second, 1000)
             r
         },
@@ -257,6 +258,19 @@ pub fn answer(s: Seen) -> Reply {
         },
         _ => text(404, "no such path\n"),
     }
+}
+
+/// POST /people creates one from a JSON object and gives it an id; GET, PUT and DELETE /people/ID work until it is deleted.
+fn people(mut all: Vec<str>, s: Seen) -> Reply {
+    let given = lossy(s.body)
+    let id = if s.path().starts_with("/people/") { number(s.path()[8..].clone(), 0) } else { 0 }
+    if s.method == "POST" {
+        all.push(given.clone())
+        id = all.len()
+    } else if id == 0 || id > all.len() || all[id - 1].is_empty() { return json(404, "{\"error\":\"nobody\"}") }
+    if s.method == "PUT" { all[id - 1] = given }
+    if s.method == "DELETE" { all[id - 1] = ""; return Reply.new(204, "", []) }
+    json(if s.method == "POST" { 201 } else { 200 }, "{\"id\":$id,\"person\":${all[id - 1]}}")
 }
 
 fn Reply.coded(move r: Reply, coding: str) -> Reply {

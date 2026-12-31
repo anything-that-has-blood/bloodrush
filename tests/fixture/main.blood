@@ -9,8 +9,8 @@ namespace fixture
 /// How many connections each of the ports can serve at once.
 priv const WORKERS: u64 = 160
 
-@derive(Copy)
-struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0, logins: u64 = 0, refused: u64 = 0, valid: u64 = 0 }
+/// `people` has the JSON that each was sent with, and nothing for one that was deleted. The id is the place, from 1.
+struct Counts { all: u64 = 0, load: u64 = 0, connections: u64 = 0, open: u64 = 0, most_open: u64 = 0, logins: u64 = 0, refused: u64 = 0, valid: u64 = 0, thirds: u64 = 0, people: Vec<str> = [] }
 
 @derive(Copy, Eq)
 enum Kind { Plain, Tls, Old, Socks }
@@ -225,14 +225,16 @@ priv fn lets_in(s: Seen, valid: u64) -> bool { valid > 0 && s.path() == "/privat
 /// The paths that need the counters come first.
 priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Reply {
     let path = s.path()
+    if path.starts_with("/people") { return std.sync.Shared.with_mutex(state, { mut c => people(mut c.people, s) }) }
     let now = std.sync.Shared.with_mutex(state, { mut c =>
         if path == "/count/reset" { c = Counts { open: c.open } }
         c.all += 1
         if path.starts_with("/load") { c.load += 1 }
         if path == "/login" { c.logins += 1; c.valid = c.logins }
         if path == "/revoke" { c.valid = 0 }
+        if path == "/third" { c.thirds += 1 }
         if path.starts_with("/private") && !lets_in(s, c.valid) { c.refused += 1 }
-        c
+        c.clone()
     })
     match path {
         "/count" | "/count/reset" => Reply.new(200, "application/json", std.bytes.of_str("{\"load\":${now.load},\"connections\":${now.connections},\"most_open\":${now.most_open}}")),
@@ -242,6 +244,8 @@ priv fn respond(s: Seen, state: std.sync.Shared<std.sync.Mutex<Counts>>) -> Repl
         // /private/closed lets nobody in.
         "/private" | "/private/closed" => if lets_in(s, now.valid) { Reply.new(200, "application/json", std.bytes.of_str("{\"token\":\"token-${now.valid}\"}")) }
             else { Reply.new(401, "application/json", std.bytes.of_str("{\"error\":\"refused\"}")) },
+        // Every third call succeeds.
+        "/third" => if now.thirds % 3 == 0 { Reply.new(200, "application/json", std.bytes.of_str("{\"calls\":${now.thirds}}")) } else { Reply.new(503, "text/plain", std.bytes.of_str("not yet")) },
         "/load/mixed" => Reply.new(if now.load % 4 == 0 { 500 } else { 200 }, "text/plain", std.bytes.of_str("ok")),
         "/load/slow" => {
             let r = answer(s)
@@ -303,11 +307,28 @@ priv fn plain(fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Counts>>) nee
             method, target: http.target(rx, head), version: "HTTP/1.${head.minor}"
             headers: fields(rx.view_of()[0..end]), body: move body, raw: move raw
         }
+        if seen.path() == "/late" { return late(fd)? }
         let rest = rx.view_of()[used..rx.len()].to_vec()
         rx.clear()
         rx.push_bytes(rest)
         if !play(fd, respond(seen, state), seen.method == "HEAD", head.keep_alive)? { return }
     }
+}
+
+/// Names a port that refuses connections for 600 ms and then answers once.
+priv fn late(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(first) ?? 0
+    std.sys.Net.close_quiet(move first)
+    let body = "{\"port\":$port}"
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    std.sys.Clock.sleep(std.time.millis(600))
+    let again = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move again)
+    let to = std.sys.Net.accept(again)?
+    defer std.sys.Net.close_quiet(move to)
+    let _ = std.sys.Net.recv_upto(to, mut std.bytes.Bytes.new(), 65_536)?
+    std.sys.Net.send(to, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
 }
 
 priv fn method_of(rx: [u8]) -> str {
