@@ -23,8 +23,7 @@ fn against(path: str, load: rush.core.Load) -> (Stats, u64, u64)
     l.file = load.file.clone()
     let result = try run(l)
     // The probe that finds the address is a connection of its own.
-    let seen = (server.served(), server.accepted())
-    server.stop()
+    let seen = server.finish()
     match result { .Ok(s) => (s, seen.0, seen.1), .Err(e) => fail e }
 }
 

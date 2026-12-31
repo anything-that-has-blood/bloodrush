@@ -63,12 +63,18 @@ pub fn Server.start(config: Config) -> Server needs { std.sys.Clock, std.sys.Net
 pub fn Server.served(s: Server) -> u64 { s.counters.with({ c => c.served.load(.Relaxed) }) }
 pub fn Server.accepted(s: Server) -> u64 { s.counters.with({ c => c.accepted.load(.Relaxed) }) }
 
-pub fn Server.stop(move s: Server) needs { std.sys.Net } {
+pub fn Server.stop(move s: Server) needs { std.sys.Net } { let _ = Server.finish(move s) }
+
+/// Stops, and returns the requests served and the connections accepted. A thread counts a request after it has sent the
+/// answer, so only these totals are complete.
+pub fn Server.finish(move s: Server) -> (u64, u64) needs { std.sys.Net } {
     let Server { listener, counters, workers, .. } = move s
     counters.with({ c => c.stop.store(true, .Relaxed) })
     workers.drain_with({ move t => std.sys.Thread.join(move t) })
+    let totals = counters.with({ c => (c.served.load(.Relaxed), c.accepted.load(.Relaxed)) })
     std.sync.Shared.release(move counters)
     std.sys.Net.close_quiet(move listener)
+    totals
 }
 
 priv fn replies(body: u64) -> Replies {
