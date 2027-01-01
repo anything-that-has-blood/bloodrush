@@ -41,7 +41,7 @@ pub fn refusal(args: Vec<str>) -> Option<str> {
             // `run`, `test`, `vault` and `curl` have a parser of their own.
             if rush.cli.project_command(args)? is .Some(_) { return .None }
             if args.len() > 0 && args[0] == "curl" { let _ = rush.cli.from_curl(args[1..])?; return .None }
-            let _ = rush.cli.parse(rush.cli.Input { args: args.clone() })?
+            let _ = rush.cli.parse(rush.cli.Input { args: args.clone(), aws: rush.cli.AwsDefaults { key: "K", secret: "S" } })?
         }
         match read {
             .Ok(_) => .None

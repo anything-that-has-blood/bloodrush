@@ -44,6 +44,8 @@ priv linear struct Mux {
     tunnel: Option<rush.client.Tunnel>,
     calls: Vec<Call>,
     follow: Option<Follow>,
+    /// Until when each of `calls` has a good signature for AWS.
+    signed: Vec<u64>,
     config: http.H2Config,
     control: std.sync.Shared<Control>,
     out: std.sync.Sink<Message>,
@@ -85,8 +87,9 @@ fn work_h2(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.s
         initial_stream_window: WINDOW_BYTES,
         connection_window: WINDOW_BYTES,
     }
+    let signed = Vec.filled(calls.len(), 0u64)
     let m = Mux {
-        plan, address: move address, tunnel: move tunnel, calls: move calls, follow: move follow, config, control: move control, out: move out, poll: move poll,
+        signed: move signed, plan, address: move address, tunnel: move tunnel, calls: move calls, follow: move follow, config, control: move control, out: move out, poll: move poll,
         pipes: Vec.with_capacity<Pipe>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections * plan.streams + 1), busy: 0, dirty: [],
         rx: std.bytes.Bytes.with_capacity(if client is .Some(_) { RX_BYTES + RECORD_BYTES } else { 0 }), client: move client,
         plain: std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES), rows: std.bytes.Bytes.new(), stats: Stats.new(),
@@ -189,12 +192,13 @@ priv fn Mux.settle(mut m: Mux) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, 
 }
 
 /// Gives waiting requests a stream each, as far as the server allows. False when the connection is given up.
-priv fn Mux.open_waiting(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
+priv fn Mux.open_waiting(mut m: Mux, i: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     let waiting = false
     for k in 0..m.pipes[i].flights.len() {
         let f = m.pipes[i].flights[k]
         if f.id != 0 { continue }
         if m.pipes[i].conn[0].draining() { waiting = true; break }
+        if m.follow is .Some(_) { m.sign_again(f.which) }
         let id = m.pipes[i].open(m.calls[f.which])
         if id == 0 { waiting = true; break }
         m.pipes[i].flights[k].id = id
@@ -202,6 +206,18 @@ priv fn Mux.open_waiting(mut m: Mux, i: u64) -> bool needs { std.sys.Net } {
     // Nothing runs that could make room, so only another connection can.
     if waiting && m.pipes[i].conn[0].active() == 0 { m.lost(i, .Closed); return false }
     true
+}
+
+/// Signs request `which` for AWS, if its signature is none of the last minute.
+priv fn Mux.sign_again(mut m: Mux, which: u64) needs { std.sys.Clock } {
+    let .Some(f) = m.follow else { return }
+    if !f.is_aws() { return }
+    let now = std.perf.now_ns()
+    if now < m.signed[which] { return }
+    let r = f.request(which)
+    f.sign(mut r)
+    m.calls[which] = call_of(r)
+    m.signed[which] = now.saturating_add(SIGNED_FOR)
 }
 
 /// The new stream, or 0 when there can't be one now.

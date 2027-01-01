@@ -132,6 +132,7 @@ priv fn secure(move fd: std.os.Fd, server: tls.Server) needs { std.sys.Net, std.
                 if event is .Message { stream, message } {
                     let s = Seen { method: h2_field(message, ":method"), target: h2_field(message, ":path"), version: "HTTP/2", headers: [], body: message.body.clone(), raw: [] }
                     for h in message.headers { s.headers.push((lossy(h.name), h.value.clone())) }
+                    s.headers.push(("Host", std.bytes.of_str(h2_field(message, ":authority"))))
                     let r = answer(s)
                     let sent = if s.method == "HEAD" { 0 } else { r.body.len() }
                     let back = http.H2Message.response(r.status, r.body.view_of()[0..sent])

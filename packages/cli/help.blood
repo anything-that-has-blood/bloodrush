@@ -72,7 +72,10 @@ Output:
 Authentication and sessions:
   -a, --auth USER[:PASSWORD]  credentials, or the token with -A bearer; without a
                               password, a terminal asks for it
-  -A, --auth-type TYPE        basic (default), digest or bearer
+  -A, --auth-type TYPE        basic (default), digest, bearer or aws
+      --aws-sigv4 aws:amz:REGION:SERVICE
+                              sign for AWS, if the host does not say for what
+      --aws-session TOKEN     session token of temporary AWS credentials
       --ignore-netrc          do not take credentials from ~/.netrc
       --session NAME|PATH     keep headers, credentials and cookies
       --session-read-only NAME|PATH
@@ -160,7 +163,8 @@ Request:
       --dump-urls N           print N of the random URLs and end
       --urls-from-file        URL is a file with one URL in each line; they take
                               turns and have the same scheme, host and port
-  -a, --auth USER[:PASSWORD]  -A, --auth-type basic|digest|bearer
+  -a, --auth USER[:PASSWORD]  -A, --auth-type basic|digest|bearer|aws
+      --aws-sigv4 aws:amz:REGION:SERVICE  --aws-session TOKEN
       --follow                follow redirects on the same server
       --max-redirects N       at most N for each request; default 30
 

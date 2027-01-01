@@ -321,7 +321,7 @@ test "authentication" {
         assert send(["-a", "a:b", "http://c:d@example.org"])?.auth == .Basic { user: "a", password: "b" }
         assert refused(["-a", "user", "example.org"]).contains("no password")
         assert refused(["-A", "digest", "example.org"]).contains("needs --auth")
-        assert refused(["-A", "ntlm", "example.org"]).contains("basic, digest or bearer")
+        assert refused(["-A", "ntlm", "example.org"]).contains("basic, digest, bearer or aws")
         assert refused(["-A", "bearer", "-a", "x\ny", "example.org"]).contains("the token of --auth")
     }
 }
@@ -473,6 +473,30 @@ test "options that are not there" {
         assert refused(["--print", "--json", "example.org"]) == "--print needs a value"
         assert refused(["--json=1", "example.org"]) == "--json takes no value"
         assert body(send(["--raw", "-5", "example.org"])?.request) == "-5"
+    }
+}
+
+test "credentials for AWS" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let given = send(["-A", "aws", "-a", "K:S/x:y", "https://bucket.s3.eu-west-1.amazonaws.com/a"])?
+        assert given.auth == .Aws(rush.core.Aws { key: "K", secret: "S/x:y", area: "eu-west-1", service: "s3" })
+        assert head(given.request, "Authorization") == "(none)"
+        let asked = send(["--aws-sigv4=aws:amz:eu-north-1:execute-api", "--aws-session", "T", "-a", "K:S", "example.org"])?
+        assert asked.auth == .Aws(rush.core.Aws { key: "K", secret: "S", token: "T", area: "eu-north-1", service: "execute-api" })
+        assert send(["-A", "aws", "-a", "K:S", "https://iam.amazonaws.com"])?.auth == .Aws(rush.core.Aws { key: "K", secret: "S", area: "us-east-1", service: "iam" })
+
+        let input = Input { args: ["-A", "aws", "https://sts.amazonaws.com"], aws: AwsDefaults { key: "EK", secret: "ES", token: "ET", area: "eu-west-3" } }
+        let .Send(from_env) = parse(move input)? else { assert false; return }
+        assert from_env.auth == .Aws(rush.core.Aws { key: "EK", secret: "ES", token: "ET", area: "eu-west-3", service: "sts" })
+        // The token belongs to the keys of the environment, and not to others.
+        let own = Input { args: ["-A", "aws", "-a", "K:S", "https://sts.amazonaws.com"], aws: AwsDefaults { key: "EK", secret: "ES", token: "ET" } }
+        let .Send(by_hand) = parse(move own)? else { assert false; return }
+        assert by_hand.auth == .Aws(rush.core.Aws { key: "K", secret: "S", area: "us-east-1", service: "sts" })
+
+        assert refused(["-A", "aws", "https://sts.amazonaws.com"]).contains("AWS_ACCESS_KEY_ID")
+        assert refused(["-A", "aws", "-a", "K:S", "example.org"]).contains("aws:amz:REGION:SERVICE")
+        assert refused(["--aws-sigv4=osc:x:y", "-a", "K:S", "example.org"]).contains("aws:amz:REGION:SERVICE")
+        assert refused(["--aws-session=T", "-a", "K:S", "example.org"]).contains("--auth-type aws")
     }
 }
 

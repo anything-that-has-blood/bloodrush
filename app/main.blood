@@ -64,7 +64,7 @@ fn parse(args: Vec<str>, from: Stdin) -> rush.core.Plan needs { std.sys.Host, st
         password = .Some(secret_in(typed) ?? "")
     }
     let input = rush.cli.Input {
-        args: args.clone(), password, stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME")
+        args: args.clone(), password, stdin: move stdin, stdout_tty: std.sys.Stdio.is_tty(1), defaults: move defaults, home: std.sys.Env.var_non_empty("HOME"), aws: aws_of_environment()
     }
     rush.cli.parse(move input) catch { u => fail .Usage(u) }
 }
@@ -124,6 +124,14 @@ fn proxy_of_environment(url: rush.core.Url) -> Option<str> needs { std.sys.Env }
     let own = either(match url.scheme { .Http => "http_proxy", .Https => "https_proxy" })
     let .Some(address) = (if own.is_some() { own } else { either("all_proxy") }) else { return .None }
     .Some(if address.contains("://") { address.clone() } else { "http://$address" })
+}
+
+priv fn aws_of_environment() -> rush.cli.AwsDefaults needs { std.sys.Env } {
+    rush.cli.AwsDefaults {
+        key: std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") ?? "", secret: std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") ?? "",
+        token: std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") ?? "",
+        area: std.sys.Env.var_non_empty("AWS_REGION") ?? std.sys.Env.var_non_empty("AWS_DEFAULT_REGION") ?? "",
+    }
 }
 
 /// The variable in lower case, else in upper case.

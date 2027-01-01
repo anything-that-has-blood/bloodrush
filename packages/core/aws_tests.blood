@@ -1,0 +1,21 @@
+namespace rush.core
+
+priv fn said_by(host: str) -> str { let (area, service) = aws_scope(host); "$area/$service" }
+
+test "the host of an AWS server has the region and the service" {
+    assert said_by("dynamodb.eu-central-1.amazonaws.com") == "eu-central-1/dynamodb"
+    assert said_by("s3.amazonaws.com") == "/s3"
+    assert said_by("my.bucket.s3.us-east-2.amazonaws.com") == "us-east-2/s3"
+    assert said_by("bucket.s3.dualstack.us-west-2.amazonaws.com") == "us-west-2/s3"
+    assert said_by("bucket.s3-eu-west-1.amazonaws.com") == "eu-west-1/s3"
+    assert said_by("a1b2.execute-api.ap-southeast-2.amazonaws.com") == "ap-southeast-2/execute-api"
+    assert said_by("search-x.eu-west-1.es.amazonaws.com") == "eu-west-1/es"
+    assert said_by("iam.amazonaws.com") == "/iam"
+    assert said_by("email.us-east-1.amazonaws.com") == "us-east-1/ses"
+    assert said_by("kms-fips.us-gov-west-1.amazonaws.com") == "us-gov-west-1/kms"
+    assert said_by("EC2.cn-north-1.amazonaws.com.cn") == "cn-north-1/ec2"
+    assert said_by("abc.lambda-url.us-east-1.on.aws") == "us-east-1/lambda"
+    assert said_by("example.org") == "/"
+    assert said_by("amazonaws.com.example.org") == "/"
+    assert said_by("on.aws") == "/"
+}

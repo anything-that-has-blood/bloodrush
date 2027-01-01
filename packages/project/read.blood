@@ -68,7 +68,7 @@ priv fn read_auth(s: Source, v: toml.Value, name: str) -> Auth fails { ProjectEr
     let ways = [command.is_some(), token.is_some(), by_user]
     if [w for w in ways if w].len() != 1 { fail bad(s, at, "${title(at)} needs one of: command; token; user and password") }
     let kind = opt_text(s, entries, at, "type")? ?? (if by_user { "basic" } else { "bearer" })
-    if kind != "bearer" && kind != "basic" && kind != "digest" { fail bad(s, under(at, "type"), "type must be \"bearer\", \"basic\" or \"digest\"") }
+    if kind != "bearer" && kind != "basic" && kind != "digest" && kind != "aws" { fail bad(s, under(at, "type"), "type must be \"bearer\", \"basic\", \"digest\" or \"aws\"") }
     if by_user == (kind == "bearer") {
         fail bad(s, under(at, "type"), if by_user { "type \"bearer\" needs command or token" } else { "type \"$kind\" needs user and password" })
     }

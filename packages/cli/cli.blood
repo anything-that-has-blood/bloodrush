@@ -15,7 +15,12 @@ pub struct Input {
     pub password: Option<str> = .None,
     /// For `~/` in the paths of files.
     pub home: Option<str> = .None,
+    /// What the environment has for `--auth-type aws`.
+    pub aws: AwsDefaults = AwsDefaults {},
 }
+
+/// Empty where the environment has nothing.
+pub struct AwsDefaults { pub key: str = "", pub secret: str = "", pub token: str = "", pub area: str = "" }
 
 /// Whether to read stdin before calling `parse`. `@-` always asks for it. Otherwise it is the body only if `piped` says
 /// that it may be, no field, file or `--raw` gives a body, and there is no `--ignore-stdin`: reading waits until the
@@ -74,7 +79,7 @@ pub fn parse(move input: Input) -> rush.core.Plan needs { std.sys.Fs, std.sys.Ra
     let address = parse_address(urls[0], s.default_scheme, s.path_as_is)?
     if input.password is .Some(password) && s.auth is .Some(user) { s.auth = .Some("$user:$password") }
     let items = read_items(line.items, kind, input.home, input.stdin)?
-    let auth = read_auth(s, address.user)?
+    let auth = read_auth(s, address.user, address.url.host, input.aws)?
 
     let has_items = line.items.any({ i => is_data(i.kind) })
     if s.raw.is_some() && has_items { fail .TwoBodies }
@@ -310,8 +315,15 @@ priv fn is_one_of(set: [str], word: str) -> bool {
 }
 
 /// `--auth` wins over credentials in the URL.
-priv fn read_auth(s: Settings, in_url: Option<(str, str)>) -> rush.core.Auth fails { Usage } {
+priv fn read_auth(s: Settings, in_url: Option<(str, str)>, host: str, aws: AwsDefaults) -> rush.core.Auth fails { Usage } {
     let auth_type = s.auth_type ?? AuthType.Basic
+    if s.aws_token.is_some() && auth_type != .Aws { fail .Conflict { message: "--aws-session needs --auth-type aws" } }
+    if auth_type == .Aws && s.auth.is_none() && in_url.is_none() {
+        if aws.key.is_empty() || aws.secret.is_empty() {
+            fail .Conflict { message: "--auth-type aws needs --auth ACCESS_KEY:SECRET_KEY, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment" }
+        }
+        return aws_auth(s, aws.key, aws.secret, s.aws_token.clone() ?? aws.token, host, aws)?
+    }
     if s.auth is .Some(text) {
         if auth_type == .Bearer {
             if text.is_empty() || !is_header_value(text) { fail .Conflict { message: "the token of --auth is empty or has a line break or control character" } }
@@ -325,15 +337,30 @@ priv fn read_auth(s: Settings, in_url: Option<(str, str)>) -> rush.core.Auth fai
             fail .Conflict { message: "--auth has no password; write --auth USER:PASSWORD, or USER: for an empty one. For a token add --auth-type bearer" }
         }
         let user = std.text.replace(text[0..colon].clone(), "\\:", ":")
+        if auth_type == .Aws { return aws_auth(s, user, text[colon + 1..].clone(), s.aws_token.clone() ?? "", host, aws)? }
         return credentials(auth_type, user, text[colon + 1..].clone())
     }
     if in_url is .Some(pair) {
+        if auth_type == .Aws { return aws_auth(s, pair.0, pair.1, s.aws_token.clone() ?? "", host, aws)? }
         if auth_type != .Bearer { return credentials(auth_type, pair.0, pair.1) }
     }
     if s.auth_type.is_some() {
         fail .Conflict { message: if auth_type == .Bearer { "--auth-type bearer needs --auth TOKEN" } else { "--auth-type needs --auth USER:PASSWORD" } }
     }
     .None
+}
+
+/// The region and the service are those of `--aws-sigv4`, or else of the host. The environment can only know the region.
+priv fn aws_auth(s: Settings, key: str, secret: str, token: str, host: str, aws: AwsDefaults) -> rush.core.Auth fails { Usage } {
+    if key.is_empty() || secret.is_empty() { fail .Conflict { message: "--auth-type aws needs an access key and a secret key" } }
+    if !is_header_value(key) || !is_header_value(token) { fail .Conflict { message: "the AWS credentials have a line break or control character" } }
+    let asked = s.aws_scope.clone() ?? ("", "")
+    let known = rush.core.aws_scope(host)
+    let service = if asked.1.is_empty() { known.1.clone() } else { asked.1.clone() }
+    if service.is_empty() { fail .Conflict { message: "$host does not say which AWS service it is; add --aws-sigv4 aws:amz:REGION:SERVICE" } }
+    let area = ""
+    for a in [asked.0.clone(), known.0.clone(), aws.area.clone(), "us-east-1"] { if area.is_empty() { area = a.clone() } }
+    .Aws(rush.core.Aws { key: key.clone(), secret: secret.clone(), token: token.clone(), area, service })
 }
 
 priv fn credentials(auth_type: AuthType, user: str, password: str) -> rush.core.Auth {

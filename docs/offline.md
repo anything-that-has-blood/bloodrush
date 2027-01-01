@@ -39,4 +39,4 @@ bloodrush --offline --print=B POST :8080/users name=Ada 'tags[]=admin' > user.js
 
 ## What still happens
 
-Bloodrush reads files, standard input and [sessions](sessions), because they are part of the request. It opens no connection and does not look up the host name. A Digest login needs a response of the server, so the printed request is the first one, without credentials.
+Bloodrush reads files, standard input and [sessions](sessions), because they are part of the request. It opens no connection and does not look up the host name. A Digest login needs a response of the server, so the printed request is the first one, without credentials. An [AWS signature](authentication#aws-signatures) is made for the moment of printing.

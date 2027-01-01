@@ -1,0 +1,137 @@
+/// AWS Signature Version 4.
+namespace rush.client
+
+/// Headers that a proxy or the connection may change, and those of the signature itself.
+priv const UNSIGNED: [str; 12] = ["authorization", "user-agent", "accept", "accept-encoding", "connection", "content-length", "cookie", "expect", "te", "transfer-encoding", "proxy-authorization", "x-amzn-trace-id"]
+
+/// Signs `r` for the time `at`, in place of an earlier signature. Everything else in `r` must be final.
+pub fn aws_sign(mut r: rush.core.Request, a: rush.core.Aws, at: std.time.Timestamp) {
+    let time = aws_time(at)
+    let day = time[0..8].clone()
+    r.headers.retain { h => !is_one(["authorization", "x-amz-date", "x-amz-security-token"], std.text.ascii_lower_str(h.name)) }
+    r.headers.push(rush.core.Header { name: "X-Amz-Date", value: time.clone() })
+    if !a.token.is_empty() { r.headers.push(rush.core.Header { name: "X-Amz-Security-Token", value: a.token.clone() }) }
+
+    // One that is given wins, because it can also be UNSIGNED-PAYLOAD. A redirect can have taken the body away.
+    let own = rush.core.header(r.headers, "x-amz-content-sha256")
+    let hash = match own { .Some(h) if !is_hash(h) => h.clone(), _ => std.enc.hex_str(std.crypto.sha256(r.body)) }
+    if own.is_some() || wants_hash(a.service) {
+        r.headers.retain { h => !h.name.eq_ignore_ascii_case("x-amz-content-sha256") }
+        r.headers.push(rush.core.Header { name: "X-Amz-Content-Sha256", value: hash.clone() })
+    }
+
+    let (canonical, signed) = canonical_request(r, hash, a.service)
+    let reach = "$day/${a.area}/${a.service}/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$reach\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${a.secret}"), std.bytes.of_str(day))
+    for part in [a.area.clone(), a.service.clone(), "aws4_request", text] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(part)) }
+    r.headers.push(rush.core.Header { name: "Authorization", value: "AWS4-HMAC-SHA256 Credential=${a.key}/$reach, SignedHeaders=$signed, Signature=${std.enc.hex_str(key)}" })
+}
+
+priv fn wants_hash(service: str) -> bool { service.starts_with("s3") || service == "aoss" }
+
+priv fn is_hash(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    b.len() == 64
+}
+
+/// `20150830T123600Z`.
+priv fn aws_time(at: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(at)
+    "${std.text.replace(std.text.replace(text[0..19].clone(), "-", ""), ":", "")}Z"
+}
+
+/// The request as the signature sees it, and the names of the headers in it.
+priv fn canonical_request(r: rush.core.Request, hash: str, service: str) -> (str, str) {
+    let sent = std.bytes.Bytes.new()
+    push_target(r.url.target, mut sent)
+    let target = std.text.from_utf8_lossy(sent)
+    let mark = target.find("?") ?? target.len()
+    let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+
+    let fields: Map<str, str> = Map.new()
+    let names: Vec<str> = []
+    for h in r.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        if is_one(UNSIGNED, name) { continue }
+        let value = one_space(h.value)
+        if fields.lookup(name) is .Some(before) { value = "$before,$value" } else { names.push(name.clone()) }
+        fields.insert(name, value)
+    }
+    if fields.lookup("host").is_none() { names.push("host"); fields.insert("host", authority(r.url)) }
+    std.slice.sort(mut names)
+    let lines = ""
+    let signed = ""
+    for name in names {
+        lines.push("$name:${fields.lookup(name) ?? ""}\n")
+        if !signed.is_empty() { signed.push(";") }
+        signed.push(name)
+    }
+    ("${r.method}\n${canonical_path(target[0..mark].clone(), service)}\n${canonical_query(query)}\n$lines\n$signed\n$hash", signed)
+}
+
+/// S3 signs the path as it is. All others encode it once more, without `.`, `..` and empty parts.
+priv fn canonical_path(path: str, service: str) -> str {
+    let out = ""
+    if service.starts_with("s3") {
+        for part in std.text.split(path, "/") { out.push(encoded_again(part, false)); out.push("/") }
+        return if path.is_empty() { "/" } else { out[0..out.len() - 1].clone() }
+    }
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        if part == ".." { parts.truncate(parts.len().saturating_sub(1)) } else if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    for part in parts { out.push("/"); std.url.encode_component(mut out, part) }
+    if out.is_empty() || path.ends_with("/") { out.push("/") }
+    out
+}
+
+/// The pairs in order, each encoded the one way that AWS knows.
+priv fn canonical_query(query: str) -> str {
+    let pairs: Vec<(str, str)> = []
+    for pair in std.text.split(query, "&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") ?? pair.len()
+        pairs.push((encoded_again(pair[0..at].clone(), true), if at < pair.len() { encoded_again(pair[at + 1..].clone(), true) } else { "" }))
+    }
+    std.slice.sort_by(mut pairs, { (a: (str, str), b: (str, str)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let out = ""
+    for p in pairs { out.push("${if out.is_empty() { "" } else { "&" }}${p.0}=${p.1}") }
+    out
+}
+
+/// Decoded and encoded again, so that only letters, digits and `-._~` stay as they are. In a query, a plus is a space.
+priv fn encoded_again(text: str, query: bool) -> str {
+    let b: [u8] = text
+    let plain = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_digit(b[i + 1]) < 16 && hex_digit(b[i + 2]) < 16 {
+            plain.push_byte(hex_digit(b[i + 1]) * 16 + hex_digit(b[i + 2]))
+            i += 3
+        } else {
+            plain.push_byte(if query && b[i] == '+' { ' ' } else { b[i] })
+            i += 1
+        }
+    }
+    let out = ""
+    std.url.encode_component_bytes(mut out, plain)
+    out
+}
+
+/// 16 for what is none.
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 }
+}
+
+priv fn one_space(value: str) -> str {
+    let out = ""
+    for word in std.text.split_whitespace(value) { if !out.is_empty() { out.push(" ") }; out.push(word) }
+    out
+}
+
+priv fn is_one(set: [str], word: str) -> bool {
+    for s in set { if s == word { return true } }
+    false
+}

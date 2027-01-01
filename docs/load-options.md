@@ -68,7 +68,9 @@ bloodrush load [OPTIONS] [METHOD] URL [HEADER|PARAMETER|FIELD|FILE...]
 | `--compress`, `-x` | Compresses the body with deflate; twice to do so even if it gets larger |
 | `--chunked` | Sends the body with chunked transfer encoding |
 | `--auth=USER[:PASSWORD]`, `-a` | The credentials, or the token with `bearer`. Asks for a missing password in a terminal. |
-| `--auth-type=TYPE`, `-A` | `basic`, `digest` or `bearer` |
+| `--auth-type=TYPE`, `-A` | `basic`, `digest`, `bearer` or `aws` |
+| `--aws-sigv4=aws:amz:REGION:SERVICE` | Signs for [AWS](authentication#aws-signatures). Only needed if the host name does not contain the region and the service. |
+| `--aws-session=TOKEN` | The session token of temporary AWS credentials |
 | `--follow` | Follows [redirects](redirects#load-tests) on the same server |
 | `--max-redirects=N` | The most redirects for each request. Defaults to `30`. |
 | `--ignore-stdin`, `-I` | Does not read the body from standard input |

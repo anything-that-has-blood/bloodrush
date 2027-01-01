@@ -104,7 +104,7 @@ priv fn build_headers(s: Settings, command: Command, method: str, url: rush.core
     let credentials = match auth {
         .Basic { user, password } => "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}",
         .Bearer { token } => "Bearer $token",
-        .Digest { .. } | .None => "",
+        .Digest { .. } | .Aws(_) | .None => "",
     }
     if !credentials.is_empty() {
         given.retain { g => !g.name.eq_ignore_ascii_case("Authorization") }

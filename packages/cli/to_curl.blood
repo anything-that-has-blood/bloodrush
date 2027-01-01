@@ -50,6 +50,11 @@ pub fn to_curl(plan: rush.core.Send) -> str fails { Usage } {
             if user.contains(":") { fail .Conflict { message: "--curl cannot be used with a colon in the user name of --auth: curl ends the name there" } }
             for w in ["--digest", "-u", "$user:$password"] { words.push(w.clone()) }
         }
+        .Aws(a) => {
+            if a.key.contains(":") { fail .Conflict { message: "--curl cannot be used with a colon in the access key: curl ends the name there" } }
+            for w in ["--aws-sigv4", "aws:amz:${a.area}:${a.service}", "-u", "${a.key}:${a.secret}"] { words.push(w.clone()) }
+            if !a.token.is_empty() { words.push("-H"); words.push("X-Amz-Security-Token: ${a.token}") }
+        }
         .Bearer { .. } | .None => {}
     }
 

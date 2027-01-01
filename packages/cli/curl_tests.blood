@@ -16,6 +16,7 @@ test "requests as commands of curl" {
         let accept = "-H 'Accept: application/json, */*;q=0.5'"
         let table: [(Vec<str>, str)] = [
             (["example.org"], "curl http://example.org/ --compressed"),
+            (["-A", "aws", "-a", "K:S", "--aws-session=T", "https://s3.eu-west-1.amazonaws.com/b"], "curl --aws-sigv4 aws:amz:eu-west-1:s3 -u K:S -H 'X-Amz-Security-Token: T' https://s3.eu-west-1.amazonaws.com/b --compressed"),
             (["https://example.org:8443/a?b=c&d", "q==1"], "curl 'https://example.org:8443/a?b=c&d&q=1' --compressed"),
             (["[::1]:3000/x"], "curl 'http://[::1]:3000/x' --compressed"),
             (["example.org/?a[]=1"], "curl -g 'http://example.org/?a[]=1' --compressed"),
@@ -63,6 +64,7 @@ priv const FORM: str = "Content-Type: application/x-www-form-urlencoded"
 test "commands of curl" {
     let table: [(Vec<str>, str)] = [
         (["example.org"], "example.org"),
+        (["--aws-sigv4", "aws:amz:eu-west-1:s3", "-u", "K:S", "example.org"], "--aws-sigv4 aws:amz:eu-west-1:s3 -a K:S example.org"),
         (["-sSLi", "--compressed", "--url", "https://example.org/a#b"], "-F https://example.org/a"),
         (["-I", "example.org"], "HEAD example.org"),
         (["-XPOST", "example.org"], "POST example.org"),

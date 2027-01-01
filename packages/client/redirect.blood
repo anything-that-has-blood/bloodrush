@@ -6,7 +6,7 @@ namespace rush.client
 ///
 /// 303 turns every method but HEAD into GET, and so do 301 and 302 with POST, as browsers do; other
 /// methods stay. A request that becomes GET loses its body. At another origin (scheme, host or port)
-/// the request goes without Authorization, Proxy-Authorization and Cookie.
+/// the request goes without Authorization, Proxy-Authorization, Cookie and what signed it for AWS.
 pub fn redirect(request: rush.core.Request, head: rush.core.Head) -> Option<rush.core.Request> {
     if !(head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308) { return .None }
     let .Some(location) = rush.core.header(head.headers, "location") else { return .None }
@@ -25,7 +25,7 @@ pub fn redirect(request: rush.core.Request, head: rush.core.Head) -> Option<rush
     for h in request.headers {
         let name = std.text.ascii_lower_str(h.name)
         match name {
-            "authorization" | "proxy-authorization" | "cookie" => if !same { continue }
+            "authorization" | "proxy-authorization" | "cookie" | "x-amz-security-token" | "x-amz-date" | "x-amz-content-sha256" => if !same { continue }
             "content-type" | "content-length" | "content-encoding" | "content-language" | "content-location" | "transfer-encoding" | "expect" => if to_get { continue }
             "host" => if !same {
                 headers.push(rush.core.Header { name: h.name.clone(), value: authority(url) })

@@ -79,7 +79,7 @@ GET /account HTTP/1.1
 Authorization: Basic YWRhOnNlY3JldA==
 ```
 
-`type` is `basic` or `digest`. For a token, see [Tokens that refresh](tokens).
+`type` is `basic`, `digest` or `aws`. For a token, see [Tokens that refresh](tokens).
 
 ## Secrets in CI
 

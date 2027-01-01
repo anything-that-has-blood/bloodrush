@@ -7,6 +7,8 @@ struct Wire { host: str, port: u16, payload: std.bytes.Bytes }
 /// A request for HTTP/2.
 struct Call { method: str, target: str, fields: Vec<http.H2Field>, body: Vec<u8> }
 
+fn call_of(r: rush.core.Request) -> Call { Call { method: r.method.clone(), target: r.url.target.clone(), fields: rush.client.h2_fields(r), body: r.body.clone() } }
+
 /// Refuses what can't be measured before anything is sent.
 fn check_plan(load: rush.core.Load) fails { rush.core.NetError } {
     if load.connections == 0 { fail refuse("at least one connection is needed") }
@@ -28,11 +30,11 @@ fn encode_all(load: rush.core.Load) -> (Wire, Vec<std.bytes.Bytes>, Vec<Call>) f
         for r in load.more { let Wire { payload, .. } = encode(load, r)?; payloads.push(move payload) }
         return (first, payloads, [])
     }
-    let calls = [Call { method: load.request.method.clone(), target: load.request.url.target.clone(), fields: rush.client.h2_fields(load.request), body: load.request.body.clone() }].to_vec()
+    let calls = [call_of(load.request)].to_vec()
     for r in load.more {
         // It also refuses what may not be in a header.
         let _ = encode(load, r)?
-        calls.push(Call { method: r.method.clone(), target: r.url.target.clone(), fields: rush.client.h2_fields(r), body: r.body.clone() })
+        calls.push(call_of(r))
     }
     (first, [], calls)
 }

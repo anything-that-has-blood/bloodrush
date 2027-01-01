@@ -68,6 +68,13 @@ fn send_cases() -> Vec<Case> {
         Case { out: ["HTTP/1.1 200"], ..go("Digest without qop", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret?qop=none"]) },
         Case { out: ["HTTP/1.1 401", "HTTP/1.1 200"], ..go("--all shows the challenge", ["-I", "-h", "--all", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret"]) },
         Case { out: ["HTTP/1.1 401"], at_most_ms: 3000, ..go("Digest with the wrong password asks once", ["-I", "-h", "-A", "digest", "-a", "ada:wrong", "{http}/digest-auth/ada/secret"]) },
+        Case { out: ["host;x-amz-date"], ..go("AWS signature", ["-I", "--aws-sigv4=aws:amz:eu-west-1:dynamodb", "-a", "AKID:s3cret", "{http}/aws/eu-west-1/dynamodb?a=1&b=2"]) },
+        Case { out: ["content-type;host;x-amz-date;x-amz-security-token"], env: ["AWS_ACCESS_KEY_ID=AKID", "AWS_SECRET_ACCESS_KEY=s3cret", "AWS_SESSION_TOKEN=tok", "AWS_REGION=eu-west-1"], ..go("AWS credentials of the environment, and a body", ["-I", "--aws-sigv4=aws:amz::dynamodb", "{http}/aws/eu-west-1/dynamodb", "TableName=users"]) },
+        Case { out: ["x-amz-content-sha256"], ..go("AWS signature for S3", ["-I", "--aws-sigv4=aws:amz:eu-west-1:s3", "-a", "AKID:s3cret", "PUT", "{http}/aws/eu-west-1/s3", "a=1"]) },
+        Case { out: ["HTTP/1.1 403"], ..go("AWS signature with the wrong secret", ["-I", "-h", "--aws-sigv4=aws:amz:eu-west-1:s3", "-a", "AKID:wrong", "{http}/aws/eu-west-1/s3"]) },
+        Case { out: ["\"signed\""], ..go("a redirect gets an AWS signature of its own", ["-I", "-F", "--aws-sigv4=aws:amz:eu-west-1:iam", "-a", "AKID:s3cret", "{http}/redirect-to", "url=={http}/aws/eu-west-1/iam"]) },
+        Case { out: ["GET /raw"], out_not: ["Authorization", "X-Amz"], ..go("another host gets no AWS signature", ["-I", "-F", "--aws-sigv4=aws:amz:eu-west-1:s3", "--aws-session=tok", "-a", "AKID:s3cret", "{http}/redirect-to", "url=={elsewhere}/raw"]) },
+        Case { out: ["X-Amz-Date: 20", "Authorization: AWS4-HMAC-SHA256 Credential=AKID/20"], ..go("--offline signs for AWS", ["-I", "--offline", "-A", "aws", "-a", "AKID:s3cret", "https://sts.amazonaws.com"]) },
         // Time limits.
         Case { code: 2, err: ["timeout", "--timeout"], at_least_ms: 250, at_most_ms: 2000, ..go("--timeout before the headers", ["-I", "--timeout=300ms", "{http}/hang"]) },
         Case { code: 2, err: ["timeout"], at_least_ms: 250, at_most_ms: 2000, ..go("--timeout within the body", ["-I", "--timeout=300ms", "{http}/drip?pause=200"]) },
@@ -106,6 +113,7 @@ fn send_cases() -> Vec<Case> {
         // TLS. The certificate of the fixture is in ca.pem.
         Case { out: ["HTTP/1.1 200"], ..go("https with a CA file", ["-I", "-h", "--verify={dir}/ca.pem", "{tls}/json"]) },
         Case { out: ["HTTP/2 200"], ..go("--http2", ["-I", "-h", "--http2", "--verify={dir}/ca.pem", "{tls}/json"]) },
+        Case { out: ["host;x-amz-date"], ..go("AWS signature over HTTP/2", ["-I", "--http2", "--verify={dir}/ca.pem", "--aws-sigv4=aws:amz:eu-west-1:iam", "-a", "AKID:s3cret", "{tls}/aws/eu-west-1/iam"]) },
         Case { out: ["\"bytes\":9"], ..go("--http2 with a body", ["-I", "--http2", "--verify={dir}/ca.pem", "{tls}/echo", "a=1"]) },
         Case { code: 1, err: ["bloodrush: error: TLS: "], ..go("an unknown certificate", ["-I", "{tls}/json"]) },
         Case { code: 1, err: ["bloodrush: error: ", "TLS 1.3"], ..go("a server without TLS 1.3", ["-I", "--verify={dir}/ca.pem", "{old}/json"]) },

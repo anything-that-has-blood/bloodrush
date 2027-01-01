@@ -106,11 +106,11 @@ Placeholders work in `send`, `options`, `[vars]`, `[env.NAME]` and the credentia
 
 | Key | Meaning |
 |---|---|
-| `type` | `basic` or `digest`, for `user` and `password`. `command` and `token` are always `bearer`. |
+| `type` | `basic`, `digest` or `aws`, for `user` and `password`. `command` and `token` are always `bearer`. |
 | `command` | A shell command that prints a [token](tokens) |
 | `expires` | How long to use that token, such as `50m`. Without it, until the server answers `401`. |
 | `token` | A token that does not change |
-| `user`, `password` | The credentials for `basic` and `digest` |
+| `user`, `password` | The credentials for `basic` and `digest`, or the access key and the secret key for `aws` |
 
 ## [request.NAME.expect]
 

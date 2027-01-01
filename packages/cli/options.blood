@@ -10,7 +10,7 @@ priv enum Scope { Both, Send, Load }
 priv enum Opt {
     Help, Version,
     Json, Form, Multipart, Boundary, Raw, Compress, Chunked,
-    DefaultScheme, PathAsIs, Auth, AuthType, Timeout, ConnectTimeout, Verify, Insecure, Proxy, UnixSocket, Http2, IgnoreStdin,
+    DefaultScheme, PathAsIs, Auth, AuthType, AwsScope, AwsToken, Timeout, ConnectTimeout, Verify, Insecure, Proxy, UnixSocket, Http2, IgnoreStdin,
     Pretty, Print, Headers, Body, Meta, Verbose, All, Stream, Output, Download, Continue, Quiet, Offline, Curl,
     Select, Follow, MaxRedirects, CheckStatus, Session, SessionReadOnly,
     Sorted, Unsorted, FormatOptions, ResponseCharset, ResponseMime, MaxHeaders, IgnoreNetrc,
@@ -21,7 +21,7 @@ priv enum Opt {
 /// `long` or `short` is empty where there is none. `value` says whether the option takes one.
 priv struct Spec { opt: Opt, long: str, short: str = "", value: bool = false, scope: Scope = .Both }
 
-priv const SPECS: [Spec; 79] = [
+priv const SPECS: [Spec; 81] = [
     Spec { opt: .Help, long: "--help" },
     Spec { opt: .Help, long: "", short: "-h", scope: .Load },
     Spec { opt: .Version, long: "--version" },
@@ -37,6 +37,8 @@ priv const SPECS: [Spec; 79] = [
     Spec { opt: .PathAsIs, long: "--path-as-is" },
     Spec { opt: .Auth, long: "--auth", short: "-a", value: true },
     Spec { opt: .AuthType, long: "--auth-type", short: "-A", value: true },
+    Spec { opt: .AwsScope, long: "--aws-sigv4", value: true },
+    Spec { opt: .AwsToken, long: "--aws-session", value: true },
     Spec { opt: .Timeout, long: "--timeout", value: true },
     Spec { opt: .Timeout, long: "", short: "-t", value: true, scope: .Load },
     Spec { opt: .ConnectTimeout, long: "--connect-timeout", value: true },
@@ -106,7 +108,7 @@ priv const SPECS: [Spec; 79] = [
 /// An option of HTTPie or oha that Bloodrush doesn't have, and what to do instead.
 priv struct Missing { name: str, instead: str = "", scope: Scope = .Both }
 
-priv const MISSING: [Missing; 32] = [
+priv const MISSING: [Missing; 30] = [
     Missing { name: "--style" }, Missing { name: "-s" },
     Missing { name: "--history-print" }, Missing { name: "-P" },
     Missing { name: "--ssl", instead: "connections always use TLS 1.3" },
@@ -125,7 +127,6 @@ priv const MISSING: [Missing; 32] = [
     Missing { name: "-F", instead: "use --multipart with name=value and name@path", scope: .Load },
     Missing { name: "--proxy-http-version", scope: .Load }, Missing { name: "--proxy-http2", scope: .Load },
     Missing { name: "--http-version", instead: "use --http2 for HTTP/2", scope: .Load },
-    Missing { name: "--aws-session", scope: .Load }, Missing { name: "--aws-sigv4", scope: .Load },
     Missing { name: "--disable-compression", instead: "write Accept-Encoding: after the URL to leave the header out", scope: .Load },
     Missing { name: "--redirect", instead: "use --follow and --max-redirects", scope: .Load }, Missing { name: "-r", instead: "use --follow and --max-redirects", scope: .Load },
     Missing { name: "--no-pre-lookup", scope: .Load },
@@ -137,7 +138,7 @@ priv const MISSING: [Missing; 32] = [
 priv enum BodyKind { Auto, Json, Form, Multipart }
 
 @derive(Copy, Eq, Show)
-priv enum AuthType { Basic, Digest, Bearer }
+priv enum AuthType { Basic, Digest, Bearer, Aws }
 
 /// `--connect-to HOST:PORT:TO_HOST:TO_PORT`.
 priv struct Detour { host: str, port: str, to: str, to_port: str }
@@ -155,6 +156,9 @@ priv struct Settings {
     path_as_is: bool = false,
     auth: Option<str> = .None,
     auth_type: Option<AuthType> = .None,
+    /// Region and service, empty where the host says it.
+    aws_scope: Option<(str, str)> = .None,
+    aws_token: Option<str> = .None,
     timeout: u64 = 0,
     connect_timeout: u64 = 5_000_000_000,
     verify: bool = true,
@@ -359,8 +363,18 @@ priv fn apply(mut s: Settings, opt: Opt, name: str, value: str) fails { Usage } 
             "basic" => AuthType.Basic,
             "digest" => AuthType.Digest,
             "bearer" => AuthType.Bearer,
-            _ => { fail invalid(name, value, "basic, digest or bearer") }
+            "aws" => AuthType.Aws,
+            _ => { fail invalid(name, value, "basic, digest, bearer or aws") }
         }),
+        .AwsScope => {
+            let parts = std.text.split(value, ":")
+            if parts.len() < 2 || parts.len() > 4 || parts[0] != "aws" || parts[1] != "amz" || !is_header_value(value) || value.contains("/") || value.contains(" ") {
+                fail invalid(name, value, "aws:amz:REGION:SERVICE")
+            }
+            s.aws_scope = .Some((if parts.len() > 2 { parts[2].clone() } else { "" }, if parts.len() > 3 { parts[3].clone() } else { "" }))
+            s.auth_type = .Some(AuthType.Aws)
+        }
+        .AwsToken => s.aws_token = .Some(value.clone()),
         .Timeout => s.timeout = time_value(name, value)?,
         .ConnectTimeout => s.connect_timeout = time_value(name, value)?,
         .Verify => match std.text.ascii_lower_str(value) {
@@ -508,6 +522,8 @@ priv fn reset(mut s: Settings, opt: Opt) {
         .DefaultScheme => s.default_scheme = d.default_scheme.clone(),
         .PathAsIs => s.path_as_is = false,
         .Auth => s.auth = .None,
+        .AwsScope => s.aws_scope = .None,
+        .AwsToken => s.aws_token = .None,
         .AuthType => s.auth_type = .None,
         .Timeout => s.timeout = d.timeout,
         .ConnectTimeout => s.connect_timeout = d.connect_timeout,

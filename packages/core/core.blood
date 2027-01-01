@@ -68,7 +68,12 @@ pub struct Timing { pub dns: u64 = 0, pub connect: u64 = 0, pub tls: u64 = 0, pu
 pub struct Response { pub head: Head, pub body: Vec<u8>, pub timing: Timing }
 
 @derive(Eq, Show)
-pub enum Auth { None, Basic { user: str, password: str }, Digest { user: str, password: str }, Bearer { token: str } }
+pub enum Auth { None, Basic { user: str, password: str }, Digest { user: str, password: str }, Bearer { token: str }, Aws(Aws) }
+
+/// Credentials for AWS Signature Version 4, and what they sign for. `token` is that of a temporary login, or empty;
+/// `area` is the region.
+@derive(Eq, Show)
+pub struct Aws { pub key: str, pub secret: str, pub token: str = "", pub area: str, pub service: str }
 
 /// Connection settings. Times are nanoseconds, 0 is no limit.
 pub struct Transport {

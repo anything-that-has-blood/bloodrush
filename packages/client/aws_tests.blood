@@ -1,0 +1,85 @@
+/// The published test suite of AWS for Signature Version 4, and the examples of the S3 documentation.
+namespace rush.client
+
+priv fn a_request(method: str, target: str, headers: [(str, str)], body: str) -> rush.core.Request {
+    let out: Vec<rush.core.Header> = [rush.core.Header { name: "Host", value: "example.amazonaws.com" }]
+    for h in headers { out.push(rush.core.Header { name: h.0.clone(), value: h.1.clone() }) }
+    rush.core.Request { method: method.clone(), url: rush.core.Url { scheme: .Https, host: "example.amazonaws.com", port: 443, target: target.clone() }, headers: out, body: std.bytes.of_str(body) }
+}
+
+priv const SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+priv fn a_time(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) catch { _ => std.time.Timestamp { ns: 0 } } }
+
+priv fn signature(r: rush.core.Request) -> str {
+    let signed = r.clone()
+    aws_sign(mut signed, rush.core.Aws { key: "AKIDEXAMPLE", secret: SECRET, area: "us-east-1", service: "service" }, a_time("2015-08-30T12:36:00Z"))
+    let value = rush.core.header(signed.headers, "authorization") ?? ""
+    value[(value.find("Signature=") ?? 0) + 10..].clone()
+}
+
+test "requests of the AWS test suite get the published signatures" {
+    assert signature(a_request("GET", "/", [], "")) == "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    assert signature(a_request("GET", "", [], "")) == "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    assert signature(a_request("POST", "/", [], "")) == "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+    assert signature(a_request("GET", "/?Param2=value2&Param1=value1", [], "")) == "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+    assert signature(a_request("POST", "/", [("Content-Type", "application/x-www-form-urlencoded")], "Param1=value1")) == "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
+}
+
+test "the path is signed without empty parts and dots" {
+    let plain = signature(a_request("GET", "/", [], ""))
+    assert signature(a_request("GET", "/./", [], "")) == plain
+    assert signature(a_request("GET", "//", [], "")) == plain
+    assert signature(a_request("GET", "/example/..", [], "")) == plain
+    assert canonical_path("/a//b/./c/../d/", "service") == "/a/b/d/"
+    assert canonical_path("/a%20b", "service") == "/a%2520b"
+    assert canonical_path("/a//b/./c d/", "s3") == "/a//b/./c%20d/"
+    assert canonical_path("/a%20b(1)", "s3") == "/a%20b%281%29"
+}
+
+test "the query is signed in order and encoded one way" {
+    assert canonical_query("b=2&a=1&a=0&c") == "a=0&a=1&b=2&c="
+    assert canonical_query("q=a+b&x=%7e%2f!&&y=1=2") == "q=a%20b&x=~%2F%21&y=1%3D2"
+}
+
+test "headers are signed in order, with one space, and without those that change on the way" {
+    let r = a_request("GET", "/", [("X-B", "  a   b "), ("Accept", "*/*"), ("X-A", "1"), ("x-b", "2"), ("User-Agent", "x")], "")
+    let (text, names) = canonical_request(r, "hash", "service")
+    assert names == "host;x-a;x-b"
+    assert text == "GET\n/\n\nhost:example.amazonaws.com\nx-a:1\nx-b:a b,2\n\nhost;x-a;x-b\nhash"
+}
+
+test "the S3 examples get the published signatures" {
+    let a = rush.core.Aws { key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", area: "us-east-1", service: "s3" }
+    let at = a_time("2013-05-24T00:00:00Z")
+    let r = a_request("GET", "/test.txt", [("Range", "bytes=0-9")], "")
+    r.headers[0].value = "examplebucket.s3.amazonaws.com"
+    aws_sign(mut r, a, at)
+    assert rush.core.header(r.headers, "authorization") == .Some("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    let list = a_request("GET", "/?max-keys=2&prefix=J", [], "")
+    list.headers[0].value = "examplebucket.s3.amazonaws.com"
+    aws_sign(mut list, a, at)
+    assert (rush.core.header(list.headers, "authorization") ?? "").ends_with("34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+test "signing again replaces the signature, and a token is signed too" {
+    let a = rush.core.Aws { key: "K", secret: "S", token: "T", area: "us-east-1", service: "s3" }
+    let once = a_request("PUT", "/x", [], "body")
+    aws_sign(mut once, a, a_time("2026-01-01T00:00:00Z"))
+    let twice = a_request("PUT", "/x", [], "body")
+    aws_sign(mut twice, a, a_time("2025-01-01T00:00:00Z"))
+    aws_sign(mut twice, a, a_time("2026-01-01T00:00:00Z"))
+    assert once.headers.len() == 5 && twice.headers.len() == 5
+    assert rush.core.header(once.headers, "authorization") == rush.core.header(twice.headers, "authorization")
+    assert (rush.core.header(once.headers, "authorization") ?? "").contains("x-amz-security-token")
+    let open = a_request("PUT", "/x", [("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")], "body")
+    aws_sign(mut open, a, a_time("2026-01-01T00:00:00Z"))
+    assert rush.core.header(open.headers, "x-amz-content-sha256") == .Some("UNSIGNED-PAYLOAD")
+}
+
+test "a redirect to another server takes no AWS headers along" {
+    let r = a_request("GET", "/", [], "")
+    aws_sign(mut r, rush.core.Aws { key: "K", secret: "S", token: "T", area: "us-east-1", service: "s3" }, a_time("2026-01-01T00:00:00Z"))
+    let .Some(to) = redirect(r, rush.core.Head { version: .Http11, status: 307, reason: "", headers: [rush.core.Header { name: "Location", value: "https://elsewhere.example/" }] }) else { assert false; return }
+    for h in to.headers { assert !std.text.ascii_lower_str(h.name).starts_with("x-amz-") && !h.name.eq_ignore_ascii_case("authorization") }
+}

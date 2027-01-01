@@ -213,6 +213,7 @@ pub fn answer(s: Seen) -> Reply {
             if s.header("Authorization") == .Some("Bearer $second") { json(200, "{\"authenticated\":true}") }
             else { text(401, "no\n").with("WWW-Authenticate", "Bearer") }
         },
+        "aws" => aws(s, second, third),
         "digest-auth" => digest(s, second, third),
         "cookies" => cookies(s, second),
         "sse" => {
@@ -352,6 +353,24 @@ priv fn digest(s: Seen, user: str, password: str) -> Reply {
     let right = field_of(field, "username") == user && field_of(field, "uri") == s.target && field_of(field, "opaque") == "5ccc069c" && field_of(field, "response") == want
     let complete = !with_qop || (field_of(field, "qop") == "auth" && field_of(field, "nc").len() == 8 && field_of(field, "nc") != "00000000" && !field_of(field, "cnonce").is_empty())
     if right && complete { json(200, "{\"authenticated\":true}") } else { refused }
+}
+
+/// AWS Signature Version 4 of AKID with the secret `s3cret`, for what arrived. Path and query have to be in the signed form already.
+priv fn aws(s: Seen, area: str, service: str) -> Reply {
+    let given = s.header("Authorization") ?? ""
+    let time = s.header("X-Amz-Date") ?? ""
+    if !given.starts_with("AWS4-HMAC-SHA256 ") || time.len() != 16 { return text(403, "no signature\n") }
+    let field = directives(given[17..given.len()])
+    let names = field_of(field, "SignedHeaders")
+    let lines = ""
+    for name in std.text.split(names, ";") { lines.push("$name:${s.header(name) ?? ""}\n") }
+    let path = s.path()
+    let sum = hash(true, "${s.method}\n$path\n${s.query_text()}\n$lines\n$names\n${std.enc.hex_str(std.crypto.sha256(s.body))}")
+    let reach = "${time[0..8]}/$area/$service/aws4_request"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4s3cret"), std.bytes.of_str(time[0..8].clone()))
+    for part in [area.clone(), service.clone(), "aws4_request", "AWS4-HMAC-SHA256\n$time\n$reach\n$sum"] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(part)) }
+    let right = field_of(field, "Credential") == "AKID/$reach" && field_of(field, "Signature") == std.enc.hex_str(key) && names.contains("host") && names.contains("x-amz-date")
+    if right { json(200, "{\"signed\":\"$names\"}") } else { text(403, "wrong signature\n") }
 }
 
 priv fn field_of(fields: Map<str, str>, name: str) -> str { fields.lookup(name) ?? "" }

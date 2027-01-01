@@ -92,6 +92,7 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
     let printer = open_printer(plan.output)?
     defer Printer.close(move printer)
     if plan.offline {
+        sign(mut plan.request, plan.auth)
         print_request(mut printer, plan.request, plan)?
         return 0
     }
@@ -163,6 +164,7 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
     loop {
         // With a token out of the vault this waits for the answer, because a refused token is not worth a word.
         let early = !(token is .Some(t) && t.renewable)
+        sign(mut request, plan.auth)
         if from_environment { plan.transport.proxy = proxy_of_environment(request.url) }
         if plan.show_all && early { print_request(mut printer, request, plan)? }
         if until < std.u64.MAX {
@@ -192,6 +194,11 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
         e.close()
         request = n.clone()
     }
+}
+
+/// AWS wants a signature of its own for every request, made when it is sent.
+priv fn sign(mut request: rush.core.Request, auth: rush.core.Auth) needs { std.sys.Clock } {
+    if auth is .Aws(a) { rush.client.aws_sign(mut request, a, std.sys.Clock.wall()) }
 }
 
 /// The same request with a new token, if the server refused the one out of the vault. That happens once. A request that

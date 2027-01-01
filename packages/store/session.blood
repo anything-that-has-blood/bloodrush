@@ -93,7 +93,10 @@ priv fn apply_at(mut s: Session, mut request: rush.core.Request, mut auth: rush.
         s.headers.push(h)
     }
 
-    if !(auth is .None) {
+    if auth is .Aws(_) {
+        // Its keys belong to an account, not to a server, so they aren't kept.
+        s.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
+    } else if !(auth is .None) {
         s.auth = auth.clone()
         s.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
     } else if !(s.auth is .None) && !is_given(s.given, "authorization") {
@@ -117,7 +120,7 @@ pub fn authorize(mut request: rush.core.Request, auth: rush.core.Auth) {
     let value = match auth {
         .Basic { user, password } => "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}",
         .Bearer { token } => "Bearer $token",
-        .Digest { .. } | .None => return,
+        .Digest { .. } | .Aws(_) | .None => return,
     }
     request.headers.retain { h => !h.name.eq_ignore_ascii_case("authorization") }
     request.headers.push(rush.core.Header { name: "Authorization", value })
@@ -197,7 +200,7 @@ priv fn is_kept(name: str) -> bool {
 priv fn write_session(s: Session, mut out: std.bytes.Bytes) {
     out.push_str("{\n    \"__meta__\": {\n        \"about\": \"Bloodrush session file\"\n    },\n    \"auth\": ")
     let (kind, raw) = match s.auth {
-        .None => ("", ""),
+        .None | .Aws(_) => ("", ""),
         .Basic { user, password } => ("basic", "$user:$password"),
         .Digest { user, password } => ("digest", "$user:$password"),
         .Bearer { token } => ("bearer", token.clone()),

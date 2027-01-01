@@ -1,15 +1,25 @@
-/// Requests that depend on a response: the answer to a Digest challenge, and where a redirect leads. All others are made
-/// before the run.
+/// Requests that depend on a response or on the time: the answer to a Digest challenge, where a redirect leads, and
+/// signatures for AWS. All others are made before the run.
 namespace rush.load
 
 struct Follow { load: rush.core.Load }
 
-/// None when every response is the last one of its request.
+/// A signature for AWS is valid for 15 minutes. A new one for each request would cost more than sending it.
+const SIGNED_FOR: u64 = 60_000_000_000
+
+/// None when all requests can be made before the run and every response is the last one of its request.
 fn follow_of(load: rush.core.Load) -> Option<Follow> {
-    if load.auth is .Digest { .. } || load.max_redirects > 0 { .Some(Follow { load: load.clone() }) } else { .None }
+    if load.auth is .Digest { .. } || load.auth is .Aws(_) || load.max_redirects > 0 { .Some(Follow { load: load.clone() }) } else { .None }
 }
 
 fn Follow.request(f: Follow, which: u64) -> rush.core.Request { if which == 0 { f.load.request.clone() } else { f.load.more[which - 1].clone() } }
+
+fn Follow.is_aws(f: Follow) -> bool { f.load.auth is .Aws(_) }
+
+/// Signs `r` for now, if that is what the server wants.
+fn Follow.sign(f: Follow, mut r: rush.core.Request) needs { std.sys.Clock } {
+    if f.load.auth is .Aws(a) { rush.client.aws_sign(mut r, a, std.sys.Clock.wall()) }
+}
 
 /// What answers the challenge in `notes`, if there is one that can be answered.
 fn Follow.signer(f: Follow, notes: [rush.core.Header]) -> Option<rush.client.Signer> needs { std.sys.Random } {

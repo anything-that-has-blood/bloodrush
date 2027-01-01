@@ -177,6 +177,8 @@ priv linear struct Worker {
     tunnel: Option<rush.client.Tunnel>,
     payloads: Vec<std.bytes.Bytes>,
     follow: Option<Follow>,
+    /// Until when each of `payloads` has a good signature for AWS.
+    signed: Vec<u64>,
     control: std.sync.Shared<Control>,
     out: std.sync.Sink<Message>,
     poll: std.sys.Poller,
@@ -211,8 +213,9 @@ fn work(move job: Job) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.
         return
     } }
     let sealed = client is .Some(_)
+    let signed = Vec.filled(payloads.len(), 0u64)
     let w = Worker {
-        plan, address: move address, tunnel: move tunnel, payloads: move payloads, follow: move follow, control: move control, out: move out, poll: move poll,
+        signed: move signed, plan, address: move address, tunnel: move tunnel, payloads: move payloads, follow: move follow, control: move control, out: move out, poll: move poll,
         conns: Vec.with_capacity<Conn>(plan.connections), free: std.VecDeque.with_capacity<u64>(plan.connections + 1), busy: 0,
         rx: std.bytes.Bytes.with_capacity(if sealed { RX_BYTES + RECORD_BYTES } else { RX_BYTES }), client: move client,
         plain: if sealed { std.bytes.Bytes.with_capacity(RX_BYTES + RECORD_BYTES) } else { std.bytes.Bytes.new() }, rows: std.bytes.Bytes.new(), stats: Stats.new(),
@@ -323,7 +326,7 @@ priv fn Worker.begin(mut w: Worker, i: u64, started: u64, turn: u64, now: u64) n
     w.conns[i].started = started
     w.conns[i].began = now
     w.conns[i].which = turn % w.payloads.len()
-    if w.follow is .Some(_) { w.sign_first(i) }
+    if w.follow is .Some(_) { w.sign_again(w.conns[i].which, now); w.sign_first(i) }
     w.conns[i].size = if w.conns[i].own.is_empty() { w.payloads[w.conns[i].which].len() } else { w.conns[i].own.len() }
     w.conns[i].sent = 0
     w.conns[i].first_byte = 0
@@ -338,7 +341,7 @@ priv fn Worker.begin(mut w: Worker, i: u64, started: u64, turn: u64, now: u64) n
 }
 
 /// Signs a new request if the server has sent a challenge before.
-priv fn Worker.sign_first(mut w: Worker, i: u64) {
+priv fn Worker.sign_first(mut w: Worker, i: u64) needs { std.sys.Clock } {
     w.conns[i].moved = .None
     w.conns[i].hops = 0
     w.conns[i].answered = false
@@ -346,10 +349,26 @@ priv fn Worker.sign_first(mut w: Worker, i: u64) {
     if w.conns[i].signer is .Some(_) { let _ = w.write_own(i) }
 }
 
+/// Signs request `which` for AWS, if its signature is none of the last minute.
+priv fn Worker.sign_again(mut w: Worker, which: u64, now: u64) needs { std.sys.Clock } {
+    let .Some(f) = w.follow else { return }
+    if !f.is_aws() || now < w.signed[which] { return }
+    let r = f.request(which)
+    f.sign(mut r)
+    let .Some(bytes) = f.bytes(r, .None) else { return }
+    // Connections in the middle of the old one finish with that.
+    for k in 0..w.conns.len() {
+        if w.conns[k].link != .Ready && w.conns[k].which == which && w.conns[k].own.is_empty() && w.conns[k].sent < w.conns[k].size { w.conns[k].own = w.payloads[which].clone() }
+    }
+    w.payloads[which] = move bytes
+    w.signed[which] = now.saturating_add(SIGNED_FOR)
+}
+
 /// Puts the request into `own`, signed if there is a challenge to answer. False if it can't be sent.
-priv fn Worker.write_own(mut w: Worker, i: u64) -> bool {
+priv fn Worker.write_own(mut w: Worker, i: u64) -> bool needs { std.sys.Clock } {
     let .Some(f) = w.follow else { return false }
     let r = match w.conns[i].moved { .Some(to) => to.clone(), .None => f.request(w.conns[i].which) }
+    f.sign(mut r)
     let signer = std.mem.replace(mut w.conns[i].signer, .None)
     let sign: Option<str> = .None
     if move signer is .Some(s) {

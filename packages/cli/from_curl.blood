@@ -2,11 +2,11 @@ namespace rush.cli
 
 /// The options of curl that can be converted: the long and the short name, whether it takes a value, and the option of Bloodrush
 /// that does the same. Without that, `Import.apply` knows what to do, or there is nothing to do.
-priv const CURL: [(str, str, bool, str); 50] = [
+priv const CURL: [(str, str, bool, str); 51] = [
     ("--url", "", true, ""), ("--request", "-X", true, ""), ("--head", "-I", false, ""), ("--get", "-G", false, ""), ("--globoff", "-g", false, ""),
     ("--header", "-H", true, ""), ("--user-agent", "-A", true, ""), ("--referer", "-e", true, ""), ("--cookie", "-b", true, ""),
     ("--range", "-r", true, ""), ("--user", "-u", true, ""), ("--oauth2-bearer", "", true, ""), ("--basic", "", false, ""),
-    ("--digest", "", false, ""), ("--data", "-d", true, ""), ("--data-ascii", "", true, ""), ("--data-raw", "", true, ""),
+    ("--digest", "", false, ""), ("--aws-sigv4", "", true, "--aws-sigv4"), ("--data", "-d", true, ""), ("--data-ascii", "", true, ""), ("--data-raw", "", true, ""),
     ("--data-binary", "", true, ""), ("--data-urlencode", "", true, ""), ("--json", "", true, ""), ("--form", "-F", true, ""),
     ("--form-string", "", true, ""), ("--http2", "", false, ""), ("--http2-prior-knowledge", "", false, "--http2"), ("--http1.1", "", false, ""), ("--location", "-L", false, "-F"),
     ("--max-redirs", "", true, "--max-redirects"), ("--max-time", "-m", true, "--timeout"), ("--connect-timeout", "", true, "--connect-timeout"),
@@ -95,7 +95,7 @@ priv fn words_of_curl(args: [str]) -> Vec<str> fails { Usage } {
     read_options(words, .Send, false, mut s, mut rest)?
     let line = read_words(rest, .Send)?
     let address = parse_address(line.url, "http", s.path_as_is)?
-    let _ = read_auth(s, address.user)?
+    let _ = read_auth(s, address.user, address.url.host, AwsDefaults {})?
     let _ = pick_proxy(s.proxies, address.url.scheme)?
     words
 }
@@ -136,7 +136,7 @@ priv fn Import.apply(mut c: Import, option: str, to: str, value: str) fails { Us
         "--form" | "--form-string" => c.add_field(value, option == "--form-string")?,
         "--data" | "--data-ascii" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--json" => c.add_data(option, value)?,
         "--output" => { if value != "-" { push_option(mut c.options, to, value) } }
-        "--max-redirs" | "--max-time" | "--connect-timeout" | "--cacert" | "--proxy" | "--unix-socket" => push_option(mut c.options, to, value),
+        "--max-redirs" | "--max-time" | "--connect-timeout" | "--cacert" | "--proxy" | "--unix-socket" | "--aws-sigv4" => push_option(mut c.options, to, value),
         _ => { if !to.is_empty() && !c.options.contains(to) { c.options.push(to.clone()) } }
     }
 }

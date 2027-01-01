@@ -62,6 +62,6 @@ bloodrush load POST :8080/users X-Team:core name=Ada
 - `--insecure`: certificates are always verified. `--verify=PATH` replaces `--cacert`, and trusts only that file.
 - TLS 1.2, HTTP/3 and client certificates
 - `--proxy-http2`: HTTP/2 to the proxy itself. HTTP/2 to the server works through a proxy.
-- AWS signatures, `--db-url` and `--no-pre-lookup`
+- `--db-url` and `--no-pre-lookup`
 
 An option that is not available is refused with a message, never ignored.

@@ -75,7 +75,9 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | Option | Meaning |
 |---|---|
 | `--auth=USER[:PASSWORD]`, `-a` | The credentials, or the token with `bearer`. Asks for a missing password in a terminal. |
-| `--auth-type=TYPE`, `-A` | `basic`, `digest` or `bearer` |
+| `--auth-type=TYPE`, `-A` | `basic`, `digest`, `bearer` or `aws` |
+| `--aws-sigv4=aws:amz:REGION:SERVICE` | Signs for [AWS](authentication#aws-signatures). Only needed if the host name does not contain the region and the service. |
+| `--aws-session=TOKEN` | The session token of temporary AWS credentials |
 | `--ignore-netrc` | Takes no credentials from [`.netrc`](authentication#passwords-from-netrc) |
 | `--session=NAME` | Uses and updates a session |
 | `--session-read-only=NAME` | Uses a session without updating it |
