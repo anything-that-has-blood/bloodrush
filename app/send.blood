@@ -41,8 +41,7 @@ priv fn open_printer(o: rush.core.Output) -> Printer needs { std.sys.Stdio, std.
     Printer { place: move place, style: rush.render.Style { options: o.format, ..rush.render.Style.new(o.pretty, on_terminal, is_no_color()) }, apart: false }
 }
 
-priv fn print_request(mut p: Printer, r: rush.core.Request, plan: rush.core.Send) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
-    let parts = plan.output.parts
+priv fn print_request(mut p: Printer, r: rush.core.Request, plan: rush.core.Send, parts: rush.core.Parts) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
     if !parts.request_head && !parts.request_body { return }
     let out = std.bytes.Bytes.new()
     if p.apart { out.push_str("\n\n") }
@@ -93,7 +92,7 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
     defer Printer.close(move printer)
     if plan.offline {
         sign(mut plan.request, plan.auth)
-        print_request(mut printer, plan.request, plan)?
+        print_request(mut printer, plan.request, plan, plan.output.parts)?
         return 0
     }
     let busy = Busy.start("Waiting for ${start.host}:${start.port}", std.sys.Stdio.is_tty(2) && plan.output.quiet == 0)
@@ -120,16 +119,16 @@ fn send(mut plan: rush.core.Send, mut token: Option<Token>) -> u8 needs { std.sy
     }
 
     if plan.session.is_some() { rush.store.save(session) catch { x => fail .Store(x) } }
-    if !plan.show_all { print_request(mut printer, request, plan)? }
+    if !plan.show_all { print_request(mut printer, request, plan, plan.output.parts)? }
     let code = status_code(head.status, plan)
     let refused = code != 0 && (plan.output.quiet == 1 || !std.sys.Stdio.is_tty(1))
     if plan.output.quiet < 2 && (refused || (head.status >= 400 && plan.output.select.is_some())) {
         say_warning(printable("HTTP ${head.status} ${head.reason}"))
     }
     if plan.output.select is .Some(path) { show_selected(printer, mut e, path, busy)? }
-    else if !plan.output.download { show(mut printer, mut e, plan, busy)? }
+    else if !plan.output.download { show(mut printer, mut e, plan, plan.output.parts, busy)? }
     else {
-        show_head(mut printer, head, plan)?
+        show_head(mut printer, head, plan.output.parts)?
         // 416 can mean that the file is complete; `begin` knows.
         if code == 0 || head.status == 416 { download(mut e, plan, busy, start, target, have)?; code = 0 }
         else if have > 0 { say_error("the server answered ${head.status}, so the file was left as it is") }
@@ -162,11 +161,12 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
     let hops = 0u32
     let answered = false
     loop {
-        // With a token out of the vault this waits for the answer, because a refused token is not worth a word.
-        let early = !(token is .Some(t) && t.renewable)
+        // With a token out of the vault this waits for the answer, because a refused token is not worth a word. And so it
+        // does if the last request is shown in another way than those before it.
+        let early = !(token is .Some(t) && t.renewable) && plan.output.history.is_none()
         sign(mut request, plan.auth)
         if from_environment { plan.transport.proxy = proxy_of_environment(request.url) }
-        if plan.show_all && early { print_request(mut printer, request, plan)? }
+        if plan.show_all && early { print_request(mut printer, request, plan, plan.output.parts)? }
         if until < std.u64.MAX {
             let left = std.num.max(until.saturating_sub(std.sys.Clock.now()), 1)
             plan.transport.timeout = if plan.transport.timeout == 0 { left } else { std.num.min(plan.transport.timeout, left) }
@@ -187,10 +187,13 @@ priv fn answer(mut request: rush.core.Request, mut plan: rush.core.Send, mut ses
             request = again.clone()
             continue
         }
-        if plan.show_all && !early { print_request(mut printer, request, plan)? }
-        let next = next_request(request, head, mut plan, session, mut hops, mut answered)?
+        // With too many redirects, the last request is still shown before the error.
+        let found = try next_request(request, head, mut plan, session, mut hops, mut answered)
+        let parts = if found is .Ok(n) && n.is_none() { plan.output.parts } else { plan.output.history ?? plan.output.parts }
+        if plan.show_all && !early { print_request(mut printer, request, plan, parts)? }
+        let next = match move found { .Ok(n) => move n, .Err(x) => fail move x }
         let .Some(n) = next else { return move e }
-        if plan.show_all { show(mut printer, mut e, plan, busy)? }
+        if plan.show_all { show(mut printer, mut e, plan, parts, busy)? }
         e.close()
         request = n.clone()
     }
@@ -248,8 +251,8 @@ fn status_code(status: u16, plan: rush.core.Send) -> u8 {
     if status >= 300 && status < 400 && !plan.follow { 3 } else if status >= 400 && status < 500 { 4 } else if status >= 500 && status < 600 { 5 } else { 0 }
 }
 
-priv fn show_head(mut p: Printer, head: rush.core.Head, plan: rush.core.Send) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
-    if !plan.output.parts.head { return }
+priv fn show_head(mut p: Printer, head: rush.core.Head, parts: rush.core.Parts) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    if !parts.head { return }
     let out = std.bytes.Bytes.new()
     if p.apart { out.push_str("\n\n") }
     p.apart = false
@@ -259,10 +262,9 @@ priv fn show_head(mut p: Printer, head: rush.core.Head, plan: rush.core.Send) ne
 
 /// Prints the parts of the response that are asked for, and reads no more of the body than that needs. The caller
 /// closes `e`.
-priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, busy: Busy) needs { std.sys.Host } fails { Failure } {
-    let parts = plan.output.parts
+priv fn show(mut p: Printer, mut e: rush.client.Exchange, plan: rush.core.Send, parts: rush.core.Parts, busy: Busy) needs { std.sys.Host } fails { Failure } {
     let head = e.head().clone()
-    show_head(mut p, head, plan)?
+    show_head(mut p, head, parts)?
     if !parts.body && !parts.meta { return }
     if p.apart { p.put("\n\n")? }
     let content_type = rush.render.shown_type(rush.core.header(head.headers, "content-type") ?? "", plan.output.mime, plan.output.charset)

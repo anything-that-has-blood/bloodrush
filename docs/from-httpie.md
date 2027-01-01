@@ -35,10 +35,9 @@ Bloodrush does not read the configuration of HTTPie. Session files have the same
 
 - Plugins, and the authentication types that they add
 - Client certificates, and the options `--ssl` and `--ciphers`
-- `--style`: colors are those of the terminal
-- `--response-charset` with other values than `utf-8`, `latin1` and `windows-1252`
-- `--format-options=xml.indent`
-- `--history-print`, `--debug` and `--traceback`
+- Styles other than `auto`, `monokai`, `solarized`, `dracula` and `gruvbox`
+- `--response-charset` with charsets of more than one byte other than `utf-8`, such as `shift_jis`
+- `--debug` and `--traceback`
 
 An option that is not available is refused with a message, never ignored.
 

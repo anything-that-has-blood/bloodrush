@@ -115,7 +115,7 @@ priv fn scan_json(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
             let tone: Tone = if b == '-' || std.text.is_ascii_digit(b) { .Number } else { .Literal }
             let valid = if tone is .Number { is_json_number(word) } else { is_json_literal(word) }
             if !valid { return false }
-            if style.color { out.push_str(code(tone)) }
+            if style.color { out.push_str(code(tone, style.options.theme)) }
             out.push_bytes(word)
             if style.color { out.push_str(RESET) }
             at = end
@@ -168,7 +168,7 @@ priv fn is_json_number(w: [u8]) -> bool {
 
 /// Appends the string that starts at `at` and moves `at` behind it.
 priv fn push_json_string(text: [u8], mut at: u64, tone: Tone, style: Style, mut out: std.bytes.Bytes) -> bool {
-    if style.color { out.push_str(code(tone)) }
+    if style.color { out.push_str(code(tone, style.options.theme)) }
     out.push_byte('"')
     at += 1
     while true {

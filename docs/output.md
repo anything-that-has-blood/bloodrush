@@ -10,7 +10,7 @@ bloodrush --verbose PATCH :8080/users/7 age:=37
 ```http
 PATCH /users/7 HTTP/1.1
 Host: localhost:8080
-User-Agent: bloodrush/0.7.0
+User-Agent: bloodrush/0.8.0
 Accept-Encoding: gzip, deflate
 Accept: application/json, */*;q=0.5
 Connection: keep-alive
@@ -59,6 +59,12 @@ This prints the headers of both and no body:
 bloodrush --print=Hh :8080/users/7
 ```
 
+`--all` also prints the requests and responses in between, such as redirects. `--history-print`, or `-P`, selects their parts separately. This prints only the headers of the redirects, and the whole last response:
+
+```sh
+bloodrush --follow --all -P h -p hb :8080/old
+```
+
 The times look like this:
 
 ```text
@@ -83,8 +89,35 @@ bloodrush --format-options=json.indent:2,json.sort_keys:true :8080/users/7
 | `json.indent` | `4` |
 | `json.sort_keys` | `false` |
 | `xml.format` | `true` |
+| `xml.indent` | `2` |
 
 `--response-mime=application/json` formats a body as JSON if the server gives it the wrong type.
+
+## Colors
+
+`--style`, or `-s`, selects the colors:
+
+```sh
+bloodrush --style=monokai :8080/users/7
+```
+
+| Style | Colors |
+|---|---|
+| `auto` | The 16 colors of the terminal, so they follow its theme. This is the default. |
+| `monokai`, `dracula`, `gruvbox` | For a dark background |
+| `solarized` | For a light or a dark background |
+
+To use a style for every request, put it into the [configuration](configuration). `--pretty=format` and the environment variable `NO_COLOR` turn colors off.
+
+## Charsets
+
+Text is converted to UTF-8 from the charset in `Content-Type`. If the server gives the wrong one or none, set it with `--response-charset`:
+
+```sh
+bloodrush --response-charset=windows-1251 :8080/old-page
+```
+
+Supported are `utf-8`, `iso-8859-1`, `-2`, `-5`, `-7`, `-9` and `-15`, `windows-1250` to `windows-1254`, and `koi8-r`.
 
 ## Print one value
 

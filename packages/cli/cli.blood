@@ -1,7 +1,7 @@
 /// The command line of Bloodrush: arguments become a complete `rush.core.Plan`, or a `Usage` that says what is wrong.
 namespace rush.cli
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 pub struct Input {
     /// Without the name of the program.
@@ -442,5 +442,6 @@ priv fn read_output(s: Settings, stdout_tty: bool) -> rush.core.Output {
         format: s.format,
         mime: s.mime.clone(),
         charset: s.charset.clone(),
+        history: s.history,
     }
 }

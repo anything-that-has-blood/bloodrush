@@ -120,7 +120,7 @@ priv fn raw_end(text: [u8], p: Piece) -> u64 {
     text.len
 }
 
-/// Indents XML by 2 and colours it. An element that has text of its own is copied as it is, since white space in it
+/// Indents XML and colours it. An element that has text of its own is copied as it is, since white space in it
 /// is part of the data. Returns false and appends nothing if the tags don't match.
 priv fn push_xml(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
     if !style.format || text.len > MAX_XML {
@@ -138,7 +138,7 @@ priv fn push_xml(text: [u8], style: Style, mut out: std.bytes.Bytes) -> bool {
         // White space between tags; text that means something is copied with its element.
         if !(p.part is .Text) {
             if p.part is .Close { depth -= 1 }
-            if out.len() > start { push_indent(mut out, depth * 2) }
+            if out.len() > start { push_indent(mut out, depth * style.options.xml_indent.to_u64()) }
             if out.len() - start > limit {
                 out.truncate(start)
                 return false

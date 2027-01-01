@@ -1,7 +1,10 @@
 namespace rush.render
 
 @derive(Copy, Eq, Show)
-priv enum Charset { Utf8, Latin1, Unknown }
+priv enum Charset { Utf8, Latin1, Table(u8), Unknown }
+
+/// Charsets with a table in `upper_half`.
+priv const TABLES: [str; 9] = ["iso-8859-2", "iso-8859-5", "iso-8859-7", "iso-8859-15", "windows-1250", "windows-1251", "windows-1253", "windows-1254", "koi8-r"]
 
 /// The charset of a Content-Type. Latin-1 is read as Windows-1252, as browsers do.
 priv fn charset_of(content_type: str) -> Charset {
@@ -15,9 +18,43 @@ priv fn charset_of(content_type: str) -> Charset {
 }
 
 priv fn match_charset(name: str) -> Charset {
-    if name == "utf-8" || name == "utf8" || name == "us-ascii" || name == "ascii" || name.is_empty() { return .Utf8 }
-    if name == "iso-8859-1" || name == "latin1" || name == "latin-1" || name == "windows-1252" || name == "cp1252" { return .Latin1 }
-    .Unknown
+    if name.is_empty() { return .Utf8 }
+    let .Some(known) = rush.core.charset_name(name) else { return .Unknown }
+    if known == "utf-8" { return .Utf8 }
+    for i in 0..TABLES.len { if TABLES[i] == known { return .Table(i.to_u8()) } }
+    .Latin1
+}
+
+/// The last characters of a charset with one byte for each: 128, or 96 where 0x80 to 0x9F are control characters.
+priv fn upper_half(name: str) -> str {
+    match name {
+        "iso-8859-2" => "\u{a0}Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u{ad}ŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙",
+        "iso-8859-5" => "\u{a0}ЁЂЃЄЅІЇЈЉЊЋЌ\u{ad}ЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя№ёђѓєѕіїјљњћќ§ўџ",
+        "iso-8859-7" => "\u{a0}‘’£€₯¦§¨©ͺ«¬\u{ad}\u{fffd}\u{2015}°±²³΄΅Ά·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ\u{fffd}ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ\u{fffd}",
+        "iso-8859-15" => "\u{a0}¡¢£€¥Š§š©ª«¬\u{ad}®¯°±²³Žµ¶·ž¹º»ŒœŸ¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ",
+        "windows-1250" => "€\u{fffd}‚\u{fffd}„…†‡\u{fffd}‰Š‹ŚŤŽŹ\u{fffd}‘’“”•–—\u{fffd}™š›śťžź\u{a0}ˇ˘Ł¤Ą¦§¨©Ş«¬\u{ad}®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙",
+        "windows-1251" => "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{fffd}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя",
+        "windows-1253" => "€\u{fffd}‚ƒ„…†‡\u{fffd}‰\u{fffd}‹\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}‘’“”•–—\u{fffd}™\u{fffd}›\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{a0}΅Ά£¤¥¦§¨©\u{fffd}«¬\u{ad}®\u{2015}°±²³΄µ¶·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ\u{fffd}ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ\u{fffd}",
+        "windows-1254" => "€\u{fffd}‚ƒ„…†‡ˆ‰Š‹Œ\u{fffd}\u{fffd}\u{fffd}\u{fffd}‘’“”•–—˜™š›œ\u{fffd}\u{fffd}Ÿ\u{a0}¡¢£¤¥¦§¨©ª«¬\u{ad}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ",
+        "koi8-r" => "─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓⌠■∙√≈≤≥\u{a0}⌡°²·÷═║╒ё╓╔╕╖╗╘╙╚╛╜╝╞╟╠╡Ё╢╣╤╥╦╧╨╩╪╫╬©юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ",
+        _ => "",
+    }
+}
+
+priv fn decode_table(bytes: [u8], name: str) -> str {
+    let table: Vec<u32> = []
+    let all = upper_half(name)
+    for c in all.chars() { let code: u32 = c; table.push(code) }
+    let first = 256 - table.len()
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for b in bytes {
+        let at = b.to_u64()
+        let code = if at >= first { table[at - first] } else { at.to_u32() }
+        if code < 0x80 { out.push_byte(code.to_u8()) }
+        else if code < 0x800 { out.push_byte((0xC0 | code >> 6).to_u8()); out.push_byte((0x80 | code & 0x3F).to_u8()) }
+        else { out.push_byte((0xE0 | code >> 12).to_u8()); out.push_byte((0x80 | code >> 6 & 0x3F).to_u8()); out.push_byte((0x80 | code & 0x3F).to_u8()) }
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// `bytes` as UTF-8. Whatever can't be read becomes U+FFFD.
@@ -27,6 +64,7 @@ priv fn decode(bytes: [u8], charset: Charset) -> str {
         std.text.push_windows_1252(mut s, bytes)
         return s
     }
+    if charset is .Table(i) { return decode_table(bytes, TABLES[i.to_u64()]) }
     std.text.from_utf8_lossy(bytes)
 }
 

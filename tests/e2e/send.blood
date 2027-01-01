@@ -66,6 +66,9 @@ fn send_cases() -> Vec<Case> {
         Case { out: ["HTTP/1.1 200"], out_not: ["401"], ..go("Digest MD5", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret"]) },
         Case { out: ["HTTP/1.1 200"], ..go("Digest SHA-256", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret?algorithm=SHA-256"]) },
         Case { out: ["HTTP/1.1 200"], ..go("Digest without qop", ["-I", "-h", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret?qop=none"]) },
+        Case { out: ["HTTP/1.1 302", "HTTP/1.1 302", "GET /echo HTTP/1.1", "\"method\""], out_not: ["GET /redirect", "HTTP/1.1 200"], ..go("--history-print", ["-I", "-F", "--all", "-P", "h", "-p", "Hb", "{http}/redirect/2"]) },
+        Case { code: 6, out: ["HTTP/1.1 302"], err: ["more than 1 redirect"], ..go("--history-print and too many redirects", ["-I", "-F", "--all", "-P", "h", "-p", "b", "--max-redirects=1", "{http}/redirect/3"]) },
+        Case { out: ["\u{1b}[38;5;"], ..go("--style", ["-I", "--pretty=colors", "--style=monokai", "{http}/json"]) },
         Case { out: ["HTTP/1.1 401", "HTTP/1.1 200"], ..go("--all shows the challenge", ["-I", "-h", "--all", "-A", "digest", "-a", "ada:secret", "{http}/digest-auth/ada/secret"]) },
         Case { out: ["HTTP/1.1 401"], at_most_ms: 3000, ..go("Digest with the wrong password asks once", ["-I", "-h", "-A", "digest", "-a", "ada:wrong", "{http}/digest-auth/ada/secret"]) },
         Case { out: ["host;x-amz-date"], ..go("AWS signature", ["-I", "--aws-sigv4=aws:amz:eu-west-1:dynamodb", "-a", "AKID:s3cret", "{http}/aws/eu-west-1/dynamodb?a=1&b=2"]) },
@@ -86,7 +89,7 @@ fn send_cases() -> Vec<Case> {
         Case { code: 1, err: ["bloodrush: error: "], ..go("chunks that are cut off", ["-I", "{http}/cut-chunked"]) },
         Case { code: 1, err: ["bloodrush: error: unknown option --folow; did you mean --follow?"], ..go("a misspelled option", ["--folow", "{http}/"]) },
         Case { code: 1, err: ["a URL is needed"], ..go("no URL", ["-I"]) },
-        Case { exact: .Some("bloodrush 0.7.0\n"), ..go("--version", ["--version"]) },
+        Case { exact: .Some("bloodrush 0.8.0\n"), ..go("--version", ["--version"]) },
         Case { out: ["Usage:", "bloodrush load"], ..go("--help", ["--help"]) },
         // Framing.
         Case { exact: .Some("until the end\n"), ..go("a body until the connection closes", ["-I", "{http}/until-close"]) },

@@ -24,21 +24,31 @@ pub fn Style.new(pretty: rush.core.Pretty, tty: bool, no_color: bool) -> Style {
 /// Nothing to do: bytes pass through.
 priv fn is_raw(s: Style) -> bool { !s.color && !s.format && !s.tty }
 
-/// The meaning of a colour. All of them are among the 16 ANSI colours, which follow the theme of the terminal.
+/// The meaning of a colour.
 @derive(Copy, Eq)
 priv enum Tone { Name, Text, Number, Literal, Tag, Quiet, Strong, Good, Moved, Warn, Bad }
 
-priv fn code(t: Tone) -> str {
-    match t {
-        .Name | .Moved => "\x1b[36m",
-        .Text | .Good => "\x1b[32m",
-        .Number | .Warn => "\x1b[33m",
-        .Literal => "\x1b[35m",
-        .Tag => "\x1b[34m",
-        .Quiet => "\x1b[90m",
-        .Strong => "\x1b[1m",
-        .Bad => "\x1b[31m",
+priv fn code(t: Tone, theme: rush.core.Theme) -> str {
+    if t == .Strong { return "\x1b[1m" }
+    // Name, Text, Number, Literal, Tag, Quiet, Good, Moved, Warn and Bad, of the 256 colours.
+    let colors: [u8; 10] = match theme {
+        .Auto => return match t {
+            .Name | .Moved => "\x1b[36m",
+            .Text | .Good => "\x1b[32m",
+            .Number | .Warn => "\x1b[33m",
+            .Literal => "\x1b[35m",
+            .Tag => "\x1b[34m",
+            .Quiet => "\x1b[90m",
+            .Strong => "\x1b[1m",
+            .Bad => "\x1b[31m",
+        },
+        .Monokai => [197, 186, 141, 81, 197, 101, 148, 81, 208, 197],
+        .Solarized => [33, 37, 125, 166, 33, 245, 64, 37, 136, 160],
+        .Dracula => [117, 228, 141, 141, 212, 103, 84, 117, 215, 203],
+        .Gruvbox => [109, 142, 175, 208, 108, 245, 142, 109, 214, 167],
     }
+    let at: u64 = match t { .Name | .Strong => 0, .Text => 1, .Number => 2, .Literal => 3, .Tag => 4, .Quiet => 5, .Good => 6, .Moved => 7, .Warn => 8, .Bad => 9 }
+    "\x1b[38;5;${colors[at]}m"
 }
 
 priv const RESET: str = "\x1b[0m"
@@ -46,7 +56,7 @@ priv const RESET: str = "\x1b[0m"
 /// Appends `text` in one colour.
 priv fn paint(mut out: std.bytes.Bytes, text: [u8], tone: Tone, style: Style) {
     if text.len == 0 { return }
-    if style.color { out.push_str(code(tone)) }
+    if style.color { out.push_str(code(tone, style.options.theme)) }
     push_text(mut out, text, style.tty)
     if style.color { out.push_str(RESET) }
 }

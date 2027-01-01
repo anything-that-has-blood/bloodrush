@@ -41,7 +41,7 @@ test "a plain URL is a GET with the default headers" {
         assert s.request.url == rush.core.Url { scheme: .Http, host: "example.org", port: 80, target: "/" }
         assert s.request.headers == [
             rush.core.Header { name: "Host", value: "example.org" },
-            rush.core.Header { name: "User-Agent", value: "bloodrush/0.7.0" },
+            rush.core.Header { name: "User-Agent", value: "bloodrush/0.8.0" },
             rush.core.Header { name: "Accept-Encoding", value: "gzip, deflate" },
             rush.core.Header { name: "Accept", value: "*/*" },
             rush.core.Header { name: "Connection", value: "keep-alive" },
@@ -464,7 +464,7 @@ test "options that are not there" {
         assert refused(["--xyzzy", "example.org"]) == "unknown option --xyzzy"
         assert refused(["-J", "example.org"]) == "unknown option -J; did you mean -j?"
         assert refused(["-é", "example.org"]) == "unknown option -é"
-        assert refused(["--style=x", "example.org"]) == "--style is not supported by Bloodrush"
+        assert refused(["--ciphers=x", "example.org"]) == "--ciphers is not supported by Bloodrush"
         assert refused(["load", "-H", "a: b", "example.org"]) == "-H is not supported by Bloodrush; write headers after the URL, as Name:value"
         assert refused(["load", "--urls-from-file", "x"]) == "--urls-from-file cannot read x: No such file or directory"
         assert refused(["-n", "5", "example.org"]) == "-n is an option of `bloodrush load`"
@@ -497,6 +497,19 @@ test "credentials for AWS" {
         assert refused(["-A", "aws", "-a", "K:S", "example.org"]).contains("aws:amz:REGION:SERVICE")
         assert refused(["--aws-sigv4=osc:x:y", "-a", "K:S", "example.org"]).contains("aws:amz:REGION:SERVICE")
         assert refused(["--aws-session=T", "-a", "K:S", "example.org"]).contains("--auth-type aws")
+    }
+}
+
+test "themes, the indentation of XML and what is shown in between" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = send(["-s", "monokai", "--format-options=xml.indent:4", "-P", "h", "--response-charset=koi8-r", "h"])?
+        assert s.output.format.theme == .Monokai && s.output.format.xml_indent == 4
+        assert s.output.history == .Some(rush.core.Parts { head: true })
+        assert send(["h"])?.output.history.is_none()
+        assert send(["--style=dracula", "--no-format-options", "h"])?.output.format.theme == .Dracula
+        assert send(["--style=dracula", "--no-style", "h"])?.output.format.theme == .Auto
+        assert refused(["--style=x", "h"]).contains("monokai")
+        assert refused(["--history-print=x", "h"]).contains("HBhbm")
     }
 }
 

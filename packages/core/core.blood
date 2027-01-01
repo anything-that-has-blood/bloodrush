@@ -37,11 +37,25 @@ pub fn plain(text: str) -> str {
 }
 
 /// The charsets that `rush.render` can read.
-pub fn is_known_charset(name: str) -> bool {
-    match std.text.ascii_lower_str(name) {
-        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252" => true,
-        _ => false,
-    }
+pub fn is_known_charset(name: str) -> bool { charset_name(name) is .Some(_) }
+
+/// The one name for all names of a charset that text can be converted from. Browsers read Latin-1 as Windows-1252 and
+/// ISO-8859-9 as Windows-1254, and so does this.
+pub fn charset_name(name: str) -> Option<str> {
+    .Some(match std.text.ascii_lower_str(name) {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => "utf-8",
+        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252" => "windows-1252",
+        "iso-8859-2" | "latin2" | "latin-2" => "iso-8859-2",
+        "iso-8859-5" => "iso-8859-5",
+        "iso-8859-7" | "greek" => "iso-8859-7",
+        "iso-8859-15" | "latin9" | "latin-9" => "iso-8859-15",
+        "windows-1250" | "cp1250" => "windows-1250",
+        "windows-1251" | "cp1251" => "windows-1251",
+        "windows-1253" | "cp1253" => "windows-1253",
+        "iso-8859-9" | "latin5" | "latin-5" | "windows-1254" | "cp1254" => "windows-1254",
+        "koi8-r" => "koi8-r",
+        _ => return .None,
+    })
 }
 
 test "a literal comes back as it was" {
@@ -97,10 +111,15 @@ pub enum Pretty { All, Colors, Format, None }
 
 /// `--format-options`. The indentation is in spaces.
 @derive(Copy, Eq, Show)
-pub struct Format { pub json: bool = true, pub json_indent: u8 = 4, pub sort_keys: bool = false, pub sort_headers: bool = false, pub xml: bool = true }
+pub struct Format { pub json: bool = true, pub json_indent: u8 = 4, pub sort_keys: bool = false, pub sort_headers: bool = false, pub xml: bool = true, pub xml_indent: u8 = 2, pub theme: Theme = .Auto }
 
-/// `mime` and `charset` replace what the response says about itself.
-pub struct Output { pub format: Format = Format {}, pub mime: Option<str> = .None, pub charset: Option<str> = .None, pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0, pub select: Option<str> = .None }
+/// `--style`. `Auto` uses the 16 colours that the terminal itself defines, the others have fixed ones.
+@derive(Copy, Eq, Show)
+pub enum Theme { Auto, Monokai, Solarized, Dracula, Gruvbox }
+
+/// `mime` and `charset` replace what the response says about itself. `history` is what is shown of all but the last
+/// request and response, if that differs from `parts`.
+pub struct Output { pub format: Format = Format {}, pub mime: Option<str> = .None, pub charset: Option<str> = .None, pub parts: Parts, pub pretty: Pretty, pub stream: bool = false, pub file: Option<str> = .None, pub download: bool = false, pub resume: bool = false, pub quiet: u8 = 0, pub select: Option<str> = .None, pub history: Option<Parts> = .None }
 
 /// `given` names the headers that the command line sets or leaves out: they win over those kept in the session.
 pub struct Session { pub name: str, pub read_only: bool = false, pub given: Vec<str> = [] }

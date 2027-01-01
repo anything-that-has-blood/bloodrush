@@ -43,12 +43,14 @@ Options can stand anywhere before `--`. A long option takes its value after `=` 
 | `--meta`, `-m` | Prints only the metadata of the response |
 | `--verbose`, `-v` | Same as `--all --print=HBhb`; twice for the metadata too |
 | `--all` | Prints every response of a redirect chain |
+| `--history-print=WHAT`, `-P` | The parts that `--all` prints of the requests and responses before the last one. Defaults to those of `--print`. |
+| `--style=THEME`, `-s` | [Colors](output#colors): `auto`, `monokai`, `solarized`, `dracula` or `gruvbox` |
 | `--select=PATH` | Prints only the value at a [path](output#print-one-value) of the JSON response |
 | `--pretty=WHAT` | `all`, `colors`, `format` or `none` |
 | `--sorted`, `--unsorted` | Sorts headers and JSON keys, or keeps their order, the default |
 | `--format-options=LIST` | Sets [how text is formatted](output#sort-and-indent) |
 | `--response-mime=TYPE` | Formats the body as this type |
-| `--response-charset=NAME` | `utf-8`, `latin1` or `windows-1252`, instead of what the response says |
+| `--response-charset=NAME` | A [charset](output#charsets) such as `latin1` or `windows-1251`, instead of what the response says |
 | `--stream`, `-S` | Prints the body while it arrives |
 | `--output=PATH`, `-o` | Writes the output to a file |
 | `--download`, `-d` | Saves the body to a file |

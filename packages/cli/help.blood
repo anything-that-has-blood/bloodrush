@@ -52,13 +52,17 @@ Output:
   -m, --meta                  same as --print=m
   -v, --verbose               same as --all --print=HBhb; -vv adds m
       --all                   show redirects and other requests in between too
+  -P, --history-print WHAT    what --all shows of the requests in between
       --pretty STYLE          all, colors, format or none
+  -s, --style THEME           auto (the colors of the terminal), monokai, solarized,
+                              dracula or gruvbox
       --sorted                sort headers and JSON keys; --unsorted, the default,
                               keeps their order
       --format-options LIST   such as json.indent:2,json.sort_keys:true; also
-                              json.format, headers.sort and xml.format
+                              json.format, headers.sort, xml.format and xml.indent
       --response-mime TYPE    format the body as this type
-      --response-charset NAME utf-8 or latin1, instead of what the server says
+      --response-charset NAME such as latin1 or windows-1251, instead of what the
+                              server says
   -S, --stream                print the body as it arrives
       --select PATH           print only this value of a JSON response, such as
                               user.name, items[0].id, items[].id for each one,
